@@ -111,6 +111,11 @@ All notable changes to this project will be documented in this file.
   덧붙인다. **`odom_type: odometry`(기본) 의 짝도 바뀐다** — 기본 slop 0.5 s 에서 짝이 최대 0.5 s 어긋났다.
   odometry 가 `sync_max_delay`(기본 0.5 s) 보다 성긴 표본 간격이면 그 프레임을 버린다.
   시험: `test_lignav.py`(보간 정확도 · 도착 순서 · 끊김 · 상한), `test_sync_pairing.py`(배선)
+- **v2.7 프로파일이 `sonar.sonar_tilt_deg: 10.0` 을 덮는다** — 덮지 않아 slam.yaml 의 30° 를 썼다.
+  근거: 김민종 v2.7 `bluerov2.scn:276` FLS rpy 1.39626 = 10° 아래, 그의 v2.7 `slam.py:118` 기본 10.0,
+  데이터 역산(fls2 463 장 가운데 빔 첫 귀환 ÷ 고도 중앙 2.69 → 가파른 가장자리 21.8°, vfov 20° 에서
+  tilt ≈ 12°; 30° 면 1.56 이어야 함. `tracks/eval-loc.md` §14). 가이드 부록의 1.0472 와는 어긋난다.
+  방위 투영 · FFT 회전 tilt 보정(꺼짐)에만 영향, 거리 투영은 아님. 시험: `test_lignav_gt_anchor_off.py`
 - **`run_v2_7_scenario.sh` 정리 도중 신호** — 정리 중 두 번째 INT/TERM 이 스크립트를 죽여 남은 그룹에
   SIGTERM·SIGKILL 이 가지 않던 것을 고쳤다(`trap '' INT TERM`, 독립 검토 #1,
   `test_run_v2_7_scenario_signals.py`)

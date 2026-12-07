@@ -46,6 +46,12 @@ def test_anchor_is_off_by_default_and_in_the_v27_profile():
         "the v2.7 profile must not put ground truth in the estimation path"
 
 
+def test_v27_profile_pins_the_sonar_tilt_of_the_v27_data():
+    """The v2.7 FLS is 10 deg down (bluerov2.scn rpy 1.39626, 김민종's slam.py default, fls2 onset data)."""
+    assert _yaml("v2_7_scenario_overrides.yaml")["sonar.sonar_tilt_deg"] == 10.0
+    assert _yaml("slam.yaml")["sonar"]["sonar_tilt_deg"] == 30.0, "slam.yaml keeps the tilt30 default"
+
+
 def test_ground_truth_is_subscribed_only_when_the_anchor_is_asked_for():
     _, func = _slam_func("_init_subscribers_and_publishers")
     gate = next(n for n in ast.walk(func) if isinstance(n, ast.If)
