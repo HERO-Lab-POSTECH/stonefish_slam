@@ -83,6 +83,9 @@ def main():
     ap.add_argument('--robust-c', type=float, default=3.0)
     ap.add_argument('--point-resolution', type=float, default=0.5)
     ap.add_argument('--log', default='')
+    ap.add_argument('--base', default='dump', choices=['dump', 'odometry'],
+                    help='dump = the run\'s own sequential factors; odometry = replace them by the '
+                         'odometry increments with --odom sigmas (a graph without scan matching)')
     a = ap.parse_args()
 
     kfs, factors = load(a.dump)
@@ -125,8 +128,11 @@ def main():
             model = gtsam.noiseModel.Gaussian.Covariance(cov)
             if kind == 'PriorFactorPose2':
                 fg.graph.add(gtsam.PriorFactorPose2(X(keys[0]), gtsam.Pose2(*meas), model))
-            else:
+            elif a.base == 'dump':
                 fg.graph.add(gtsam.BetweenFactorPose2(X(keys[0]), X(keys[1]), gtsam.Pose2(*meas), model))
+        if a.base == 'odometry' and key > 0:
+            fg.graph.add(gtsam.BetweenFactorPose2(
+                X(key - 1), X(key), gtsam.Pose2(*kfs[k - 1][3]).between(gtsam.Pose2(*dr)), fg.odom_model))
         fg.values.insert(X(key), init)
         fg.update_graph(kf)
         online.append(pose)
