@@ -208,6 +208,23 @@
       intensity_threshold: 10   # min intensity (0-255) for a pixel to count
       fusion_mode: 'ema'        # 'ema' = moving average (alpha 0.3) | 'max' = max-hold (keeps sparse strong targets)
 
+    # ==================== camera relative-motion factor (core/camera_vo_input.py) ====================
+    # Off by default. On: one BetweenFactorPose2 per keyframe pair from stereo (2 topics)
+    # or mono (1 topic, yaw only) visual odometry with its estimated covariance x cov_scale
+    # under Cauchy(robust_c). Inputs: images, CameraInfo, mounts, DR poses — no ground truth.
+    camera_vo:
+      enable: false
+      image_topics: ['/bluerov2/stereo/left/image_color', '/bluerov2/stereo/right/image_color']
+      camera_info_topic: '/bluerov2/stereo/left/camera_info'
+      compressed: false
+      camera_xyz: [0.30, -0.06, 0.0, 0.30, 0.06, 0.0]          # m, body FRD (bluerov2.scn stereo pair)
+      camera_rpy: [1.0472, 0.0, 1.571, 1.0472, 0.0, 1.571]      # Stonefish rpy
+      time_offset: 0.0     # s, image content = stamp + offset; calibrate against DR (tracks/cam-a.md B5)
+      cov_scale: 1.0       # covariance multiplier; calibrate without GT from the innovation against DR
+      robust_c: 2.3849     # Cauchy c at 95 % asymptotic efficiency (the eval-loc fusion constant)
+      n_features: 2000     # ORB budget (computation)
+      buffer_seconds: 3.0  # image / DR history kept for the keyframe lookups (memory)
+
     # ==================== 3D mapping (OctoMap; method_*.yaml adds the per-method values) ====================
     mapping_3d:
       map_3d_voxel_size: 0.3          # m

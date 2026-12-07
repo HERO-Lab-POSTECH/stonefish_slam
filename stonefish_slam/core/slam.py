@@ -792,6 +792,17 @@ class SLAMNode(Node):
         self.altitude_sub = self.create_subscription(
             Range, altitude_topic, self._altitude_callback, qos_sub_profile)
 
+        # Camera relative-motion factor between consecutive keyframes (camera_vo.*,
+        # core/camera_vo_input.py). Off by default: nothing is subscribed or added.
+        self.declare_parameter('camera_vo.enable', False)
+        self.camera_vo = None
+        if self.get_parameter('camera_vo.enable').value:
+            if self.odom_type != 'odometry':
+                self.get_logger().warn("camera_vo.enable needs odom_type 'odometry' (dead-reckoning poses); off")
+            else:
+                from stonefish_slam.core.camera_vo_input import CameraVOInput
+                self.camera_vo = CameraVOInput(self, odom_topic, qos_sub_profile)
+
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
@@ -1607,6 +1618,15 @@ class SLAMNode(Node):
                     self.fg.add_prior_factor(frame)
                 else:
                     self.add_sequential_scan_matching(frame)
+
+                if self.camera_vo is not None:
+                    key = self.fg.current_key
+                    f, info = self.camera_vo.factor(frame.time.sec + frame.time.nanosec * 1e-9,
+                                                    key - 1 if self.fg.keyframes else None, key)
+                    if f is not None:
+                        self.fg.graph.add(f)
+                    self.get_logger().info(f"[INSTR] camvo key={key} added={f is not None} " +
+                                           ' '.join(f'{k}={v}' for k, v in info.items()))
 
                 # Update factor graph
                 self.fg.update_graph(frame)
