@@ -1,16 +1,24 @@
-"""nav_interfaces/LIGnav → world_ned pose (the /lig_nav input of the v2.7 scenario).
+"""nav_interfaces/LIGnav → pose (the /lig_nav input of the v2.7 scenario).
 
 LIGnav is dead reckoning in a **local frame** whose origin is wherever the
-navigator started. Fed to SLAM as is, every output would sit off world_ned, so
-the first time a LIGnav pose is used it is pinned to ground truth by a fixed
-transform T0 = W0 · L0⁻¹; after that world = T0 · L(t). Relative motion is
-preserved exactly — only the frame moves.
+navigator started. By default SLAM uses it in that frame as is: no ground truth
+anywhere in the estimation path, which is the only mode that carries over to
+tank and sea runs. Evaluation then aligns the first pose (scripts/
+run_v2_7_scenario.sh runs traj_2d_error_accumulator with align_first_pose).
 
-This is the pure part of `SLAMNode._lignav_to_world_odom` from 김민종's
-colcon_ws2 (08-26~27 work, received 2026-12-07), with the ROS message assembly
-left in `core/slam.py`. It needs gtsam and numpy only, so it is testable
-without rclpy (test/test_lignav.py).
+`LIGnavAnchor` is the **privileged, opt-in** alternative from 김민종's colcon_ws2
+(08-26~27 work, received 2026-12-07): pin the local frame to world_ned with a
+fixed transform T0 = W(t0) · L(t0)⁻¹ taken from ground truth, after which
+world = T0 · L(t). Relative motion is preserved exactly — only the frame moves.
+It exists for evaluation and multi-institution integration, never for runs
+that would not have ground truth. Ground truth is buffered and **interpolated at
+the LIGnav stamp** t0 rather than taking whichever ground-truth message arrived
+last, which can be seconds off when two bags are played side by side.
+
+Pure gtsam + numpy, testable without rclpy (test/test_lignav.py); the ROS
+message assembly is in `core/slam.py`.
 """
+from collections import deque
 from typing import Optional, Tuple
 
 import gtsam
@@ -57,37 +65,90 @@ def lignav_local_pose3(msg) -> gtsam.Pose3:
         gtsam.Point3(float(msg.position.x), float(msg.position.y), float(msg.position.z)))
 
 
-class LIGnavAnchor(object):
-    """Fixed transform world_ned ← LIGnav local frame, set from ground truth once.
+def _pose_gap(a: gtsam.Pose3, b: gtsam.Pose3) -> Tuple[float, float]:
+    """(translation m, rotation deg) between two poses."""
+    d = a.between(b)
+    return (float(np.linalg.norm(d.translation())),
+            float(np.degrees(np.linalg.norm(gtsam.Rot3.Logmap(d.rotation())))))
 
-    Ground truth is latched continuously; the transform is fixed by the first
-    `to_world` call that finds a ground-truth pose and never changes after.
+
+class LIGnavAnchor(object):
+    """PRIVILEGED: world_ned ← LIGnav local frame, fixed once from ground truth.
+
+    Evaluation and multi-institution integration only — see the module docstring.
+    Ground truth is kept for `buffer_s` seconds of stamps; the transform is fixed
+    by the first `to_world` call whose stamp falls between two buffered ground-truth
+    samples, and never changes after.
     """
 
-    def __init__(self):
-        self.ground_truth = None  # gtsam.Pose3, latest ground truth (world_ned)
-        self.T0 = None            # gtsam.Pose3, world_ned <- LIGnav local frame
+    def __init__(self, buffer_s: float = 30.0):
+        self._gt = deque()                    # (stamp_ns, gtsam.Pose3), increasing stamps
+        self._buffer_ns = int(buffer_s * 1e9)
+        self.T0 = None                        # gtsam.Pose3, world_ned <- LIGnav local frame
+        self.residual = None                  # dict, set when T0 is fixed (see ground_truth_at)
 
-    def latch_ground_truth(self, pose3: gtsam.Pose3) -> None:
-        """Keep the latest ground-truth pose for the anchor.
+    def add_ground_truth(self, stamp_ns: int, pose3: gtsam.Pose3) -> None:
+        """Buffer one ground-truth pose (world_ned). Out-of-order stamps are ignored.
 
         Args:
-            pose3 (gtsam.Pose3): ground-truth pose in world_ned
+            stamp_ns (int): header stamp, ns
+            pose3 (gtsam.Pose3): ground-truth pose
         """
-        self.ground_truth = pose3
+        if self._gt and stamp_ns <= self._gt[-1][0]:
+            return
+        self._gt.append((stamp_ns, pose3))
+        while self._gt[0][0] < stamp_ns - self._buffer_ns:
+            self._gt.popleft()
 
-    def to_world(self, local: gtsam.Pose3) -> Optional[gtsam.Pose3]:
+    def ground_truth_at(self, stamp_ns: int):
+        """Ground truth interpolated at `stamp_ns`, with how far that is from the samples.
+
+        Translation is interpolated linearly, rotation by slerp, between the two
+        buffered samples around the stamp.
+
+        Args:
+            stamp_ns (int): the LIGnav stamp, ns
+
+        Returns:
+            ``(pose3, residual)`` or None when the stamp is not between two buffered
+            samples (ground truth not there yet, or already dropped). ``residual``:
+            ``dt_prev_s``/``dt_next_s`` to the bracketing samples, and the translation
+            (m) / rotation (deg) between the interpolated pose and the nearest sample
+            (``nearest_*``) and the newest buffered sample (``latest_*`` — what
+            anchoring on the last-received ground truth would have used).
+        """
+        if len(self._gt) < 2 or not self._gt[0][0] <= stamp_ns <= self._gt[-1][0]:
+            return None
+        for (t0, p0), (t1, p1) in zip(self._gt, list(self._gt)[1:]):
+            if t0 <= stamp_ns <= t1:
+                break
+        alpha = (stamp_ns - t0) / (t1 - t0)
+        trans = (1.0 - alpha) * np.asarray(p0.translation()) + alpha * np.asarray(p1.translation())
+        pose = gtsam.Pose3(p0.rotation().slerp(alpha, p1.rotation()), gtsam.Point3(*trans))
+        nearest = p0 if alpha <= 0.5 else p1
+        n_trans, n_rot = _pose_gap(pose, nearest)
+        l_trans, l_rot = _pose_gap(pose, self._gt[-1][1])
+        return pose, {
+            'dt_prev_s': (stamp_ns - t0) * 1e-9, 'dt_next_s': (t1 - stamp_ns) * 1e-9,
+            'nearest_trans_m': n_trans, 'nearest_rot_deg': n_rot,
+            'latest_trans_m': l_trans, 'latest_rot_deg': l_rot,
+        }
+
+    def to_world(self, local: gtsam.Pose3, stamp_ns: int) -> Optional[gtsam.Pose3]:
         """Map a local-frame pose to world_ned, fixing the anchor on first use.
 
         Args:
             local (gtsam.Pose3): pose in the LIGnav local frame
+            stamp_ns (int): its stamp, ns
 
         Returns:
-            gtsam.Pose3 in world_ned, or None while no ground truth has arrived
-            (the caller skips that frame).
+            gtsam.Pose3 in world_ned, or None while the anchor cannot be fixed yet
+            (no ground truth around this stamp) — the caller skips that frame.
         """
         if self.T0 is None:
-            if self.ground_truth is None:
+            found = self.ground_truth_at(stamp_ns)
+            if found is None:
                 return None
-            self.T0 = self.ground_truth.compose(local.inverse())
+            ground_truth, self.residual = found
+            self.T0 = ground_truth.compose(local.inverse())
         return self.T0.compose(local)

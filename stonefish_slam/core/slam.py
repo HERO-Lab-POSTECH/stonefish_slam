@@ -90,10 +90,14 @@ class SLAMNode(Node):
         self.declare_parameter('sonar_compressed', False)  # True: subscribe CompressedImage
         # Message type on odom_topic. 'odometry' = nav_msgs/Odometry (simulator,
         # girona500 real bag); 'lignav' = nav_interfaces/LIGnav (/lig_nav of the
-        # v2.7 scenario: local-frame dead reckoning, pinned to world_ned by the
-        # first ground-truth pose on lignav_anchor_topic — core/lignav.py).
+        # v2.7 scenario: dead reckoning in its own local frame — core/lignav.py).
         self.declare_parameter('odom_type', 'odometry')
-        self.declare_parameter('lignav_anchor_topic', '')  # '' = /{vehicle_name}/odometry
+        # PRIVILEGED, opt-in: pin the LIGnav local frame to world_ned with ground
+        # truth interpolated at the LIGnav stamp. Evaluation and multi-institution
+        # integration only — tank and sea runs have no ground truth, so nothing in
+        # the estimation path may need it. '' = off: /lig_nav stays in its own
+        # frame and no frame waits for ground truth.
+        self.declare_parameter('lignav_gt_anchor_topic', '')
         # sonar + odom ApproximateTimeSynchronizer. It pairs greedily on arrival:
         # a message takes the closest stamp within `slop` that is still queued.
         # So `sync_max_delay` (slop, s) bounds the worst pair offset, and the
@@ -753,14 +757,19 @@ class SLAMNode(Node):
             # nav_interfaces (stonefish_sim repo), the default run must not.
             from nav_interfaces.msg import LIGnav
             odom_msg_type = LIGnav
-            self.lignav_anchor = LIGnavAnchor()
-            anchor_topic = (self.get_parameter('lignav_anchor_topic').value
-                            or f'/{vehicle_name}/odometry')
-            self.create_subscription(
-                Odometry, anchor_topic, self._lignav_anchor_callback, qos_sub_profile)
-            self.get_logger().info(
-                f"odom_type=lignav: {odom_topic} is local-frame DR, anchored to "
-                f"world_ned by the first ground truth on {anchor_topic}")
+            anchor_topic = self.get_parameter('lignav_gt_anchor_topic').value
+            if anchor_topic:
+                self.lignav_anchor = LIGnavAnchor()
+                self.create_subscription(
+                    Odometry, anchor_topic, self._lignav_anchor_callback, qos_sub_profile)
+                self.get_logger().warn(
+                    f"odom_type=lignav: {odom_topic} anchored to world_ned with PRIVILEGED "
+                    f"ground truth on {anchor_topic} — evaluation/integration only")
+            else:
+                self.lignav_anchor = None
+                self.get_logger().info(
+                    f"odom_type=lignav: {odom_topic} used in its own local frame "
+                    f"(no ground truth in the estimation path)")
         else:
             raise ValueError(f"Invalid odom_type: {self.odom_type!r} (odometry | lignav)")
         self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=qos_sub_profile)
@@ -1311,33 +1320,45 @@ class SLAMNode(Node):
             f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} queue={self.sync_queue_size}")
 
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
-        """Latches the latest ground-truth pose (world_ned) for the LIGnav anchor."""
-        self.lignav_anchor.latch_ground_truth(r2g(msg.pose.pose))
+        """Buffers ground truth (world_ned) for the privileged LIGnav anchor."""
+        self.lignav_anchor.add_ground_truth(_stamp_to_ns(msg.header.stamp), r2g(msg.pose.pose))
 
     def _lignav_to_world_odom(self, msg):
-        """LIGnav (local-frame dead reckoning) -> world_ned Odometry.
+        """LIGnav (local-frame dead reckoning) -> Odometry.
 
-        The anchor T0 = W0 * L0^-1 is fixed from ground truth the first time
-        this succeeds; after that world = T0 * L(t), so relative DR motion is
-        kept exactly (core/lignav.py).
+        Without `lignav_gt_anchor_topic` (default) the pose stays in the LIGnav
+        local frame and every frame is used. With it (privileged), the anchor
+        T0 = W(t0) * L(t0)^-1 is fixed from ground truth interpolated at the
+        first usable LIGnav stamp t0; after that world = T0 * L(t), so relative
+        DR motion is kept exactly (core/lignav.py).
 
         Args:
             msg (nav_interfaces.msg.LIGnav): the synchronized DR message.
 
         Returns:
-            Odometry in world_ned carrying the LIGnav header and body-frame
-            linear velocity (angular velocity stays zero: LIGnav has none), or
-            None while no ground truth has arrived — the caller skips the frame.
+            Odometry carrying the LIGnav header and body-frame linear velocity
+            (angular velocity stays zero: LIGnav has none), or None — anchor on
+            only — while no ground truth brackets the stamp yet; the caller
+            skips that frame.
         """
-        anchored = self.lignav_anchor.T0 is not None
-        world = self.lignav_anchor.to_world(lignav_local_pose3(msg))
-        if world is None:
-            self.get_logger().warn(
-                "LIGnav: no ground truth yet for the world_ned anchor — skipping frame",
-                throttle_duration_sec=5.0)
-            return None
-        if not anchored:
-            self.get_logger().info("LIGnav anchor (world_ned) set from ground truth")
+        local = lignav_local_pose3(msg)
+        if self.lignav_anchor is None:
+            world = local
+        else:
+            anchored = self.lignav_anchor.T0 is not None
+            world = self.lignav_anchor.to_world(local, _stamp_to_ns(msg.header.stamp))
+            if world is None:
+                self.get_logger().warn(
+                    "LIGnav: no ground truth around this stamp yet for the anchor — skipping frame",
+                    throttle_duration_sec=5.0)
+                return None
+            if not anchored:
+                r = self.lignav_anchor.residual
+                self.get_logger().info(
+                    "LIGnav anchor (world_ned) set from ground truth interpolated at the LIGnav "
+                    f"stamp (bracket -{r['dt_prev_s']:.3f}/+{r['dt_next_s']:.3f} s). Residual vs "
+                    f"nearest sample {r['nearest_trans_m']:.3f} m / {r['nearest_rot_deg']:.2f} deg, "
+                    f"vs latest received {r['latest_trans_m']:.3f} m / {r['latest_rot_deg']:.2f} deg")
         odom = Odometry()
         odom.header = msg.header
         odom.pose.pose = g2r(world)
@@ -1360,8 +1381,8 @@ class SLAMNode(Node):
         """
         self._note_sync_offset(sonar_msg.header.stamp, odom_msg.header.stamp)
 
-        # v2.7: LIGnav (local-frame DR) -> world_ned Odometry via the
-        # ground-truth anchor. Until ground truth arrives the frame is skipped.
+        # v2.7: LIGnav (local-frame DR) -> Odometry. Only the privileged anchor
+        # (lignav_gt_anchor_topic) can skip a frame, while it waits for ground truth.
         if self.odom_type == 'lignav':
             odom_msg = self._lignav_to_world_odom(odom_msg)
             if odom_msg is None:

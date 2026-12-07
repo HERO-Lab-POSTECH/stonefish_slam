@@ -10,9 +10,12 @@
 /**:
   ros__parameters:
     # /lig_nav in these bags is nav_interfaces/LIGnav (local-frame DR), not Odometry as in
-    # the girona500 bag real_bag_overrides.yaml was tuned on.
+    # the girona500 bag real_bag_overrides.yaml was tuned on. It is used in its own local
+    # frame: no ground truth in the estimation path, as on tank and sea runs. Evaluation
+    # aligns the first pose (run_v2_7_scenario.sh: traj_2d_error_accumulator
+    # align_first_pose). The privileged ground-truth anchor of 김민종's run stays available
+    # for evaluation/integration only: lignav_gt_anchor_topic: '/vehicle_synced/dynamics/odometry'.
     odom_type: 'lignav'
-    lignav_anchor_topic: '/vehicle_synced/dynamics/odometry'  # ground truth, pins /lig_nav to world_ned
     altitude_topic: '/vehicle_synced/navigator/altitude'      # input of sonar.projection: altitude
     # kaist and lig are played by two `ros2 bag play` processes, so one stream can lead the
     # other by seconds (the 63 GB kaist bag seeks slowly; the bags' starts differ by 0.3 s).

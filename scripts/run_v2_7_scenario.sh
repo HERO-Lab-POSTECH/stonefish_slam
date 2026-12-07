@@ -4,7 +4,8 @@
 #
 #   lig_v2.7   : /lig_nav (nav_interfaces/LIGnav) = dead reckoning + /clock source
 #   kaist_v2.7 : /vehicle_synced/image/fls2/image/compressed (sonar)
-#                /vehicle_synced/dynamics/odometry (GT, used to anchor /lig_nav to world_ned)
+#                /vehicle_synced/dynamics/odometry (GT — evaluation only: SLAM runs on /lig_nav
+#                in its own local frame and the error accumulator aligns the first pose)
 #
 # The two bags were recorded in the same mission, so they must be played together
 # from the SAME --start-offset. Default 59200 = start of the fusion leg used for
@@ -72,7 +73,8 @@ ros2 launch stonefish_slam slam.launch.py \
 PIDS+=($!)
 ros2 run stonefish_slam traj_2d_error_accumulator --ros-args \
     -p use_sim_time:=true \
-    -p ground_truth_topic:=/vehicle_synced/dynamics/odometry &
+    -p ground_truth_topic:=/vehicle_synced/dynamics/odometry \
+    -p align_first_pose:=true &
 PIDS+=($!)
 
 echo "[run] waiting 12s for the node to come up..."; sleep 12

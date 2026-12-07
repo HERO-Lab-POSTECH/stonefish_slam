@@ -6,8 +6,11 @@ check the conversion gets. Two contracts:
 
 1. the Euler → quaternion formula is the ZYX rotation gtsam calls ``Ypr``
    (a sign or order slip here silently rotates the whole trajectory);
-2. the ground-truth anchor pins the first pose to ground truth and leaves
-   relative motion untouched.
+2. the privileged ground-truth anchor (opt-in) pins the first pose to ground
+   truth **interpolated at the LIGnav stamp** — not whichever ground truth arrived
+   last — and leaves relative motion untouched.
+
+test_lignav_gt_anchor_off.py pins that the anchor is off by default.
 
 core/lignav.py imports gtsam and numpy only, so it path-loads with load_module.
 """
@@ -49,30 +52,63 @@ def test_local_pose_reads_position_and_attitude(lignav):
     assert np.allclose(pose.rotation().matrix(), gtsam.Rot3.Ypr(0.7, -0.2, 0.1).matrix(), atol=1e-12)
 
 
-def test_no_world_pose_before_ground_truth(lignav):
+SEC = 1_000_000_000
+# Two ground-truth samples 0.2 s apart; the vehicle moves 2 m and turns 0.4 rad between them.
+GT_A = gtsam.Pose3(gtsam.Rot3.Ypr(1.0, 0.0, 0.0), gtsam.Point3(100.0, -40.0, 12.0))
+GT_B = gtsam.Pose3(gtsam.Rot3.Ypr(1.4, 0.0, 0.0), gtsam.Point3(102.0, -40.0, 12.0))
+T_A, T_B = 50 * SEC, 50 * SEC + SEC // 5
+
+
+def _anchor_with_ab(lignav):
     anchor = lignav.LIGnavAnchor()
-    assert anchor.to_world(lignav.lignav_local_pose3(_msg(0, 0, 0, 0, 0, 0))) is None
+    anchor.add_ground_truth(T_A, GT_A)
+    anchor.add_ground_truth(T_B, GT_B)
+    return anchor
+
+
+def test_no_world_pose_without_ground_truth_around_the_stamp(lignav):
+    local = lignav.lignav_local_pose3(_msg(0, 0, 0, 0, 0, 0))
+    anchor = lignav.LIGnavAnchor()
+    assert anchor.to_world(local, T_A) is None, "no ground truth at all"
+    anchor = _anchor_with_ab(lignav)
+    assert anchor.to_world(local, T_B + SEC // 10) is None, "stamp newer than any ground truth"
+    assert anchor.to_world(local, T_A - SEC // 10) is None, "stamp older than any ground truth"
     assert anchor.T0 is None
 
 
-def test_anchor_pins_first_pose_and_keeps_relative_motion(lignav):
-    gt = gtsam.Pose3(gtsam.Rot3.Ypr(1.2, 0.05, -0.02), gtsam.Point3(105.0, -40.0, 12.0))
+def test_anchor_uses_ground_truth_interpolated_at_a_non_identical_stamp(lignav):
+    """LIGnav stamp 50 ms after GT_A: the anchor must use GT at that stamp, not A or B."""
+    anchor = _anchor_with_ab(lignav)
+    l0 = lignav.lignav_local_pose3(_msg(0.3, 0.1, 0.0, 0.01, 0.02, 0.4))
+    w0 = anchor.to_world(l0, T_A + SEC // 20)          # alpha = 0.25
+
+    expected = gtsam.Pose3(GT_A.rotation().slerp(0.25, GT_B.rotation()),
+                           gtsam.Point3(100.5, -40.0, 12.0))
+    assert w0.equals(expected, 1e-9)
+    assert not w0.equals(GT_B, 1e-3), "anchored on the latest ground truth, not the stamp"
+    r = anchor.residual
+    assert r['dt_prev_s'] == pytest.approx(0.05) and r['dt_next_s'] == pytest.approx(0.15)
+    assert r['nearest_trans_m'] == pytest.approx(0.5, abs=1e-9)   # 0.25 x 2 m from A
+    assert r['latest_trans_m'] == pytest.approx(1.5, abs=1e-9)    # 0.75 x 2 m from B
+    assert r['latest_rot_deg'] == pytest.approx(np.degrees(0.3), abs=1e-6)
+
+
+def test_anchor_keeps_relative_motion_and_is_fixed_after_first_use(lignav):
+    anchor = _anchor_with_ab(lignav)
     l0 = lignav.lignav_local_pose3(_msg(0.3, 0.1, 0.0, 0.01, 0.02, 0.4))
     l1 = lignav.lignav_local_pose3(_msg(2.3, 1.4, 0.5, 0.0, 0.03, 0.9))
-    anchor = lignav.LIGnavAnchor()
-    anchor.latch_ground_truth(gt)
-
-    w0 = anchor.to_world(l0)
-    w1 = anchor.to_world(l1)
-    assert w0.equals(gt, 1e-9), "the first anchored pose must coincide with ground truth"
+    w0 = anchor.to_world(l0, T_A + SEC // 20)
+    anchor.add_ground_truth(T_B + SEC, gtsam.Pose3(gtsam.Rot3.Ypr(-1.0, 0, 0), gtsam.Point3(-9, 9, 0)))
+    w1 = anchor.to_world(l1, T_B + SEC // 2)
     assert w0.between(w1).equals(l0.between(l1), 1e-9), "relative DR motion must be preserved"
-
-
-def test_anchor_is_fixed_after_first_use(lignav):
-    anchor = lignav.LIGnavAnchor()
-    anchor.latch_ground_truth(gtsam.Pose3(gtsam.Rot3.Ypr(0.5, 0, 0), gtsam.Point3(1, 2, 3)))
-    local = lignav.lignav_local_pose3(_msg(4.0, 5.0, 1.0, 0, 0, 0.2))
-    first = anchor.to_world(local)
-    anchor.latch_ground_truth(gtsam.Pose3(gtsam.Rot3.Ypr(-1.0, 0, 0), gtsam.Point3(-9, 9, 0)))
-    assert anchor.to_world(local).equals(first, 1e-12), \
+    assert anchor.to_world(l0, T_B).equals(w0, 1e-12), \
         "later ground truth must not move an anchor that is already set"
+
+
+def test_ground_truth_buffer_drops_old_and_out_of_order_samples(lignav):
+    anchor = lignav.LIGnavAnchor(buffer_s=1.0)
+    for k in range(30):                                   # 3 s of 10 Hz ground truth
+        anchor.add_ground_truth(k * SEC // 10, GT_A)
+    anchor.add_ground_truth(SEC, GT_B)                    # out of order: ignored
+    assert anchor.ground_truth_at(SEC // 2) is None, "older than the 1 s buffer"
+    assert anchor.ground_truth_at(25 * SEC // 10)[0].equals(GT_A, 1e-12)

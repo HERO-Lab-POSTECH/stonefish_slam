@@ -9,10 +9,13 @@ All notable changes to this project will be documented in this file.
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):
-  - `odom_type: odometry | lignav` + `lignav_anchor_topic` — v2.7 bag 의 `/lig_nav`
-    (nav_interfaces/LIGnav, 로컬 프레임 DR)를 첫 GT 로 world_ned 에 고정해 받는다
-    (`core/lignav.py`). girona500 bag 의 `/lig_nav` 는 Odometry 라 둘 다 남는다.
-    nav_interfaces 는 lignav 일 때만 지연 import, package.xml 에 exec_depend
+  - `odom_type: odometry | lignav` — v2.7 bag 의 `/lig_nav`(nav_interfaces/LIGnav, 로컬 프레임 DR)를
+    **그 로컬 프레임 그대로** 받는다(`core/lignav.py`). 추정 경로에 GT 가 없다 — 수조·실해역 런과 같은
+    조건. 평가는 첫 pose 를 맞춘다(`traj_2d_error_accumulator` 의 `align_first_pose`). 원본이 쓰던
+    GT 로 world_ned 에 고정하는 앵커는 **특권 옵트인** `lignav_gt_anchor_topic`(기본 '' = 끔, 평가·
+    기관 간 통합 전용)으로 남기고, 마지막에 받은 GT 가 아니라 LIGnav stamp 에서 보간한 GT 로 고정하며
+    잔차(가까운 표본·마지막 표본 대비)를 로그로 낸다. girona500 bag 의 `/lig_nav` 는 Odometry 라 둘 다
+    남는다. nav_interfaces 는 lignav 일 때만 지연 import, package.xml 에 exec_depend
   - `sync_max_delay`·`sync_queue_size`(기본 0.5·20 = 옛 하드코딩), `altitude_topic`(기본
     `/{vehicle}/altitude`). 동기화기는 도착 즉시 slop 안의 가장 가까운 stamp 와 짝을 지으므로, 원본의
     slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일은 1000 · 0.05
