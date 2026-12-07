@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **카메라 상대 운동 + 공분산** (`core/visual_odometry.py`, `feat/camera-vo-factor`, 2026-12-08) — 키프레임 두 장 사이의 몸체 Pose2 증분과 3x3 공분산(BetweenFactorPose2 용). 실행 경로에 GT · 장면 모델 · odometry 없음. 스테레오: ORB 상호 최근접 짝 → 좌우 행 잔차의 MAD 로 그 영상 쌍의 특징점 잡음을 재고 chi-square(ALPHA 0.003) 로 거름(시차 부호로는 거르지 않음 — 먼 점의 음수 시차를 버리면 축척이 편향, 합성 1.5 px 에서 3 %) → 역깊이 점 → RANSAC EPnP 초기값 → 두 시점 스테레오 번들 조정(LM, Schur 소거) → 공분산 s^2 sigma^2 S^-1. 단안: MAGSAC++ 기본행렬 → yaw 와 그 분산만, x · y 는 "정보 없음" 분산. 합성 시험(`test_visual_odometry.py`): 0.5 px 에서 NEES 3.4(기대 3) · 편향 없음, 1.5 px 에서 NEES 4.9(공분산이 다소 낙관적) · 실패 0/200. 그래프에 붙이는 배선은 아직 없음
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):

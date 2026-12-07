@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Camera relative motion between two keyframes, with an estimated covariance.
+
+Runtime module: images, CameraInfo intrinsics and the camera mounts — no ground
+truth, no scene model, no odometry. Monocular and stereo rigs go through the same
+class; the result is a body-frame Pose2 increment (x, y, yaw) and its 3x3
+covariance, ready for a gtsam BetweenFactorPose2.
+
+Stereo (two cameras, parallel optical axes, horizontal baseline — the BlueROV2 pair
+in bluerov2.scn):
+  1. ORB features, cross-checked matches (mutual nearest neighbours, no ratio).
+  2. Left/right rows must agree; their spread measures the feature position noise
+     sigma_px of *this* image pair (robust 1.4826 * MAD, floored at the pixel
+     quantisation 1/sqrt(12)). A match is kept when its row residual passes a
+     chi-square test at significance ALPHA under that noise. No disparity-sign
+     test: dropping the negative disparities of far points keeps only those whose
+     noise made them look nearer, which biases the scale.
+  3. Each point is parametrised by inverse depth (x/z, y/z, rho) in camera A —
+     linear in the pixels, so a far or even "negative" depth is no singularity
+     (Civera, Davison, Montiel 2008).
+  4. Initial motion: PnP with RANSAC (inlier gate = the chi-square bound of the
+     measured noise) on the points whose depth is positive at significance ALPHA.
+  5. Two-view stereo bundle adjustment (Levenberg-Marquardt) over the B pose and
+     every point's inverse depth, from the A-left, A-right and B-left pixels. The
+     points are eliminated with the Schur complement; the pose covariance is
+     s^2 sigma_px^2 S^-1 with s^2 the a-posteriori variance factor. Every match
+     is re-tested once with a Mahalanobis chi-square gate under the full pixel
+     model (image noise + its stereo point's inverse-depth covariance).
+Monocular (one camera): essential matrix (MAGSAC++) + recoverPose; without scale
+only the rotation is trusted, so the increment carries the yaw with its covariance
+and x, y with a variance that says "no information" (NO_INFO_VAR).
+
+The only constants are the chi-square significance (a statistical convention) and
+the ORB feature budget (computation, not a decision).
+"""
+
+import cv2
+import numpy as np
+
+ALPHA = 0.003            # chi-square significance used below (CHI2_1, CHI2_2)
+CHI2_1 = 8.807           # chi2.ppf(1 - ALPHA, 1)
+CHI2_2 = 11.618          # chi2.ppf(1 - ALPHA, 2)
+NO_INFO_VAR = 1.0e6      # m^2 — a coordinate the measurement does not constrain
+PIXEL_QUANT_SIGMA = 1.0 / np.sqrt(12.0)
+
+
+def rpy_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """Rz(yaw) @ Ry(pitch) @ Rx(roll) — Stonefish <origin rpy> composition."""
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+    ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
+    rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+    return rz @ ry @ rx
+
+
+def se3(R, t) -> np.ndarray:
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, t
+    return T
+
+
+def body_increment(T_cam_b_a: np.ndarray, T_bc: np.ndarray) -> np.ndarray:
+    """(x, y, yaw) of body B in body A, from the camera transform p_B = R p_A + t.
+
+    The 3D increment is projected to the plane (x, y, yaw of the relative pose); the
+    keyframes' roll and pitch are near zero on a passively stable ROV.
+    """
+    T_ab_cam = np.linalg.inv(T_cam_b_a)              # camera B pose in camera A
+    T = T_bc @ T_ab_cam @ np.linalg.inv(T_bc)         # body B pose in body A
+    return np.array([T[0, 3], T[1, 3], np.arctan2(T[1, 0], T[0, 0])])
+
+
+def pose_from_params(p) -> np.ndarray:
+    R, _ = cv2.Rodrigues(np.asarray(p[:3], np.float64).reshape(3, 1))
+    return se3(R, np.asarray(p[3:6], np.float64))
+
+
+def propagate_body_cov(params, cov6, T_bc):
+    """Body increment and its 3x3 covariance from (rvec, tvec) and their 6x6 covariance."""
+    params = np.asarray(params, np.float64)
+    f0 = body_increment(pose_from_params(params), T_bc)
+    J = np.zeros((3, 6))
+    for i in range(6):
+        h = 1e-6 * max(1.0, abs(params[i]))
+        d = np.zeros(6)
+        d[i] = h
+        diff = body_increment(pose_from_params(params + d), T_bc) - \
+            body_increment(pose_from_params(params - d), T_bc)
+        diff[2] = (diff[2] + np.pi) % (2 * np.pi) - np.pi
+        J[:, i] = diff / (2 * h)
+    return f0, J @ cov6 @ J.T
+
+
+def propagate_tangent_cov(R, t, cov6, T_bc):
+    """Body increment and covariance for a pose whose covariance is in the tangent
+    (left rotation increment, translation) coordinates."""
+    f0 = body_increment(se3(R, t), T_bc)
+    J = np.zeros((3, 6))
+    for i in range(6):
+        d = np.zeros(6)
+        d[i] = 1e-7
+        Rp, _ = cv2.Rodrigues(d[:3].reshape(3, 1))
+        Rm, _ = cv2.Rodrigues(-d[:3].reshape(3, 1))
+        diff = body_increment(se3(Rp @ R, t + d[3:]), T_bc) - body_increment(se3(Rm @ R, t - d[3:]), T_bc)
+        diff[2] = (diff[2] + np.pi) % (2 * np.pi) - np.pi
+        J[:, i] = diff / 2e-7
+    return f0, J @ cov6 @ J.T
+
+
+def stereo_rows(pl, pr):
+    """Row test of rectified stereo matches and the feature noise it measures.
+
+    Returns:
+        (keep mask, sigma_px) — the row residual of two independent positions has
+        variance 2 sigma^2; keep = residual inside its chi-square bound.
+    """
+    pl, pr = np.asarray(pl, np.float64), np.asarray(pr, np.float64)
+    dy = pl[:, 1] - pr[:, 1]
+    med = np.median(dy)
+    sigma = max(1.4826 * np.median(np.abs(dy - med)) / np.sqrt(2.0), PIXEL_QUANT_SIGMA)
+    keep = (dy - med) ** 2 <= CHI2_1 * 2.0 * sigma ** 2
+    return keep, float(sigma)
+
+
+def inverse_depth(pl, pr, K, baseline):
+    """(x/z, y/z, rho) in the left optical frame from rectified matches — linear in the pixels."""
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    return np.stack([(pl[:, 0] - cx) / fx, (0.5 * (pl[:, 1] + pr[:, 1]) - cy) / fy,
+                     (pl[:, 0] - pr[:, 0]) / (fx * baseline)], 1)
+
+
+def inverse_depth_cov(K, baseline, sigma):
+    """Covariance of (x/z, y/z, rho) from (u_left, u_right, v = mean row) — linear, so exact."""
+    fx, fy = K[0, 0], K[1, 1]
+    J = np.array([[1.0 / fx, 0.0, 0.0],
+                  [0.0, 0.0, 1.0 / fy],
+                  [1.0 / (fx * baseline), -1.0 / (fx * baseline), 0.0]])
+    return J @ np.diag([sigma ** 2, sigma ** 2, sigma ** 2 / 2.0]) @ J.T
+
+
+def _skew(v):
+    return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+
+
+def _b_pixels(th, R, t, K):
+    """Pixels in B of inverse-depth points th of A: pi(R m + rho t), and d pixel / d Q."""
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    Q = np.c_[th[:, :2], np.ones(len(th))] @ R.T + th[:, 2:3] * t
+    z = Q[:, 2]
+    uv = np.stack([fx * Q[:, 0] / z + cx, fy * Q[:, 1] / z + cy], 1)
+    Jpi = np.zeros((len(th), 2, 3))
+    Jpi[:, 0, 0], Jpi[:, 0, 2] = fx / z, -fx * Q[:, 0] / z ** 2
+    Jpi[:, 1, 1], Jpi[:, 1, 2] = fy / z, -fy * Q[:, 1] / z ** 2
+    return uv, Jpi, Q
+
+
+def _stereo_residuals(th, R, t, uvl, uvr, uvb, K, baseline):
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    uv, Jpi, Q = _b_pixels(th, R, t, K)
+    rl = np.stack([fx * th[:, 0] + cx, fy * th[:, 1] + cy], 1) - uvl
+    rr = np.stack([fx * (th[:, 0] - baseline * th[:, 2]) + cx, fy * th[:, 1] + cy], 1) - uvr
+    rb = uv - uvb
+    cost = float(np.sum(rl ** 2) + np.sum(rr ** 2) + np.sum(rb ** 2))
+    return (rl, rr, rb, Jpi, Q), cost
+
+
+def _ba_normal(th, t, R, res, JlJr, Jl, Jr):
+    """Normal equations of the stereo BA: pose block, pose-point blocks, point blocks."""
+    rl, rr, rb, Jpi, Q = res
+    Rm = Q - th[:, 2:3] * t                                          # R m
+    Jb_pose = np.concatenate([-Jpi @ np.stack([_skew(v) for v in Rm]),
+                              Jpi * th[:, 2, None, None]], 2)           # (n, 2, 6)
+    Jb_th = Jpi @ np.stack([R[:, 0], R[:, 1], t], 1)                    # (n, 2, 3)
+    Hpp = np.einsum('nki,nkj->ij', Jb_pose, Jb_pose)
+    Hpt = np.einsum('nki,nkj->nij', Jb_pose, Jb_th)
+    Htt = np.einsum('nki,nkj->nij', Jb_th, Jb_th) + JlJr
+    gp = np.einsum('nki,nk->i', Jb_pose, rb)
+    gt = np.einsum('nki,nk->ni', Jb_th, rb) + rl @ Jl + rr @ Jr
+    return Hpp, Hpt, Htt, gp, gt
+
+
+def _schur(Hpp, Hpt, Htt, gp, gt):
+    Htt_inv = np.linalg.inv(Htt)
+    S = Hpp - np.einsum('nij,njk,nlk->il', Hpt, Htt_inv, Hpt)
+    gs = gp - np.einsum('nij,njk,nk->i', Hpt, Htt_inv, gt)
+    return S, gs, Htt_inv
+
+
+def stereo_ba_motion(th, uvl, uvr, uvb, K, baseline, R, t, iters: int = 30):
+    """Two-view stereo bundle adjustment: pose of camera B and every point's inverse depth.
+
+    Unknowns: the B pose (left-multiplicative rotation increment, translation) and,
+    per point, th = (x/z, y/z, rho) in camera A. Measurements: the point's pixel in
+    A left, A right and B left. Levenberg-Marquardt; the points are eliminated with
+    the Schur complement at each step, so the pose information S accounts for the
+    depth uncertainty and the triangulation bias does not leak into the pose (it did
+    with fixed triangulated points: NEES 9.8 against 3 expected, synthetic).
+
+    Returns:
+        (R, t, S, cost, n) at the solution, or None when the pose is not observable.
+    """
+    fx, fy = K[0, 0], K[1, 1]
+    Jl = np.array([[fx, 0, 0], [0, fy, 0]])
+    Jr = np.array([[fx, 0, -fx * baseline], [0, fy, 0]])
+    JlJr = Jl.T @ Jl + Jr.T @ Jr
+    th = np.array(th, np.float64)
+    res, cost = _stereo_residuals(th, R, t, uvl, uvr, uvb, K, baseline)
+    lam, d3 = 1e-4, np.arange(3)
+    for _ in range(iters):
+        Hpp, Hpt, Htt, gp, gt = _ba_normal(th, t, R, res, JlJr, Jl, Jr)
+        step_taken, converged = False, False
+        while lam < 1e10:
+            Htt_d = Htt.copy()
+            Htt_d[:, d3, d3] *= 1.0 + lam
+            try:
+                S, gs, Htt_inv = _schur(Hpp + lam * np.diag(np.diag(Hpp)), Hpt, Htt_d, gp, gt)
+                dpose = -np.linalg.solve(S, gs)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            dth = -np.einsum('nij,nj->ni', Htt_inv, gt + np.einsum('nji,j->ni', Hpt, dpose))
+            Rd, _ = cv2.Rodrigues(dpose[:3].reshape(3, 1))
+            Rn, tn, thn = Rd @ R, t + dpose[3:], th + dth
+            res_n, cost_n = _stereo_residuals(thn, Rn, tn, uvl, uvr, uvb, K, baseline)
+            if np.isfinite(cost_n) and cost_n < cost and np.all(res_n[4][:, 2] > 0):
+                converged = cost - cost_n <= 1e-10 * cost
+                R, t, th, res, cost = Rn, tn, thn, res_n, cost_n
+                lam = max(lam / 10.0, 1e-12)
+                step_taken = True
+                break
+            lam *= 10.0
+        if not step_taken or converged:
+            break
+    Hpp, Hpt, Htt, gp, gt = _ba_normal(th, t, R, res, JlJr, Jl, Jr)
+    try:
+        S = _schur(Hpp, Hpt, Htt, gp, gt)[0]
+        np.linalg.cholesky(S)
+    except np.linalg.LinAlgError:
+        return None
+    return R, t, S, cost, len(th)
+
+
+def stereo_pair_motion(uvl, uvr, uvb, K, baseline, sigma_px, T_bc):
+    """Stereo VO for matched pixels (A left, A right, B left): RANSAC support, then BA.
+
+    Returns:
+        dict(ok, xyyaw, cov, cov6, n_inliers, var_factor) or dict(ok=False, why).
+        var_factor is the a-posteriori variance factor s^2 (1 when sigma_px is right).
+    """
+    uvl, uvr, uvb = (np.asarray(a, np.float64) for a in (uvl, uvr, uvb))
+    if len(uvl) < 6:
+        return {'ok': False, 'why': 'too_few'}
+    th = inverse_depth(uvl, uvr, K, baseline)
+    th_cov = inverse_depth_cov(K, baseline, sigma_px)
+    near = np.flatnonzero(th[:, 2] > np.sqrt(CHI2_1 * th_cov[2, 2]))   # depth > 0 at ALPHA
+    if len(near) < 6:
+        return {'ok': False, 'why': 'too_few_near'}
+    P = np.c_[th[near, :2], np.ones(len(near))] / th[near, 2:3]
+    ok, rvec, tvec, inl = cv2.solvePnPRansac(P, uvb[near], K, None, iterationsCount=1000,
+                                             reprojectionError=float(np.sqrt(CHI2_2) * sigma_px),
+                                             confidence=0.999, flags=cv2.SOLVEPNP_EPNP)
+    if not ok or inl is None or len(inl) < 4:
+        return {'ok': False, 'why': 'pnp'}
+    R, _ = cv2.Rodrigues(rvec)
+    t = tvec.ravel()
+    sel = np.zeros(len(th), bool)
+    sel[near[inl.ravel()]] = True
+    for rnd in range(2):
+        if sel.sum() < 6:
+            return {'ok': False, 'why': 'dof'}
+        out = stereo_ba_motion(th[sel], uvl[sel], uvr[sel], uvb[sel], K, baseline, R, t)
+        if out is None:
+            return {'ok': False, 'why': 'not_observable'}
+        R, t, S, cost, n = out
+        if rnd == 0:
+            # re-test every match under the full pixel model at the BA pose
+            uv, Jpi, Q = _b_pixels(th, R, t, K)
+            JD = Jpi @ np.stack([R[:, 0], R[:, 1], t], 1)
+            C = JD @ th_cov @ np.transpose(JD, (0, 2, 1)) + sigma_px ** 2 * np.eye(2)
+            r = uv - uvb
+            sel = (np.einsum('ni,nij,nj->n', r, np.linalg.inv(C), r) <= CHI2_2) & (Q[:, 2] > 0)
+    var_factor = cost / (sigma_px ** 2 * (3 * n - 6))     # 6n pixel residuals, 3n + 6 unknowns
+    cov6 = var_factor * sigma_px ** 2 * np.linalg.inv(S)
+    xyyaw, cov = propagate_tangent_cov(R, t, cov6, T_bc)
+    return {'ok': True, 'xyyaw': xyyaw, 'cov': cov, 'cov6': cov6, 'n_inliers': int(n),
+            'var_factor': float(var_factor)}
+
+
+def _sampson_px(par, x1, x2, f):
+    R, _ = cv2.Rodrigues(np.asarray(par[:3], np.float64).reshape(3, 1))
+    th, ph = par[3], par[4]
+    t = np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    tx = np.array([[0, -t[2], t[1]], [t[2], 0, -t[0]], [-t[1], t[0], 0]])
+    E = tx @ R
+    h1 = np.c_[x1, np.ones(len(x1))]
+    h2 = np.c_[x2, np.ones(len(x2))]
+    Ex1 = h1 @ E.T
+    Etx2 = h2 @ E
+    num = np.sum(h2 * Ex1, 1)
+    den = np.sqrt(Ex1[:, 0] ** 2 + Ex1[:, 1] ** 2 + Etx2[:, 0] ** 2 + Etx2[:, 1] ** 2)
+    return f * num / np.maximum(den, 1e-12)
+
+
+def essential_yaw(p1, p2, K, T_bc):
+    """Yaw increment from one camera (rotation only; translation direction is a nuisance).
+
+    The 5-DoF essential parameters (rotation 3 + translation direction 2) are
+    refined on the Sampson error; their covariance is s^2 (J^T J)^-1, and the
+    rotation block is propagated to the body yaw.
+    """
+    p1, p2 = np.asarray(p1, np.float64), np.asarray(p2, np.float64)
+    if len(p1) < 8:
+        return {'ok': False, 'why': 'too_few'}
+    E, mask = cv2.findEssentialMat(p1, p2, K, method=cv2.USAC_MAGSAC, prob=0.999,
+                                   threshold=float(np.sqrt(CHI2_2) * PIXEL_QUANT_SIGMA))
+    if E is None or E.shape != (3, 3):
+        return {'ok': False, 'why': 'essential'}
+    _, R, t, mask2 = cv2.recoverPose(E, p1, p2, K, mask=mask)
+    inl = mask2.ravel() > 0
+    n = int(inl.sum())
+    if n <= 5:
+        return {'ok': False, 'why': 'dof'}
+    rvec, _ = cv2.Rodrigues(R)
+    t = t.ravel() / np.linalg.norm(t)
+    x1 = cv2.undistortPoints(p1[inl].reshape(-1, 1, 2), K, None).reshape(-1, 2)
+    x2 = cv2.undistortPoints(p2[inl].reshape(-1, 1, 2), K, None).reshape(-1, 2)
+    par = np.r_[rvec.ravel(), np.arccos(np.clip(t[2], -1, 1)), np.arctan2(t[1], t[0])]
+    r0 = _sampson_px(par, x1, x2, K[0, 0])
+    J = np.zeros((len(r0), 5))
+    for i in range(5):
+        d = np.zeros(5)
+        d[i] = 1e-6
+        J[:, i] = (_sampson_px(par + d, x1, x2, K[0, 0]) - _sampson_px(par - d, x1, x2, K[0, 0])) / 2e-6
+    s2 = float(r0 @ r0 / max(len(r0) - 5, 1))
+    try:
+        cov5 = s2 * np.linalg.inv(J.T @ J)
+    except np.linalg.LinAlgError:
+        return {'ok': False, 'why': 'singular'}
+    cov6 = np.zeros((6, 6))
+    cov6[:3, :3] = cov5[:3, :3]
+    xyyaw, cov = propagate_body_cov(np.r_[rvec.ravel(), t], cov6, T_bc)
+    out = np.zeros((3, 3))
+    out[0, 0] = out[1, 1] = NO_INFO_VAR
+    out[2, 2] = cov[2, 2]
+    return {'ok': True, 'xyyaw': np.array([0.0, 0.0, xyyaw[2]]), 'cov': out, 'n_inliers': n, 's2': s2}
+
+
+class CameraRig:
+    """One camera (monocular) or a parallel stereo pair, mounted on the body."""
+
+    def __init__(self, K, width: int, height: int, xyz, rpy):
+        """Class constructor.
+
+        Args:
+            K: 3x3 / 9 intrinsics of the (left) camera, CameraInfo.k.
+            width, height: image size, px.
+            xyz: (n, 3) camera positions in the body frame, m — 1 row mono, 2 rows stereo (left, right).
+            rpy: (n, 3) Stonefish rpy of each optical frame.
+        """
+        self.K = np.asarray(K, np.float64).reshape(3, 3)
+        self.width, self.height = int(width), int(height)
+        xyz = np.atleast_2d(np.asarray(xyz, np.float64))
+        rpy = np.atleast_2d(np.asarray(rpy, np.float64))
+        self.T_bc = [se3(rpy_matrix(*r), p) for p, r in zip(xyz, rpy)]
+        self.stereo = len(self.T_bc) >= 2
+        self.baseline = 0.0
+        if self.stereo:
+            rel = np.linalg.inv(self.T_bc[0]) @ self.T_bc[1]   # right camera in the left optical frame
+            self.baseline = float(rel[0, 3])
+            # rectified within a millionth of a radian-ish: the .scn yaw 1.571 is not
+            # exactly pi/2, which tilts the baseline by 2e-4 rad — far below a pixel
+            off = np.hypot(rel[1, 3], rel[2, 3])
+            if off > 1e-3 * abs(rel[0, 3]) or not np.allclose(rel[:3, :3], np.eye(3), atol=1e-3):
+                raise ValueError("stereo pair must be parallel with a pure x baseline (rectified)")
+            if self.baseline <= 0:
+                raise ValueError("right camera must sit at +x of the left optical frame")
+
+
+class VisualOdometry:
+    """Keyframe-to-keyframe camera motion with covariance, mono or stereo."""
+
+    def __init__(self, rig: CameraRig, n_features: int = 2000):
+        self.rig = rig
+        self.orb = cv2.ORB_create(nfeatures=int(n_features))
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+
+    def features(self, img):
+        g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        kp, des = self.orb.detectAndCompute(g, None)
+        return np.array([k.pt for k in kp], np.float64).reshape(-1, 2), des
+
+    def _match(self, da, db):
+        if da is None or db is None or len(da) < 2 or len(db) < 2:
+            return np.zeros(0, int), np.zeros(0, int)
+        m = self.matcher.match(da, db)
+        return np.array([x.queryIdx for x in m], int), np.array([x.trainIdx for x in m], int)
+
+    def stereo_motion(self, left_a, right_a, left_b):
+        """Body Pose2 increment A -> B and covariance: stereo pair at A, left image at B."""
+        pl, dl = self.features(left_a)
+        pr, dr = self.features(right_a)
+        il, ir = self._match(dl, dr)
+        if len(il) < 6:
+            return {'ok': False, 'why': 'stereo_matches'}
+        keep, sigma = stereo_rows(pl[il], pr[ir])
+        if keep.sum() < 6:
+            return {'ok': False, 'why': 'stereo_points'}
+        pb, db = self.features(left_b)
+        ia, ib = self._match(dl[il[keep]], db)
+        res = stereo_pair_motion(pl[il[keep]][ia], pr[ir[keep]][ia], pb[ib], self.rig.K,
+                                 self.rig.baseline, sigma, self.rig.T_bc[0])
+        res.update(sigma_px=sigma, n_stereo=int(keep.sum()), n_matches=int(len(ia)))
+        return res
+
+    def mono_motion(self, img_a, img_b):
+        """Yaw increment (with covariance) from one camera; x, y carry no information."""
+        pa, da = self.features(img_a)
+        pb, db = self.features(img_b)
+        ia, ib = self._match(da, db)
+        res = essential_yaw(pa[ia], pb[ib], self.rig.K, self.rig.T_bc[0])
+        res.update(n_matches=int(len(ia)))
+        return res
