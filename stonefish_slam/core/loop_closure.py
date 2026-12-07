@@ -11,8 +11,9 @@ with tests derived from the pose uncertainty, at one confidence level shared wit
    sigma points). The j with the largest E[ov] is tried; E[ov] == 0 means no attempt.
 3. **Initialisation** — the existing SHGO global search, inside the chi-square box of
    Sigma instead of +-5 sigma.
-4. **Registration and covariance** — the existing multi-start ICP + MinCovDet sample
-   covariance (``Localization.compute_icp_with_cov``).
+4. **Registration and covariance** — multi-start ICP + MinCovDet sample covariance, fitted
+   in the SE(2) tangent space so opposite-heading loops (theta near +-pi) do not wrap
+   (``LoopClosure.icp_sample_cov``; ``Localization.compute_icp_with_cov`` fits raw angles).
 5. **Verification** — Mahalanobis test of the ICP result against the graph prediction,
    d^2 = e^T (Sigma_prior + Sigma_icp)^-1 e <= chi2_3(confidence); replaces the 5 m / 30 deg
    and overlap-count gates.
@@ -28,6 +29,7 @@ covariances, the sonar points and the altimeter.
 from __future__ import annotations
 
 import logging
+import time
 from collections import defaultdict, deque
 from typing import Callable, Optional
 
@@ -35,6 +37,7 @@ import gtsam
 import numpy as np
 from scipy.optimize import shgo
 from scipy.stats import chi2
+from sklearn.covariance import MinCovDet
 
 from stonefish_slam.core.types import STATUS, ICPResult, InitializationResult
 from stonefish_slam.utils.conversions import X
@@ -335,6 +338,44 @@ class LoopClosure:
         ret.source_pose_samples = np.array(samples)
         return ret
 
+    def icp_sample_cov(self, source: np.ndarray, target: np.ndarray, guesses):
+        """Multi-start ICP; mean and covariance of the converged results on SE(2).
+
+        ``Localization.compute_icp_with_cov`` fits MinCovDet to raw (x, y, theta): for a loop
+        seen with opposite headings theta sits near +-pi, the samples straddle the wrap and
+        the fitted mean angle lands anywhere in between (measured: 112 deg off on the
+        end-to-end test, translation still right) with a variance that lets it through
+        every chi-square test. Here every sample is a tangent vector Log(ref^-1 T) at the
+        best-cost start ref, so nothing wraps; the mean is ref Exp(m) and the covariance is
+        moved to the mean's tangent space. Same 2 s budget and the same floor
+        (``slam_icp_noise``) as the legacy function.
+
+        Returns (message, Pose2 or None, 3x3 covariance or None).
+        """
+        src, tgt = np.asarray(source, np.float32), np.asarray(target, np.float32)
+        samples, start = [], time.time()
+        for g in guesses:
+            msg, T = self.loc.icp.compute(src, tgt, g.matrix())
+            if msg == 'success':
+                samples.append(gtsam.Pose2(float(T[0, 2]), float(T[1, 2]), float(np.arctan2(T[1, 0], T[0, 0]))))
+            if time.time() - start >= 2.0:
+                break
+        if len(samples) < 5:
+            return 'Too few samples for covariance computation', None, None
+        ref = samples[0]
+        xi = np.array([gtsam.Pose2.Logmap(ref.between(s)) for s in samples])
+        try:
+            fit = MinCovDet(store_precision=False, support_fraction=0.8).fit(xi)
+        except (ValueError, np.linalg.LinAlgError):
+            return 'Failed to calculate covariance', None, None
+        step = gtsam.Pose2.Expmap(fit.location_)
+        A = se2_adjoint(step.inverse())
+        cov = A @ fit.covariance_ @ A.T
+        floor = np.diag(self.loc.icp_odom_sigmas) ** 2
+        if np.linalg.det(cov) < np.linalg.det(floor):
+            cov = floor
+        return 'success', ref.compose(step), 0.5 * (cov + cov.T)
+
     # ----------------------------------------------------------------- PCM
     def _path_cov_fn(self):
         """Joint-marginal relative covariance between two keys, or the independent bound."""
@@ -462,7 +503,7 @@ class LoopClosure:
             return False
         ret = ICPResult(init, use_samples=True)
         guesses = (ret.initial_transforms or [])[: self.cov_samples]
-        msg, z, cov, _ = self.loc.compute_icp_with_cov(ret.source_points, ret.target_points, guesses)
+        msg, z, cov = self.icp_sample_cov(ret.source_points, ret.target_points, guesses)
         if msg != 'success':
             self.counters['icp_fail'] += 1
             self.log(f"{head} stage=icp_fail why={msg} {pr}")

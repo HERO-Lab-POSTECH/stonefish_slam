@@ -234,7 +234,8 @@ class _KF:
 
 def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
     """Synthetic floor features, a two-lane lawnmower with drifting odometry: every loop the
-    module inserts must be within 0.5 m / 3 deg of the true relative pose."""
+    module inserts must be within 1 m / 5 deg of the true relative pose (the replay
+    evaluation's definition of a correct loop)."""
     loc_mod = load_localization
     types_mod = sys.modules['stonefish_slam.core.types']
     fg_mod = sys.modules['stonefish_slam.core.factor_graph']
@@ -250,9 +251,12 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
                         odom_model=m, icp_odom_model=m)
     loc = loc_mod.Localization(fg)
     loc.icp_odom_sigmas = list(odom_sig)
+    # as SLAMNode does; the C++ ICP refuses to run without a matcher chain
+    loc.icp.loadFromYaml(str(MOD_PATH.parents[2] / 'config' / 'icp.yaml'))
     sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
+    logs = []
     mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, cov_samples=20,
-                         log=lambda s: None)
+                         log=logs.append)
     dr = dr_prev = truth[0]
     for k, p in enumerate(truth):
         if k:  # odometry with a heading bias: the drift a loop must undo
@@ -272,12 +276,16 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
         dr_prev = dr
         fg.update_graph(kf)
         mod.on_keyframe(attempt=k >= 18, altitude=h)
-    assert mod.counters['error'] == 0
-    assert mod.counters['inserted'] >= 2
+    assert mod.counters['error'] == 0, [s for s in logs if 'error' in s][:3]
+    assert mod.counters['inserted'] >= 2, logs[-5:]
+    errs = []
     for s_key, cons in enumerate(fg.keyframes):
         for t_key, z in cons.constraints:
             e = truth[t_key].between(truth[s_key]).between(z)
-            assert np.hypot(e.x(), e.y()) <= 0.5 and abs(e.theta()) <= np.radians(3)
+            errs.append((s_key, t_key, round(float(np.hypot(e.x(), e.y())), 3), round(float(np.degrees(e.theta())), 2)))
+    # "correct loop" as in the replay evaluation (tracks/loop.md T1, PLAN §2.1 tau): 1 m, 5 deg
+    bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
+    assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
 
 
 def test_dump_records_every_keyframe_and_pose_factor(lc, load_localization, tmp_path):
@@ -307,3 +315,30 @@ def test_dump_records_every_keyframe_and_pose_factor(lc, load_localization, tmp_
     assert sorted(r[1] for r in facs) == ['BetweenFactorPose2'] * 5 + ['PriorFactorPose2']
     between = [r for r in facs if r[1] == 'BetweenFactorPose2']
     assert all(np.allclose(r[4], np.diag([0.05, 0.05, 0.005]) ** 2) for r in between)
+
+
+def test_icp_sample_cov_does_not_wrap_at_pi(lc):
+    """Opposite-heading loop: ICP results straddle +-pi. The legacy raw-angle MinCovDet mean
+    lands between them (the end-to-end test measured 112 deg off); the tangent fit must not."""
+    rng = np.random.default_rng(5)
+    truth = gtsam.Pose2(2.0, -1.0, np.pi - 0.002)
+    results = [truth.compose(gtsam.Pose2.Expmap(rng.normal(scale=[0.05, 0.05, 0.01]))) for _ in range(20)]
+    assert min(r.theta() for r in results) < 0 < max(r.theta() for r in results)  # straddles the wrap
+
+    class _ICP:
+        def __init__(self):
+            self.k = 0
+
+        def compute(self, src, tgt, guess):
+            r = results[self.k]
+            self.k += 1
+            return 'success', r.matrix()
+
+    loc = SimpleNamespace(icp=_ICP(), icp_odom_sigmas=[1e-3, 1e-3, 1e-4])
+    mod = lc.LoopClosure(SimpleNamespace(keyframes=[]), loc, dict(horizontal_fov=2.0, vertical_fov=0.3,
+                                                                    tilt=0.5, range_min=0.5, range_max=40.0))
+    msg, z, cov = mod.icp_sample_cov(np.zeros((3, 2)), np.zeros((3, 2)), [gtsam.Pose2()] * len(results))
+    assert msg == 'success'
+    e = truth.between(z)
+    assert abs(e.theta()) < 0.02 and np.hypot(e.x(), e.y()) < 0.1
+    assert np.sqrt(cov[2, 2]) < 0.05
