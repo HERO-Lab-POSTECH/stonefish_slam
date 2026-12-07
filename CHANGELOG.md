@@ -20,7 +20,10 @@ All notable changes to this project will be documented in this file.
     샘플 중 마지막 것만 남겼다(fancy-index 대입) — `np.maximum.at` 으로 고쳐 프레임 내부에서도 최댓값이
     남는다(`P4_FLAGS.md` 해결 항목). `ema` 분기는 그대로
   - `sonar.effective_range_max` — 극좌표 영상의 먼 행을 자르고 `num_bins`·`range_max` 를 같이
-    줄여 피처·FFT·지도가 짧은 소나를 본다. 원본과 달리 켰을 때만 자른다. semantic 과 병용 불가
+    줄여 피처·FFT·지도가 짧은 소나를 본다. 원본과 달리 켰을 때만 자른다. semantic 과 병용 불가.
+    자르기는 FeatureExtraction 의 행 모형((rmax−rmin)/(n−1))만 정확히 보존한다 — 2D/3D 매퍼
+    ((rmax−rmin)/n)와 FFT(rmax/n)는 행 간격이 조금 옮겨진다(FFT 10 m 에서 +3.3 %, 30 m 에서 +0.35 %).
+    센서 모형 통일 때 다룬다(`P4_FLAGS.md`)
   - launch 인자 `mapping_pose_source`·`map_fusion_2d`·`effective_range`(빈 값 = yaml)
   - `config/v2_7_scenario_overrides.yaml`(real_bag 프로파일 위에 얹는 v2.7 차분),
     `scripts/run_v2_7_scenario.sh`(하드코딩 경로 → `SCENARIO_DIR`/`KAIST_BAG`·`LIG_BAG`·`WS_SETUP`),

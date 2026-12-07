@@ -1,11 +1,17 @@
 """`sonar.effective_range_max` — cut the far band off every polar image, consistently.
 
 The SLAM node shrinks `sonar.num_bins`/`sonar.range_max` and crops the far rows
-of each image. Every consumer maps a row to a range with
-``range_max - row / (num_bins - 1) * (range_max - range_min)``, so the contract is:
-**a kept row must decode to the same range it had before the cut.** If the shrunk
-geometry and the crop disagree by even one row, every point shifts by one range
-bin (~8 cm) — silently.
+of each image. FeatureExtraction maps a row to a range with
+``range_max - row / (num_bins - 1) * (range_max - range_min)``, and the contract
+pinned here is for that model: **a kept row must decode to the same range it had
+before the cut.** If the shrunk geometry and the crop disagree by even one row,
+every point shifts by one range bin (~8 cm) — silently.
+
+Not every consumer uses that model: the 2D/3D mappers step by
+``(range_max - range_min) / num_bins`` and FFT by ``range_max / num_bins``
+(core/localization_fft.py polar_to_cartesian), so under the crop their row step
+moves slightly — FFT +3.3 % at a 10 m effective range, +0.35 % at 30 m. That is
+recorded in P4_FLAGS.md and left to the sensor-model unification.
 
 utils/sonar.py is numpy-only (load_module). FeatureExtraction is driven end to end
 with its CFAR detector replaced by `img > 0`, so the crop is visible in the peaks.

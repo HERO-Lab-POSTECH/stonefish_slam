@@ -361,3 +361,29 @@ accumulator` 의 기존 `mean_err`)이 수정 전후 비교로 답한다 — 신
 - **수정안**: `np.maximum.at(map_flat, linear_indices, intensities_valid)`. 이식 범위에서 동작을 바꾸지
   않으려고 미수정 — 고치면 그 xfail 이 XPASS 로 실패하므로 함께 걷는다. 같은 last-write-wins 는 `ema`
   분기에도 있으나(기존 동작) 거기는 "가장 강한 관측" 같은 약속이 없다.
+
+## 소나 행 → 거리 모형이 소비자마다 셋 — 유효 거리 자르기가 FFT 척도를 옮긴다 (2026-12-07, 미수정)
+
+- **출처**: `feat/v27-scenario-port` 의 `sonar.effective_range_max` 적대 검토(이식 검토 지적 8).
+- **사실**: 같은 극좌표 영상의 행 i 를 세 곳이 서로 다른 식으로 거리로 바꾼다.
+
+  | 소비자 | 행 간격 | 위치 |
+  |:--|:--|:--|
+  | FeatureExtraction (ICP 점군) | (rmax − rmin)/(n − 1), 행 0 = rmax, 행 n−1 = rmin | `core/feature_extraction.py` |
+  | 2D·3D 매퍼 | (rmax − rmin)/n | `core/mapping_2d.py:236,308`, `core/mapping_3d.py:156,1036` |
+  | FFT 직교변환 | rmax/n (0 ~ rmax) | `core/localization_fft.py:320` `polar_to_cartesian` |
+
+  자르지 않아도 FFT 는 FeatureExtraction 보다 행 간격이 +1.06 %(0.0800 대 0.0792 m), 매퍼는 −0.20 % 다.
+- **유효 거리 자르기의 영향**: 자르기는 FeatureExtraction 모형을 정확히 보존하도록 짰다(`test_effective_range.py`).
+  나머지는 자르기 전 대비 행 간격이 옮겨진다(rmin 0.5, rmax 40, n 500 기준, `effective_range_geometry`):
+
+  | 유효 거리 | bins | 매퍼 | FFT |
+  |--:|--:|--:|--:|
+  | 30 m | 374 | −0.07 % | +0.35 % |
+  | 20 m | 247 | −0.21 % | +1.08 % |
+  | 10 m | 121 | −0.63 % | **+3.30 %** |
+
+  FFT 의 병진은 `cart_range_resolution`(= 이 행 간격)으로 픽셀을 미터로 바꾸므로 시드 병진이 그만큼 커진다.
+- **미수정 이유**: 행 → 거리 함수를 하나로 모으는 센서 모형 통일(다음 리팩토링 사이클)의 일이다. 지금 FFT 만
+  고치면 기존 런의 FFT 척도가 바뀐다. 김민종이 지도를 비교한 30 m 에서는 +0.35 % 로 작고, 10 m 처럼 짧게
+  자를수록 커진다 — 짧게 자르는 실험 전에 이 항목을 먼저 소화할 것.
