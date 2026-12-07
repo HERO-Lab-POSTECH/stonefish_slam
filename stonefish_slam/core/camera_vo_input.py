@@ -256,9 +256,14 @@ class CameraVOInput:
         if not res['ok']:
             return None, res
         z = gtsam.Pose2(*[float(v) for v in res['xyyaw']])
+        cov = self.cov_scale * np.asarray(res['cov'], np.float64)
         if ea['D'] is not None and eb['D'] is not None:      # image instants -> keyframe instants
-            z = _pose2(ea['D']).compose(z).compose(_pose2(eb['D']).inverse())
-        return (z, self.cov_scale * np.asarray(res['cov'], np.float64)), res
+            Db = _pose2(eb['D'])
+            z = _pose2(ea['D']).compose(z).compose(Db.inverse())
+            # z Exp(d) Db^-1 = (z Db^-1) Exp(Ad(Db) d): the right-perturbation covariance follows
+            Ad = Db.AdjointMap()
+            cov = Ad @ cov @ Ad.T
+        return (z, cov), res
 
     def factor(self, t_kf: float, prev_key, key: int):
         """Call at every keyframe (the first only stores its features).
