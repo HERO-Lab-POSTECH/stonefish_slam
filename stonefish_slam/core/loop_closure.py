@@ -554,6 +554,10 @@ class LoopClosure:
                     cov, robust = None, True
             else:
                 cov, robust = np.asarray(nm.covariance()), False
+                if not np.all(np.isfinite(cov)) and isinstance(nm, gtsam.noiseModel.Diagonal):
+                    # a direction left free (zero precision, e.g. odom_heading_sigma's position-only
+                    # increment and heading-only prior): covariance() is NaN, keep the precisions (1-D)
+                    cov = np.asarray(nm.precisions())
             recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
         self.dumped_factors = factors.size()
         with open(self.dump_path, 'ab') as fh:

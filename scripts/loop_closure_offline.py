@@ -129,7 +129,9 @@ def main():
             fg.keyframes[-1].pose.compose(gtsam.Pose2(*kfs[k - 1][3]).between(gtsam.Pose2(*dr)))
         kf = _Keyframe(t, gtsam.Pose2(*dr), init, points)
         for _, kind, keys, meas, cov, robust in by_key.get(key, []):
-            model = gtsam.noiseModel.Gaussian.Covariance(cov)
+            # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma)
+            model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov)) if np.ndim(cov) == 1 else \
+                gtsam.noiseModel.Gaussian.Covariance(cov)
             if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
                 model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
             if kind == 'PriorFactorPose2':

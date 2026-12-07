@@ -437,3 +437,33 @@ def test_dump_survives_a_robust_factor_it_cannot_read_back(lc, load_localization
                 break
     robust = [r for r in recs if r[0] == 'factor' and r[5] is True]
     assert len(robust) == 1 and robust[0][1] == 'PriorFactorPose2' and robust[0][4] is None
+
+
+def test_dump_keeps_precisions_of_a_factor_with_a_free_direction(lc, load_localization, tmp_path):
+    """odom_heading_sigma puts a heading-only prior and position-only increments in the graph:
+    their covariance() is NaN, so the dump keeps the precisions (1-D) instead."""
+    import pickle
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()[:3]
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.points = np.zeros((4, 2), np.float32)
+    prec = np.array([0.0, 0.0, 1.0 / 4.36e-3 ** 2])
+    g = gtsam.NonlinearFactorGraph()
+    g.add(gtsam.PriorFactorPose2(lc.X(2), poses[2], gtsam.noiseModel.Diagonal.Precisions(prec)))
+    fg.isam.update(g, gtsam.Values())
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    path = tmp_path / 'dump.pkl'
+    lc.LoopClosure(fg, localization=None, sonar=sonar, dump_path=str(path)).dump(altitude=5.0)
+    recs = []
+    with open(path, 'rb') as fh:
+        while True:
+            try:
+                recs.append(pickle.load(fh))
+            except EOFError:
+                break
+    priors = [r for r in recs if r[0] == 'factor' and r[1] == 'PriorFactorPose2']
+    free = [r for r in priors if np.ndim(r[4]) == 1]
+    assert len(free) == 1 and np.allclose(free[0][4], prec)
+    assert all(np.all(np.isfinite(r[4])) for r in recs if r[0] == 'factor' and r[4] is not None)
