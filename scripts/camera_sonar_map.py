@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Seungmin Kim
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline camera and sonar 3D maps of a recorded sim run, integrated and scored.
+
+    build     sensor frames at the SLAM keyframes + a pose source ->
+              camera, sonar (new FLS model) and deployed-sonar (SonarMapping3D) maps
+    evaluate  maps -> M1a/M1b, T1, T2 and 2D metrics against the scene mesh
+
+Inputs of `build`:
+    --data      frames extracted from the bag: left/ right/ fls/ (PNG named by
+                header stamp), pairs.npy, imu.npy, dvl.jsonl, altitude.npy,
+                caminfo.json, and odom.npy (ground truth — read only for
+                --poses gt and for the first-pose alignment)
+    --slam-bag  rosbag2 recorded from slam_node run on dead reckoning:
+                /stonefish_slam/slam/traj and /dead_reck/odom
+
+Pose sources:
+    slam  optimised keyframe poses; between keyframes the dead-reckoning
+          increment from the nearest keyframe (the SLAM node's own scheme)
+    dr    dead reckoning alone
+    gt    simulator ground truth — evaluation reference (T2) only
+
+Ground truth in the slam and dr maps: none in their content. One rigid SE(2)
+transform from the first keyframe (ground truth at that stamp vs estimate at
+that stamp) expresses them in world_ned so the scene mesh can score them — the
+first-pose alignment of PLAN 2.1. Map contents do not depend on it.
+"""
+import argparse
+import glob
+import json
+import os
+import sqlite3
+import time
+import xml.etree.ElementTree as ET
+
+import cv2
+import numpy as np
+import yaml
+from scipy.spatial.transform import Rotation, Slerp
+
+from stonefish_slam.core import camera_ism, sonar_ism
+from stonefish_slam.core.evidence_grid import EvidenceGrid, fuse, prior_from_ranges
+from stonefish_slam.core.stereo_depth import StereoDepth, body_motion, transform
+
+# ----------------------------------------------------------------------------- inputs
+
+
+def stamps_of(folder):
+    files = sorted(glob.glob(os.path.join(folder, '*.png')))
+    return np.array([float(os.path.basename(f)[:-4]) for f in files]), files
+
+
+def scn_sensor_origin(scn_path, name):
+    """<origin xyz rpy> of a sensor in a Stonefish robot file — the camera mounting source."""
+    root = ET.parse(scn_path).getroot()
+    for sensor in root.iter('sensor'):
+        if sensor.get('name') == name:
+            origin = sensor.find('origin')
+            return transform([float(v) for v in origin.get('xyz').split()],
+                             [float(v) for v in origin.get('rpy').split()])
+    raise KeyError(f"sensor {name!r} not in {scn_path}")
+
+
+def ros_params(path):
+    with open(path) as fh:
+        doc = yaml.safe_load(fh)
+    return next(iter(doc.values()))['ros__parameters']
+
+
+def matrix_from(position, quaternion):
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_quat(quaternion).as_matrix()
+    T[:3, 3] = position
+    return T
+
+
+class Trajectory:
+    """Time-stamped 4x4 poses with linear / slerp interpolation."""
+
+    def __init__(self, times, poses):
+        order = np.argsort(times)
+        t, keep = np.unique(np.asarray(times)[order], return_index=True)
+        self.times, self.poses = t, np.asarray(poses)[order][keep]
+        self._slerp = Slerp(self.times, Rotation.from_matrix(self.poses[:, :3, :3]))
+
+    def at(self, t):
+        t = float(np.clip(t, self.times[0], self.times[-1]))
+        T = np.eye(4)
+        T[:3, :3] = self._slerp([t]).as_matrix()[0]
+        T[:3, 3] = [np.interp(t, self.times, self.poses[:, k, 3]) for k in range(3)]
+        return T
+
+
+def read_slam_bag(path):
+    """Keyframe poses (last /slam/traj) with their stamps, and the /dead_reck/odom trajectory."""
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+    from sensor_msgs_py import point_cloud2
+    db = glob.glob(os.path.join(path, '*.db3'))[0]
+    con = sqlite3.connect(db)
+    topics = {r[1]: (r[0], r[2]) for r in con.execute('SELECT id, name, type FROM topics')}
+
+    def messages(name):
+        tid, ttype = topics[name]
+        cls = get_message(ttype)
+        for (data,) in con.execute('SELECT data FROM messages WHERE topic_id = ? ORDER BY timestamp', (tid,)):
+            yield deserialize_message(data, cls)
+
+    counts, stamps, last = [], [], None
+    for msg in messages('/stonefish_slam/slam/traj'):
+        counts.append(msg.width * msg.height)
+        stamps.append(msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec)
+        last = msg
+    rows = np.array([list(p) for p in point_cloud2.read_points(last, field_names=('x', 'y', 'z', 'roll', 'pitch', 'yaw'))],
+                    dtype=float)
+    counts, stamps = np.array(counts), np.array(stamps)
+    # Keyframe i was added in the first traj message that holds i + 1 poses.
+    kf_times = np.array([stamps[np.argmax(counts >= i + 1)] for i in range(len(rows))])
+    kf_poses = np.array([transform(r[:3], (0.0, 0.0, 0.0)) for r in rows])
+    for T, r in zip(kf_poses, rows):
+        T[:3, :3] = Rotation.from_euler('ZYX', [r[5], r[4], r[3]]).as_matrix()
+    dr_t, dr_T = [], []
+    for msg in messages('/dead_reck/odom'):
+        p, o = msg.pose.pose.position, msg.pose.pose.orientation
+        dr_t.append(msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec)
+        dr_T.append(matrix_from([p.x, p.y, p.z], [o.x, o.y, o.z, o.w]))
+    return kf_times, kf_poses, Trajectory(np.array(dr_t), np.array(dr_T))
+
+
+class PoseSource:
+    """Body pose in world_ned at any stamp for one of slam / dr / gt."""
+
+    def __init__(self, kind, gt, kf_times, kf_poses, dr):
+        self.kind, self.kf_times, self.kf_poses, self.dr, self.gt = kind, kf_times, kf_poses, dr, gt
+        self.align = np.eye(4)
+        if kind != 'gt':
+            t0 = kf_times[0]
+            est, ref = self._raw(t0), gt.at(t0)
+            dyaw = np.arctan2(ref[1, 0], ref[0, 0]) - np.arctan2(est[1, 0], est[0, 0])
+            self.align[:3, :3] = Rotation.from_euler('z', dyaw).as_matrix()
+            self.align[:2, 3] = ref[:2, 3] - (self.align[:3, :3] @ est[:3, 3])[:2]
+
+    def _raw(self, t):
+        if self.kind == 'gt':
+            return self.gt.at(t)
+        if self.kind == 'dr':
+            return self.dr.at(t)
+        k = int(np.argmin(np.abs(self.kf_times - t)))
+        return self.kf_poses[k] @ np.linalg.inv(self.dr.at(self.kf_times[k])) @ self.dr.at(t)
+
+    def at(self, t):
+        return self.align @ self._raw(t)
+
+
+def nearest(stamps, t):
+    return int(np.argmin(np.abs(stamps - t)))
+
+
+def box_exit_distance(origin, directions, lower, upper):
+    """Distance along each ray from `origin` (inside the box) to the box boundary (slab method)."""
+    d = np.where(np.abs(directions) < 1e-12, 1e-12, directions)
+    t1, t2 = (np.asarray(lower) - origin) / d, (np.asarray(upper) - origin) / d
+    return np.min(np.maximum(t1, t2), axis=1)
+
+# ----------------------------------------------------------------------------- build
+
+
+def build(args):
+    t_start = time.time()
+    data = args.data
+    os.makedirs(args.out, exist_ok=True)
+    odom = np.load(os.path.join(data, 'odom.npy'))
+    gt = Trajectory(odom[:, 0], np.array([matrix_from(r[1:4], r[4:8]) for r in odom]))
+    kf_times, kf_poses, dr = read_slam_bag(args.slam_bag)
+    poses = PoseSource(args.poses, gt, kf_times, kf_poses, dr)
+
+    left_t, left_files = stamps_of(os.path.join(data, 'left'))
+    right_t, right_files = stamps_of(os.path.join(data, 'right'))
+    fls_t, fls_files = stamps_of(os.path.join(data, 'fls'))
+    if args.frames == 'keyframes':
+        frame_times = kf_times
+    else:                               # a fixed rate (Hz) over the whole run
+        frame_times = np.arange(max(fls_t[0], left_t[0]), min(fls_t[-1], left_t[-1]), 1.0 / float(args.frames))
+    fls_idx = sorted({nearest(fls_t, t) for t in frame_times})
+    cam_idx = sorted({nearest(left_t, t) for t in frame_times})
+    if args.max_frames:                 # smoke runs: an even subset
+        fls_idx = fls_idx[::max(1, len(fls_idx) // args.max_frames)]
+        cam_idx = cam_idx[::max(1, len(cam_idx) // args.max_frames)]
+
+    imu = np.load(os.path.join(data, 'imu.npy'))
+    dvl = [json.loads(line) for line in open(os.path.join(data, 'dvl.jsonl'))]
+    dvl_t = np.array([d['_t'] for d in dvl])
+    # The DVL is mounted rpy (pi, 0, 0) on base_link (bluerov2.scn): body = (x, -y, -z).
+    dvl_v = np.array([[d['velocity']['x'], -d['velocity']['y'], -d['velocity']['z']] for d in dvl])
+    altitude = np.load(os.path.join(data, 'altitude.npy'))[:, 1]
+
+    def motion(t_left, t_right):
+        w = [np.interp(t_left, imu[:, 0], imu[:, 5 + k]) for k in range(3)]
+        v = [np.interp(t_left, dvl_t, dvl_v[:, k]) for k in range(3)]
+        return body_motion(w, v, t_right - t_left)
+
+    def right_of(i):
+        j = nearest(right_t, left_t[i])
+        return right_t[j], right_files[j]
+
+    caminfo = json.load(open(os.path.join(data, 'caminfo.json')))
+    K = np.array(caminfo['left']['k']).reshape(3, 3)
+    size = (caminfo['left']['width'], caminfo['left']['height'])
+    T_bl = scn_sensor_origin(args.scn, 'camera_left')
+    T_br = scn_sensor_origin(args.scn, 'camera_right')
+    # Closest range to resolve: the 1st percentile of the DVL altitude.
+    stereo = StereoDepth(K, size, T_bl, T_br, min_range=float(np.percentile(altitude, 1)))
+
+    sonar_cfg = ros_params(args.slam_yaml)['sonar']
+    geom = sonar_ism.FlsGeometry(sonar_cfg['horizontal_fov'], sonar_cfg['vertical_fov'], sonar_cfg['num_beams'],
+                                 sonar_cfg['num_bins'], sonar_cfg['range_min'], sonar_cfg['range_max'],
+                                 sonar_cfg['sonar_tilt_deg'], sonar_cfg['sonar_position'])
+    res = args.resolution
+
+    # --- calibration from the data itself: stereo noise, echo model, prior
+    calib_cam = cam_idx[::max(1, len(cam_idx) // args.calibration_frames)]
+    pairs = []
+    for i in calib_cam:
+        tr, fr = right_of(i)
+        pairs.append((cv2.imread(left_files[i]), cv2.imread(fr), motion(left_t[i], tr)))
+    sigma_d, mismatch = stereo.calibrate(pairs)
+    calib_fls = fls_idx[::max(1, len(fls_idx) // args.calibration_frames)]
+    hist = np.zeros(sonar_ism.LEVELS)
+    images = [cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE) for i in calib_fls]
+    for im in images:
+        hist += np.bincount(im.ravel(), minlength=sonar_ism.LEVELS)
+    echo = sonar_ism.EchoModel.fit(hist)
+    sonar_ranges = np.concatenate([sonar_ism.first_return_ranges(im, echo, geom) for im in images])
+    cam_ranges = np.concatenate([stereo.measure(l, r, m)['ranges'] for l, r, m in pairs[:10]])
+    rng = np.random.RandomState(0)
+    n = min(len(cam_ranges), np.isfinite(sonar_ranges).sum())
+    prior = prior_from_ranges(res, np.concatenate([rng.choice(cam_ranges, n, replace=False),
+                                                   rng.choice(sonar_ranges[np.isfinite(sonar_ranges)], n,
+                                                              replace=False)]))
+    lower = np.array(args.lower, dtype=float)
+    upper = np.array(args.upper, dtype=float)
+    camera = EvidenceGrid(lower, upper, res, prior)
+    sonar = EvidenceGrid.like(camera)
+    stride = geom.beam_stride(res, float(np.nanmedian(sonar_ranges)))
+    meta = {'poses': args.poses, 'align': poses.align.tolist(), 'prior': prior, 'resolution': res,
+            'sigma_d': sigma_d, 'mismatch': mismatch, 'stereo_max_range': stereo.max_range(),
+            'num_disparities': stereo.num_disparities, 'baseline': stereo.baseline,
+            'echo': echo.to_dict(), 'beam_stride': stride, 'keyframes': int(len(kf_times)),
+            'camera_frames': len(cam_idx), 'sonar_frames': len(fls_idx),
+            'calibration_frames': {'camera': len(calib_cam), 'sonar': len(calib_fls)}}
+    print(json.dumps(meta, indent=1), flush=True)
+
+    deployed = None
+    if 'deployed' in args.channels:
+        from stonefish_slam.core.mapping_3d import SonarMapping3D
+        deployed = SonarMapping3D(config=deployed_config(args.slam_yaml, args.method_yaml))
+
+    # Sequential channels: the sonar arcs are shared out by the current posterior of the grid they
+    # update (sonar_seq: its own; fused_seq: camera + sonar), so frames go in time order.
+    seq = {name: EvidenceGrid.like(camera) for name in ('sonar_seq', 'fused_seq') if name in args.channels}
+    need_camera = 'camera' in args.channels or 'fused_seq' in seq
+    events = sorted([(left_t[i], 0, i) for i in cam_idx if need_camera] + [(fls_t[i], 1, i) for i in fls_idx])
+    t0, done = time.time(), 0
+    for _, is_sonar, i in events:
+        if not is_sonar:
+            tr, fr = right_of(i)
+            m = stereo.measure(cv2.imread(left_files[i]), cv2.imread(fr), motion(left_t[i], tr))
+            T_wc = poses.at(left_t[i]) @ T_bl
+            dirs = m['directions'] @ T_wc[:3, :3].T
+            origin = T_wc[:3, 3]
+            keep = camera_ism.one_ray_per_voxel(origin + dirs * m['ranges'][:, None], m['eps'], res)
+            limits = box_exit_distance(origin, dirs[keep], lower, upper)
+            pts, ev = camera_ism.ray_evidence(origin, dirs[keep], m['ranges'][keep], m['sigmas'][keep],
+                                              m['eps'][keep], stereo.max_range(), prior, res, limits)
+            camera.add_frame(pts, ev)
+            if 'fused_seq' in seq:
+                seq['fused_seq'].add_frame(pts, ev)
+        else:
+            image = cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE)
+            T_wb = poses.at(fls_t[i])
+            if 'sonar' in args.channels:
+                sonar.add_frame(*sonar_ism.image_evidence(image, T_wb, echo, geom, prior, res, stride))
+            for grid in seq.values():
+                grid.add_frame(*sonar_ism.image_evidence(image, T_wb, echo, geom, prior, res, stride,
+                                                         prior_map=grid))
+            if deployed is not None:
+                q = Rotation.from_matrix(T_wb[:3, :3]).as_quat()
+                deployed.process_sonar_image(image, {
+                    'position': dict(zip('xyz', T_wb[:3, 3].tolist())),
+                    'orientation': dict(zip('xyzw', q.tolist()))})
+        done += 1
+        if done % 100 == 0:
+            print(f'{done}/{len(events)} frames {time.time() - t0:.0f}s', flush=True)
+    if 'camera' in args.channels:
+        camera.save(os.path.join(args.out, 'camera.npz'))
+    if 'sonar' in args.channels:
+        sonar.save(os.path.join(args.out, 'sonar.npz'))
+    for name, grid in seq.items():
+        grid.save(os.path.join(args.out, name + '.npz'))
+    if deployed is not None:
+        np.save(os.path.join(args.out, 'deployed_points.npy'), deployed.get_point_cloud()['points'])
+
+    np.save(os.path.join(args.out, 'trajectory.npy'),
+            np.array([poses.at(t)[:3, 3] for t in kf_times]))
+    meta['seconds'] = time.time() - t_start
+    with open(os.path.join(args.out, 'meta.json'), 'w') as fh:
+        json.dump(meta, fh, indent=1)
+
+
+def deployed_config(slam_yaml, method_yaml):
+    """SonarMapping3D config exactly as slam_node builds it (slam.py mapping_3d_config)."""
+    params = ros_params(slam_yaml)
+    m3 = dict(params['mapping_3d'])
+    m3.update(ros_params(method_yaml)['mapping_3d'])
+    s = params['sonar']
+    keys = ('min_probability', 'log_odds_occupied', 'log_odds_free', 'log_odds_min', 'log_odds_max',
+            'adaptive_update', 'adaptive_threshold', 'adaptive_max_ratio', 'use_cpp_backend',
+            'enable_propagation', 'propagation_radius', 'propagation_sigma', 'use_range_weighting',
+            'lambda_decay', 'enable_gaussian_weighting', 'use_dda_traversal', 'bearing_step', 'update_method',
+            'sharpness', 'decay_rate', 'min_alpha', 'use_cpp_ray_processor', 'intensity_threshold')
+    config = {k: s[k] for k in ('range_max', 'range_min', 'horizontal_fov', 'vertical_fov', 'num_beams',
+                                'num_bins', 'sonar_position', 'sonar_tilt_deg')}
+    config.update({k: m3[k] for k in keys})
+    config.update({'voxel_resolution': m3['map_3d_voxel_size'], 'max_frames': 0, 'dynamic_expansion': True})
+    return config
+
+# ----------------------------------------------------------------------------- evaluate
+
+
+def evaluate(args):
+    from stonefish_slam.eval import map_reference as ref
+    from stonefish_slam.eval.mapping import compare_maps
+    region_lo, region_hi = np.array(args.region[:2]), np.array(args.region[2:])
+    maps, grids = {}, {}
+    for kind in args.poses_list:
+        folder = os.path.join(args.maps, kind)
+        if not os.path.isdir(folder):
+            continue
+        g = {name: EvidenceGrid.load(os.path.join(folder, name + '.npz'))
+             for name in ('camera', 'sonar', 'sonar_seq', 'fused_seq')
+             if os.path.exists(os.path.join(folder, name + '.npz'))}
+        if 'camera' in g and 'sonar' in g:
+            g['fused'] = fuse(g['camera'], g['sonar'])
+        grids[kind] = g
+        maps[kind] = {name: grid.occupied() for name, grid in g.items()}
+        dep = os.path.join(folder, 'deployed_points.npy')
+        if os.path.exists(dep):
+            any_grid = next(iter(g.values()))
+            occ = np.zeros(any_grid.shape, bool)
+            idx, inside = any_grid.index(np.load(dep))
+            occ.reshape(-1)[idx] = True
+            maps[kind]['deployed'] = occ
+    base = next(iter(next(iter(grids.values())).values()))
+    res, key_min, shape = base.resolution, base.key_min, base.shape
+
+    # --- reference (evaluation only)
+    verts, faces = ref.load_obj(args.mesh)
+    tris = ref.place_mesh(verts, faces, args.mesh_scale, transform(args.mesh_xyz, args.mesh_rpy))
+    samples = ref.sample_surface(tris, args.sample_density)
+    gt_top = ref.column_top(samples, key_min[:2], shape[:2], res)
+    gt_seabed = ref.seabed_from_top(gt_top, args.seabed_radius, res)
+    xs, ys = base.column_centers()
+    region = ((xs[:, None] >= region_lo[0]) & (xs[:, None] <= region_hi[0])
+              & (ys[None, :] >= region_lo[1]) & (ys[None, :] <= region_hi[1]))
+    labels, count, _ = ref.structures(gt_top, gt_seabed, args.min_height, region)
+    truths = ref.true_volumes(gt_top, gt_seabed, labels, count, res)
+    in_region = lambda p: p[(p[:, 0] >= region_lo[0]) & (p[:, 0] <= region_hi[0])
+                            & (p[:, 1] >= region_lo[1]) & (p[:, 1] <= region_hi[1])]
+    ref_pts = in_region(samples)
+    out = {'region': args.region, 'resolution': res, 'objects': {
+        'count': int(count), 'true_volume': truths.tolist(),
+        'area_cells': [int((labels == k).sum()) for k in range(1, count + 1)]},
+        'seabed_radius': args.seabed_radius, 'min_height': args.min_height, 'maps': {}}
+    taus = tuple(args.taus)
+    for kind, chans in maps.items():
+        for name, occ in chans.items():
+            pts = (np.argwhere(occ) + key_min + 0.5) * res
+            top = np.where(occ.any(axis=2), (np.argmax(occ, axis=2) + key_min[2] + 0.5) * res, np.nan)
+            seabed = ref.seabed_from_top(top, args.seabed_radius, res)
+            stand = np.nan_to_num(seabed - top, nan=0.0)
+            m1a, m1a_mean = ref.volume_accuracy(ref.voxel_volumes(occ, key_min, res, labels, count, gt_seabed), truths)
+            est_b = ref.height_volumes(top, seabed, labels, count, res)
+            m1b, m1b_mean = ref.volume_accuracy(est_b, truths)
+            both = region & np.isfinite(top) & np.isfinite(gt_top)
+            entry = {
+                'occupied_in_region': int(len(in_region(pts))),
+                'M1a': m1a_mean, 'M1a_objects': m1a.tolist(),
+                'M1b': m1b_mean, 'M1b_objects': m1b.tolist(), 'M1b_est_volume': est_b.tolist(),
+                'T1': compare_maps(in_region(pts), ref_pts, res, taus),
+                '2D_structure': ref.mask_scores((stand > args.min_height) & region, labels > 0),
+                '2D_height_rmse': float(np.sqrt(np.mean((top[both] - gt_top[both]) ** 2))) if both.any() else None,
+                '2D_coverage': float(both.sum() / region.sum()),
+            }
+            if kind != 'gt' and 'gt' in maps and name in maps['gt']:
+                ref_map = (np.argwhere(maps['gt'][name]) + key_min + 0.5) * res
+                entry['T2'] = compare_maps(in_region(pts), in_region(ref_map), res, taus)
+            out['maps'][f'{kind}/{name}'] = entry
+            print(kind, name, json.dumps({k: entry[k] for k in ('M1a', 'M1b', '2D_coverage')}),
+                  'F', {t: round(entry['T1'][f'f@{t:g}']['fscore'], 3) for t in taus}, flush=True)
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, 'metrics.json'), 'w') as fh:
+        json.dump(out, fh, indent=1)
+    if args.figures:
+        figures(args.out, maps, key_min, res, gt_top, gt_seabed, labels, region)
+
+
+def figures(out, maps, key_min, res, gt_top, gt_seabed, labels, region):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    nx, ny = gt_top.shape
+    x0, y0 = key_min[0] * res, key_min[1] * res
+    extent = (y0, y0 + ny * res, x0 + nx * res, x0)        # east to the right, north up
+    for kind, chans in maps.items():
+        names = ['gt mesh'] + list(chans)
+        fig, axes = plt.subplots(1, len(names), figsize=(4.2 * len(names), 4.4))
+        for ax, name in zip(axes, names):
+            if name == 'gt mesh':
+                top = gt_top
+            else:
+                occ = chans[name]
+                top = np.where(occ.any(axis=2), (np.argmax(occ, axis=2) + key_min[2] + 0.5) * res, np.nan)
+            im = ax.imshow(-top, extent=extent, vmin=-11, vmax=-4, cmap='viridis')
+            ax.contour(np.linspace(extent[0], extent[1], ny), np.linspace(extent[3], extent[2], nx)[::-1],
+                       region[::-1].astype(float), levels=[0.5], colors='w', linewidths=0.8)
+            ax.set_xlim(-20, 20)
+            ax.set_ylim(-20, 20)
+            ax.set_title(f'{kind}: {name}')
+            ax.set_xlabel('east y (m)')
+        axes[0].set_ylabel('north x (m)')
+        fig.colorbar(im, ax=axes, shrink=0.8, label='height = -z (m)')
+        fig.savefig(os.path.join(out, f'top_{kind}.png'), dpi=110, bbox_inches='tight')
+        plt.close(fig)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    b = sub.add_parser('build')
+    b.add_argument('--data', required=True)
+    b.add_argument('--slam-bag', required=True)
+    b.add_argument('--scn', required=True, help='robot .scn with the camera <origin>s (bluerov2.scn)')
+    b.add_argument('--slam-yaml', required=True)
+    b.add_argument('--method-yaml', required=True, help='config/mapping/method_<update_method>.yaml')
+    b.add_argument('--poses', choices=('slam', 'dr', 'gt'), required=True)
+    b.add_argument('--channels', default='camera,sonar,deployed,sonar_seq,fused_seq',
+                   help='camera, sonar (p0 arcs), deployed (SonarMapping3D), sonar_seq / fused_seq '
+                        '(arcs shared by the sonar-only / integrated posterior)')
+    b.add_argument('--frames', default='keyframes',
+                   help="'keyframes' (SLAM keyframe stamps) or a rate in Hz; the pose between keyframes is "
+                        "the keyframe plus the dead-reckoning increment, as slam_node publishes it")
+    b.add_argument('--resolution', type=float, default=0.3, help='m; slam.yaml mapping_3d.map_3d_voxel_size')
+    b.add_argument('--lower', type=float, nargs=3, default=(-45.0, -45.0, -1.0))
+    b.add_argument('--upper', type=float, nargs=3, default=(45.0, 45.0, 13.0))
+    b.add_argument('--calibration-frames', type=int, default=60)
+    b.add_argument('--max-frames', type=int, default=0, help='0 = all selected frames; >0 = even subset')
+    b.add_argument('--out', required=True)
+    e = sub.add_parser('evaluate')
+    e.add_argument('--maps', required=True, help='folder holding one sub-folder per pose source')
+    e.add_argument('--poses-list', nargs='+', default=('slam', 'dr', 'gt'))
+    e.add_argument('--mesh', required=True)
+    e.add_argument('--mesh-scale', type=float, required=True)
+    e.add_argument('--mesh-xyz', type=float, nargs=3, required=True)
+    e.add_argument('--mesh-rpy', type=float, nargs=3, default=(0.0, 0.0, 0.0))
+    e.add_argument('--region', type=float, nargs=4, default=(-7.5, -7.5, 7.5, 7.5), help='x0 y0 x1 y1')
+    e.add_argument('--seabed-radius', type=float, default=7.5)
+    e.add_argument('--min-height', type=float, default=0.6)
+    e.add_argument('--sample-density', type=float, default=100.0)
+    e.add_argument('--taus', type=float, nargs='+', default=(0.3, 0.6, 1.0))
+    e.add_argument('--figures', action='store_true')
+    e.add_argument('--out', required=True)
+    args = p.parse_args(argv)
+    if args.cmd == 'build':
+        args.channels = set(args.channels.split(','))
+        build(args)
+    else:
+        evaluate(args)
+
+
+if __name__ == '__main__':
+    main()
