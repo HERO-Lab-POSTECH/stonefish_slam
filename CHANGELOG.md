@@ -12,11 +12,7 @@ All notable changes to this project will be documented in this file.
     `gaussian_sigma_factor` 를 설정할 수 있었다). `slam_node` 에 `mapping_3d.gaussian_sigma_factor`(기본
     2.5 = 지도 자체의 기본값) 선언을 더했다. **예외(이름 변경)**: 단독 3D 지도 노드의
     `use_cpp_ray_processor`·`gaussian_sigma_factor` 파라미터는 `mapping_3d.` 접두사가 붙는다
-  - 지도 진입점 이름을 `update_from_keyframes(keyframes)` 로 통일했다(`SonarMapping3D` 는 이름만
-    바꿈, `SonarMapping2D` 는 기존 `update_global_map_from_slam` 을 부르는 얇은 진입점 추가). 세 번째 지도가
-    노드에 분기 없이 붙는 자리다. 2D tf2 분기(D-7)는 그대로
-  - `core/types.py:keyframe_world_pose(kf) -> 4x4` — 키프레임의 센서 자세 정책(SLAM x · y · yaw, DR z,
-    roll · pitch 0)을 한 곳에 둔다. 카메라가 같은 차체 자세를 쓸 자리. 소비자는 아직 없다(이음매)
+  - 3D 지도의 진입점 이름을 `update_from_keyframes(keyframes)` 로 바꿨다(`update_map_from_slam` 에서 이름만). 2D 지도는 `update_global_map_from_slam` 과 그 호출부의 tf2 인자(`tf2_buffer=None, target_frame, source_frame`)를 그대로 둔다 — D-7(2D tf2 분기)은 「병합이 머지된 뒤 다시 확인」 이 운영자 결정이다
   - 차량 id(`rov_id`)를 `vehicle_name` 파라미터에서 가져온다(하드코딩 토픽 `/bluerov2/odometry` 에서 잘라
     쓰던 것). `vehicle_name` 이 `bluerov2` 가 아닐 때만 프레임 id 가 달라진다
   - 미룬 것: 소나 영상 디코드를 한 번만(B-2) — C3 에서 콜백을 가를 때 함께 한다
@@ -38,7 +34,11 @@ All notable changes to this project will be documented in this file.
 
 - `test/golden_replay.py` + `scripts/golden_replay.py` — 동작 보존 판정용 골든 재생. 고정 소나 80프레임 +
   odometry·altitude 를 `slam_callback_integrated` 에 직접 넣어 키프레임 자세 · 점군 · 2D/3D 지도 ·
-  `[INSTR]` 를 기록하고 비교한다(같은 코드 두 번 = 비트 동일 확인). 입력 6 MB 는 git 밖.
+  `[INSTR]` 를 기록하고 비교한다(루프 클로저 탐색 켬/끔 둘 다). 입력 6 MB 는 git 밖. **재현 조건**:
+  libpointmatcher ICP 는 같은 입력에도 프로세스가 도는 코어 종류(i7-14700 의 P 코어 CPU 0-15 /
+  E 코어 16-27)에 따라 두 결과 중 하나를 낸다(코어별 12/12, `taskset` 고정 시 반복 일치). 그래서
+  재생기는 가장 낮은 CPU 에 고정해 다시 실행하고, 그렇게 한 재생 10/10 이 정리 전(`da86079`)
+  기준과 비트 동일했다. 다른 CPU 모델에서는 골든을 그 기계에서 다시 기록해야 한다
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):

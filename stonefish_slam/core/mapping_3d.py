@@ -1323,7 +1323,7 @@ class SonarMapping3D:
 
     def update_from_keyframes(self, new_keyframes):
         """
-        Update 3D map from SLAM keyframes (the map entry point; same name on SonarMapping2D)
+        Update 3D map from SLAM keyframes (the 3D map's entry point)
 
         Args:
             new_keyframes: List of new Keyframe objects

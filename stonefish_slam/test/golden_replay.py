@@ -20,13 +20,20 @@ Outputs (`collect`)
     `compare` reports each quantity against an explicit tolerance.
 
 Needs rclpy, gtsam and the built `.so` files; run through `scripts/golden_replay.py`.
+
+Repeatability condition (measured 2026-12-08)
+    The result is bit-identical run to run ONLY on one core type.  libpointmatcher's ICP returns
+    one of two transforms for the same input depending on the core the process runs on (i7-14700:
+    P-cores = CPUs 0-15 one result, E-cores = CPUs 16-27 the other).  `scripts/golden_replay.py`
+    therefore re-execs itself pinned to the lowest allowed CPU.  With that pin, 10 of 10 replays
+    matched the pre-cleanup baseline exactly, with loop-closure search on and off.  A golden
+    recorded on another CPU model may differ from one recorded here; re-record it there.
 """
 import os
 import numpy as np
 
-# Explicit tolerances (float64 unless noted).  Poses and clouds come from the same
-# deterministic code path, so a refactor that keeps the arithmetic keeps them to
-# round-off; the margin below absorbs libpointmatcher / OpenMP summation order.
+# Explicit tolerances (float64 unless noted).  Pinned replays are bit-identical, so these only
+# guard against a refactor that reorders float arithmetic.
 TOL = {
     'pose': 1e-6,          # m / rad, SLAM and DR poses
     'cloud': 1e-4,         # m, transformed point cloud (float32 storage)
@@ -66,9 +73,10 @@ def replay(npz_path, overrides=None, max_frames=None):
     from sensor_msgs.msg import Image, Range
 
     data = np.load(npz_path)
-    # scipy.optimize.shgo (SSM/NSSM global initialisation) draws from numpy's global
-    # generator, so an unseeded process is not repeatable.  Seeding here changes the
-    # test driver only; the production node is untouched.
+    # Defensive: shgo (SSM/NSSM global initialisation) was NOT shown to draw from numpy's
+    # global generator on scipy 1.8.0 -- the run-to-run split was the core type (see module
+    # docstring).  Seeding keeps a scipy upgrade that scrambles its Sobol sampler from breaking
+    # the golden.  Test driver only; the production node is untouched.
     np.random.seed(0)
     node = _make_node(overrides)
     n = len(data['sonar']) if max_frames is None else min(max_frames, len(data['sonar']))
@@ -133,40 +141,8 @@ def save(rec, path):
     np.savez_compressed(path, **rec)
 
 
-#: With loop-closure search on (`nssm.enable`), two replays of the *same* code differ:
-#: measured 2026-12-07, poses up to 0.53 m, 4-5 loop constraints, +-3 % map cells.  With
-#: `nssm.enable=false` the replay is bit-identical run to run.  So the NSSM replay is
-#: compared coarsely (catches a broken pipeline, not a changed decimal), and the strict
-#: replay is the one that proves "same arithmetic".
-LOOSE = {'pose_m': 1.0, 'cloud_m': 1.5, 'constraints': 3, 'map_cells_frac': 0.1}
-
-
-def compare_loose(rec, gold):
-    """Coarse comparison for the nondeterministic NSSM replay; same row format as `compare`."""
-    rows = []
-
-    def add(name, ok, detail):
-        rows.append((name, bool(ok), detail))
-
-    add('n_keyframes', int(rec['n_keyframes']) == int(gold['n_keyframes']),
-        f"{int(rec['n_keyframes'])} vs {int(gold['n_keyframes'])}")
-    add('dr_pose', np.array_equal(rec['dr_pose'], gold['dr_pose']), 'DR input is fixed: exact')
-    add('fft_seed', np.array_equal(np.nan_to_num(rec['fft_seed']), np.nan_to_num(gold['fft_seed'])),
-        'FFT seeds are loop-independent: exact')
-    add('n_points', np.array_equal(rec['n_points'], gold['n_points']), 'CFAR output: exact')
-    d = float(np.abs(rec['pose'] - gold['pose']).max())
-    add('pose', d <= LOOSE['pose_m'], f"max|d|={d:.3f} (loose {LOOSE['pose_m']})")
-    c1, c2 = int(np.sum(rec['n_constraints'])), int(np.sum(gold['n_constraints']))
-    add('n_constraints', abs(c1 - c2) <= LOOSE['constraints'], f'{c1} vs {c2}')
-    a, b = int((np.asarray(rec['map2d']) > 0).sum()), int((np.asarray(gold['map2d']) > 0).sum())
-    add('map2d_cells', abs(a - b) <= LOOSE['map_cells_frac'] * b, f'{a} vs {b} nonzero cells')
-    a, b = len(rec['map3d']), len(gold['map3d'])
-    add('map3d_voxels', abs(a - b) <= LOOSE['map_cells_frac'] * b, f'{a} vs {b} voxels')
-    return rows
-
-
 def compare(rec, gold):
-    """Returns a list of (name, ok, detail) for every recorded quantity (strict)."""
+    """Returns a list of (name, ok, detail) for every recorded quantity."""
     rows = []
 
     def add(name, ok, detail):

@@ -1587,7 +1587,14 @@ class SLAMNode(Node):
                     try:
                         # Update 2D map if enabled
                         if self.enable_2d_mapping and self.mapper:
-                            self.mapper.update_from_keyframes(new_keyframes)
+                            source_frame = 'base_link_frd' if self.rov_id == "" else f"{self.rov_id}/base_link_frd"
+
+                            self.mapper.update_global_map_from_slam(
+                                new_keyframes,
+                                tf2_buffer=None,
+                                target_frame='world_ned',
+                                source_frame=source_frame
+                            )
 
                             map_image = self.mapper.get_map_image()
                             if map_image is not None and map_image.size > 0:

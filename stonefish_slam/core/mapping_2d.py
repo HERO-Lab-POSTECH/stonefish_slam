@@ -736,17 +736,6 @@ class SonarMapping2D:
 
         self._process_keyframes_to_map(valid_keyframes, buffer_m, tf2_buffer, target_frame, source_frame)
 
-    def update_from_keyframes(self, keyframes) -> None:
-        """Map entry point shared by every mapper (same name on SonarMapping3D).
-
-        The SLAM node calls this one name, so a further mapper (stereo) is added without
-        a branch in the node.
-
-        Args:
-            keyframes: new Keyframes, each with .pose (gtsam.Pose2) and .image
-        """
-        self.update_global_map_from_slam(keyframes)
-
     def get_map_image(self) -> np.ndarray:
         """Get current global map as uint8 image.
 

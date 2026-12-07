@@ -206,28 +206,6 @@ class Keyframe(object):
         return points.dot(T[:2, :2].T) + T[:2, 2]
 
 
-def keyframe_world_pose(kf) -> np.ndarray:
-    """4x4 T_world_base of a keyframe, as the maps place its sonar image.
-
-    The one place that says which parts of the estimate a map uses: x, y and yaw from the
-    SLAM (2D) pose, z from the 3D pose (dead-reckoning depth), roll and pitch 0. A map that
-    needs the sensor pose (the sonar tilt, a camera on the same vehicle) multiplies this by its
-    own base->sensor transform. Changing the roll/pitch policy is a change here only.
-
-    Args:
-        kf: a Keyframe, or a view of one (``DeadReckoningPoseView``): needs ``pose`` and ``pose3``.
-
-    Returns:
-        np.ndarray: (4, 4) float64 homogeneous transform.
-    """
-    yaw = kf.pose.theta()
-    c, s = np.cos(yaw), np.sin(yaw)
-    T = np.eye(4)
-    T[0, 0], T[0, 1], T[1, 0], T[1, 1] = c, -s, s, c
-    T[:3, 3] = (kf.pose.x(), kf.pose.y(), kf.pose3.z())
-    return T
-
-
 class DeadReckoningPoseView(object):
     """Read-only Keyframe view whose ``pose``/``pose3`` are the dead reckoning ones.
 
