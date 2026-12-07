@@ -6,6 +6,36 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋을 빼면 기본값은
+  모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
+  - `stonefish_slam/eval/` — 오프라인 평가. 궤적: N1(끝 오차 ÷ 정답 경로 길이) · N2(5·10·20·50 m 구간
+    상대 오차) · N3 · R(τ 0.25·0.5·1·2 m, 방위 5°) · ATE · 방위 RMSE, 정렬 first(주) · umeyama · none.
+    지도: M1 부피 정확도 · F-score@τ · Chamfer · 체적 IoU · `compare_maps`(T1 형상 정답 · T2 정답 자세
+    지도). 정답은 기록된 bag 토픽에서만 읽는다(`python3 -m stonefish_slam.eval`). 첫 v2.7 재생의
+    `metrics.py` 를 옮긴 것으로 그 결과를 최대 차 2.8e-13 으로 재현한다
+  - **B1 (기본 동작 변경)** 시뮬 기본 입력이 정답 `/bluerov2/odometry` 에서 추측항법 `/dead_reck/odom`
+    (IMU + DVL + 압력)으로 바뀐다. `slam.launch.py` 는 yaml 프로파일들의 `odom_topic` 이 그 토픽일 때만
+    `dead_reckoning_node` 를 띄운다(인자 `dead_reckoning`, 빈 값 = 자동). 추측항법 노드의 정답 구독은
+    `gt_compare_topic`(기본 '')으로 옵트인
+  - **추측항법 센서 읽기 셋 (동작 변경)**: DVL 속도를 센서→동체로 돌린다(`dvl_mount_rpy`, 시뮬 DVL 은
+    아래 향 rpy 3.14 0 0 이라 y · z 가 반대였다), IMU 장착을 실제로 적용하고 roll +90° 하드코딩을 뺀다
+    (`imu_pose`, 시뮬 0), 압력 기준을 센서 속성으로(`pressure_reference`, Stonefish 는 게이지 — 깊이가
+    10 m 얕았다). 장착값은 시험이 `bluerov2.scn` 에 묶는다. tilt30-shallow 추측항법 단독 ATE 0.350 →
+    0.049 m, 깊이 오차 −10.07 → +0.016 m, roll 오차 90° → 0°
+  - `ssm.fuse_odometry`(기본 false) — ICP 가 성공해도 항법 증분 인자를 같은 키프레임 쌍에 함께 넣는다.
+    false(기존)는 ICP 가 항법을 **대체**하고, 루프가 없으면 그래프가 사슬이라 공분산과 무관하게 ICP
+    증분의 합성이 해가 된다(v2.7 에서 SLAM 방위 RMSE 20° 대 항법 0.08° 의 원인)
+  - `ssm.icp_covariance`(fixed · point_to_line · point_to_point) · `ssm.icp_covariance_scale` ·
+    `ssm.icp_robust_c`(Cauchy, 2.3849 = 95 % 효율 상수), `odom_covariance`(fixed · random_walk) ·
+    `odom_noise_density` — 원리적 잡음 모형 노브. 값은 프로파일이 출처와 함께 준다
+  - `[INSTR] kf` — 순차 정합마다 두 키프레임 시각 · 항법 증분 · ICP 결과 · 시드 · 채택 · 두 헤시안 공분산
+  - 융합(`ssm.fuse_odometry: true`)일 때 새 키프레임의 초기값을 ICP 결과가 아니라 항법 예측으로 넣는다.
+    ISAM2 는 넣은 값에서 선형화하므로, ICP 결과에서 시작하면 ICP 인자의 잔차가 0 이라 강건 커널이
+    작동하지 않았다(재생 v27-arm-1 에서 확인)
+  - `stonefish_slam/eval/noise_calibration.py` — 융합 잡음 모형의 값을 기록에서 정한다: 기준 궤적이
+    있으면 항법 랜덤워크 밀도 q 와 median NEES 배율, 없으면 혁신(항법 증분 − ICP 증분)의 median NIS
+    일관성으로 ICP 배율(`python3 -m stonefish_slam.eval.noise_calibration`). 수조 · 실해역 재보정 경로
+
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):
