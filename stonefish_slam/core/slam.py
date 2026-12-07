@@ -772,7 +772,18 @@ class SLAMNode(Node):
                     f"(no ground truth in the estimation path)")
         else:
             raise ValueError(f"Invalid odom_type: {self.odom_type!r} (odometry | lignav)")
-        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=qos_sub_profile)
+        # The odometry history keeps as many messages as the synchronizer queue:
+        # while a keyframe is processed the executor does not spin, and 20 messages
+        # of 100 Hz /lig_nav (0.2 s) would drop the partners of the sonar frames
+        # that queue up meanwhile — no sync_queue_size could bring them back.
+        # Sonar keeps depth 20: big images, and a node that falls behind should
+        # drop old frames rather than queue them. Default (20) = the shared profile.
+        odom_qos_profile = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=max(qos_sub_profile.depth, self.sync_queue_size)
+        )
+        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=odom_qos_profile)
 
         # 고도계 — sonar.projection == 'altitude' 의 입력이자, 다른 모드에서도
         # 계측 줄에 실려 투영 오차를 사후에 해석할 수 있게 한다. 동기화 대상이

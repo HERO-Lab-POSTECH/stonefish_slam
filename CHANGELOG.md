@@ -20,7 +20,9 @@ All notable changes to this project will be documented in this file.
     `/{vehicle}/altitude`). 동기화기는 도착 즉시 slop 안의 가장 가까운 stamp 와 짝을 지으므로, 원본의
     slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일은 1000 · 0.05
     (설치된 message_filters 로 시뮬레이션, `test_sync_pairing.py`). 실제 짝 시각차는 키프레임마다
-    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로)
+    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). odom 구독의 DDS 히스토리 깊이도
+    `max(20, sync_queue_size)` — 키프레임을 처리하는 동안 executor 가 멈추면 100 Hz odom 이 깊이 20
+    에서 밀려나 그동안 쌓인 소나 프레임이 짝을 잃었다(가짜 bag 20 s: 짝 8 → 40). 기본값에선 20 그대로
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
     (`types.DeadReckoningPoseView`). 위치추정·발행 pose 는 그대로 SLAM. semantic 역투영도 같은 view
   - `mapping_2d.fusion_mode: ema | max` — max-hold. 원본은 한 프레임 안에서 같은 셀에 떨어진

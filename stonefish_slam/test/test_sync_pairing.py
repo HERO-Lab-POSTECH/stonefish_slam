@@ -109,3 +109,20 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
     lines = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
              and isinstance(n.value, str) and n.value.startswith("[INSTR] sync")]
     assert lines, "no [INSTR] sync line"
+
+
+def test_odometry_history_holds_a_full_sync_queue():
+    """The odometry subscription keeps at least sync_queue_size messages.
+
+    A keyframe blocks the executor for a while; with the shared depth 20 the DDS
+    history of 100 Hz odometry drops the partners of the sonar frames that wait
+    meanwhile (fake-bag run: 8 pairs in 20 s, 40 with the deeper history).
+    """
+    tree = _slam_tree()
+    assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                  and any(getattr(t, "id", None) == "odom_qos_profile" for t in n.targets))
+    depth = next(k.value for k in assign.value.keywords if k.arg == "depth")
+    assert "sync_queue_size" in ast.dump(depth)
+    sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+               and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
+    assert "odom_qos_profile" in ast.dump(sub.value)
