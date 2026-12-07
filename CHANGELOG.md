@@ -4,8 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- **죽은 코드 정리 C1** (`refactor/cleanup`, 운영자 승인 목록 D-1~D-6·D-8 — D-7 2D 지도 tf2 분기는
+  「병합이 머지된 뒤 다시 확인」 결정이라 남김). 호출자 0 을 `grep -rn` 으로 확인했고 동작은 그대로다
+  (골든 재생 비트 동일 · pytest 전체):
+  - `utils/conversions.py`: `r2n`(ROS1 `OculusPing` 기반이라 ROS 2 에서 못 돎) · `build_rgb_cloud` ·
+    `n2r` 의 `Image`/`ImageBGR`/`PointCloudXYZ`/`PointCloudXYZRGB` 분기 · 전역 `bridge` · `cv2`/`cv_bridge`/
+    `struct` import. `n2r` 은 `PointCloudXYZI`·`XYZIL`·`XYZPL` 만 받는다(호출 2곳이 쓰는 전부)
+  - `core/types.py`: `Keyframe` 의 미사용 속성 18개(`poseTrue` 포함)와 생성자 인자 5개 ·
+    `points3D`/`transf_points3D`/`transform_points_3D` 사슬(N×2 입력이라 늘 빈 배열이었다) ·
+    `STATUS.__nonzero__`(Python 2 관용구)
+  - `scripts/diagnose_center_dip.py`(설치 안 됨 · 참조 0 · 하드코딩 20 m/45° 가 현 설정과 다름)
+
 ### Added
 
+- `test/golden_replay.py` + `scripts/golden_replay.py` — 동작 보존 판정용 골든 재생. 고정 소나 80프레임 +
+  odometry·altitude 를 `slam_callback_integrated` 에 직접 넣어 키프레임 자세 · 점군 · 2D/3D 지도 ·
+  `[INSTR]` 를 기록하고 비교한다(같은 코드 두 번 = 비트 동일 확인). 입력 6 MB 는 git 밖.
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):

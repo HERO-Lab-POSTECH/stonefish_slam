@@ -72,14 +72,6 @@ class STATUS(metaclass=_StatusMeta):
         """
         return self.name == "SUCCESS"
 
-    def __nonzero__(self) -> bool:
-        """_summary_
-
-        Returns:
-            bool: returns true if the status is SUCCESS else returns false
-        """
-        return self.__bool__()
-
     def __repr__(self) -> str:
         """Match the old Enum repr so logs stay recognizable."""
         return f"<STATUS.{self.name}: {self.value!r}>"
@@ -109,11 +101,6 @@ class Keyframe(object):
         dr_pose3: gtsam.Pose3,
         points: np.array = np.zeros((0, 2), np.float32),
         cov: np.array = None,
-        source_pose=None,
-        between_pose=None,
-        index=None,
-        vin=None,
-        index_kf=None
     ):
         """Class constructor for a keyframe
 
@@ -149,13 +136,6 @@ class Keyframe(object):
         # in sonar image pixels (x = col = bearing, y = row = range bin).
         self.detections = np.zeros((0, 6), np.float32)
 
-        self.points3D = points.astype(
-            np.float32
-        )  # 3D point cloud from orthoganal sensor fusion
-        self.transf_points3D = (
-            None  # transformed 3D point cloud in global frame based on pose
-        )
-
         self.constraints = (
             []
         )  # Non-sequential constraints (key, odom) aka loop closures
@@ -164,27 +144,6 @@ class Keyframe(object):
 
         self.image = None  # image with this keyframe
         self.sonar_time = None  # sonar image acquisition timestamp (for accurate mapping)
-        self.vertical_images = []
-        self.horizontal_images = []
-
-        self.poseTrue = None  # record the true pose from gazebo, simulation only
-
-        self.sub_frames = []
-
-        self.submap = None # multi-robot slam data
-        self.ring_key = None
-        self.context = None
-        self.redo_submap = False
-        self.source_pose = source_pose
-        self.between_pose = between_pose
-        self.index = index
-        self.guess_pose = None
-        self.vin = vin
-        self.index_kf = index_kf
-        self.scan_match_prediction = None
-        self.scan_match_prediction_status = False
-        self.scan_match_eig_max = None
-        self.bits = None
 
     def update(self, new_pose: gtsam.Pose2, new_cov: np.array = None) -> None:
         """Update a keyframe following a SLAM update, pass in the new pose and covariance
@@ -208,11 +167,8 @@ class Keyframe(object):
             "Pose3",
         )
 
-        # transform the points based on the new pose, 2D and 3D
+        # transform the points based on the new pose
         self.transf_points = Keyframe.transform_points(self.points, self.pose)
-        self.transf_points3D = Keyframe.transform_points_3D(
-            self.points3D, self.pose, self.pose3
-        )
 
         # update the new covariance if we have one
         if new_cov is not None:
@@ -248,31 +204,6 @@ class Keyframe(object):
 
         # rotate and translate to the global frame
         return points.dot(T[:2, :2].T) + T[:2, 2]
-
-    @staticmethod
-    def transform_points_3D(
-        points: np.array, pose: gtsam.Pose2, pose3: gtsam.Pose3
-    ) -> np.array:
-        """transform a set of 3D points to a given pose
-
-        Args:
-            points (np.array): points to be transformed
-            pose (gtsam.Pose2): 2D pose to be removed
-            pose3 (gtsam.Pose3): 3D transform to be applied
-
-        Returns:
-            np.array: the transformed point cloud
-        """
-
-        # check if there are actually any points
-        if len(points) == 0 or points.shape[1] != 3:
-            return np.empty_like(points, np.float32)
-
-        # convert the pose to matrix format
-        H = pose3.matrix().astype(np.float32)
-
-        # rotate and translate to the global frame
-        return points.dot(H[:3, :3].T) + H[:3, 3]
 
 
 class DeadReckoningPoseView(object):
