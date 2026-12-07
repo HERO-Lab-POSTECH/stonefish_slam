@@ -158,6 +158,7 @@ class FactorGraph:
         transform: gtsam.Pose2,
         cov: np.ndarray = None,
         robust: bool = False,
+        robust_c: float = None,
     ) -> None:
         """Add ICP-based constraint factor.
 
@@ -168,9 +169,17 @@ class FactorGraph:
             cov: Covariance matrix (if None, uses default)
             robust: If True, wrap noise model with Cauchy robust kernel.
                     Should be True only for loop closure (NSSM) factors.
+            robust_c: Cauchy constant for a sequential-matching factor
+                    (ssm.icp_robust_c); takes precedence over `robust`.
         """
         # Select noise model
-        if cov is not None:
+        if robust_c is not None:
+            # Sequential matching with its own Cauchy kernel (ssm.icp_robust_c);
+            # also wraps the fixed model when no covariance is given.
+            base = self.create_full_noise_model(cov) if cov is not None else self.icp_odom_model
+            noise_model = gtsam.noiseModel.Robust.Create(
+                gtsam.noiseModel.mEstimator.Cauchy.Create(robust_c), base)
+        elif cov is not None:
             if robust:
                 noise_model = self.create_robust_full_noise_model(cov)
             else:

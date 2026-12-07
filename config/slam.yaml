@@ -144,6 +144,12 @@
       # (median NEES against a reference on a calibration run / 2.366, the chi2(3) median) and
       # says where it came from. 1.0 = the closed form as is. Ignored for fixed.
       icp_covariance_scale: 1.0
+      # Cauchy kernel on the sequential ICP factor, in sigmas of its covariance. 0 = off
+      # (previous behaviour). 2.3849 is the constant at which the Cauchy M-estimator keeps
+      # 95 % asymptotic efficiency under Gaussian noise (computed in test_scan_match_fusion.py):
+      # a wrong ICP match (local minimum, ~2 deg heading jumps on v2.7) is down-weighted
+      # against navigation instead of being trusted as a Gaussian measurement.
+      icp_robust_c: 0.0
 
     # ==================== Loop closure (NSSM) + pairwise consistency (PCM) ====================
     nssm:

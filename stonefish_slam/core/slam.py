@@ -178,6 +178,7 @@ class SLAMNode(Node):
         self.declare_parameter('ssm.fuse_odometry', False)
         self.declare_parameter('ssm.icp_covariance', 'fixed')
         self.declare_parameter('ssm.icp_covariance_scale', 1.0)
+        self.declare_parameter('ssm.icp_robust_c', 0.0)
         self.declare_parameter('odom_covariance', 'fixed')
         self.declare_parameter('odom_noise_density', [0.0, 0.0, 0.0])
         default_icp_config = os.path.join(
@@ -513,6 +514,9 @@ class SLAMNode(Node):
         self.ssm_icp_covariance_scale = float(self.get_parameter('ssm.icp_covariance_scale').value)
         if not self.ssm_icp_covariance_scale > 0.0:
             raise ValueError(f"ssm.icp_covariance_scale={self.ssm_icp_covariance_scale}: must be > 0")
+        self.ssm_icp_robust_c = float(self.get_parameter('ssm.icp_robust_c').value)
+        if self.ssm_icp_robust_c < 0.0:
+            raise ValueError(f"ssm.icp_robust_c={self.ssm_icp_robust_c}: must be >= 0 (0 = off)")
         self.odom_covariance = self.get_parameter('odom_covariance').value
         self.odom_noise_density = [float(v) for v in self.get_parameter('odom_noise_density').value]
         if self.odom_covariance not in ('fixed', 'random_walk'):
@@ -523,7 +527,7 @@ class SLAMNode(Node):
                              f"values [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)], got {self.odom_noise_density}")
         self.get_logger().info(
             f"SSM fusion: fuse_odometry={self.ssm_fuse_odometry} icp_covariance={self.ssm_icp_covariance} "
-            f"x{self.ssm_icp_covariance_scale} "
+            f"x{self.ssm_icp_covariance_scale} robust_c={self.ssm_icp_robust_c} "
             f"odom_covariance={self.odom_covariance} odom_noise_density={self.odom_noise_density}")
 
         # non sequential scan matching parameters (NSSM) aka loop closures (loaded from slam.yaml)
@@ -2179,7 +2183,8 @@ class SLAMNode(Node):
                 ret2.source_key,
                 ret2.target_key,
                 ret2.estimated_transform,
-                icp_cov
+                icp_cov,
+                robust_c=self.ssm_icp_robust_c if self.ssm_icp_robust_c > 0.0 else None,
             )
 
             # Add initial guess for new pose

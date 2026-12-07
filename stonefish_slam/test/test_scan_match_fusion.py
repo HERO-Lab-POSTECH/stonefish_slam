@@ -170,6 +170,34 @@ def test_point_to_line_normals_on_a_circle(smc):
     assert h is None or h['cov'][2, 2] > 1e3 * smc.icp_hessian_covariance(src, ring, 0, 0, 0)['cov'][2, 2]
 
 
+def test_cauchy_constant_gives_95_percent_efficiency():
+    # Asymptotic efficiency of an M-estimator with influence psi at N(0, 1):
+    # eff = E[psi']^2 / E[psi^2]. Cauchy: psi(r) = r / (1 + (r/c)^2).
+    r = np.linspace(-40.0, 40.0, 400001)
+    phi = np.exp(-0.5 * r ** 2) / np.sqrt(2 * np.pi)
+    c = 2.3849
+    u = (r / c) ** 2
+    psi = r / (1 + u)
+    dpsi = (1 - u) / (1 + u) ** 2
+    eff = np.trapz(dpsi * phi, r) ** 2 / np.trapz(psi ** 2 * phi, r)
+    assert eff == pytest.approx(0.95, abs=5e-4)
+
+
+def test_icp_factor_robust_c_wraps_cauchy(load_factor_graph):
+    fg_mod = load_factor_graph
+    fg = fg_mod.FactorGraph()
+    diag = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, 0.01]))
+    fg.set_noise_models(prior_model=diag, odom_model=diag, icp_odom_model=diag)
+    fg.add_icp_factor(1, 0, gtsam.Pose2(), np.diag([0.01, 0.01, 1e-4]), robust_c=2.3849)
+    fg.add_icp_factor(1, 0, gtsam.Pose2())                       # fixed model, not robust
+    v = gtsam.Values()
+    v.insert(fg_mod.X(0), gtsam.Pose2())
+    v.insert(fg_mod.X(1), gtsam.Pose2(0.0, 0.0, 0.1))           # 10 sigma off in heading
+    assert fg.graph.at(1).error(v) == pytest.approx(0.5 * 10.0 ** 2, rel=1e-6)
+    c = 2.3849
+    assert fg.graph.at(0).error(v) == pytest.approx(0.5 * c ** 2 * np.log(1 + (10.0 / c) ** 2), rel=1e-4)
+
+
 def test_random_walk_covariance(smc):
     cov = smc.random_walk_covariance([0.02, 0.02, 0.001], 4.0)
     assert np.allclose(np.diag(cov), [0.02 ** 2 * 4, 0.02 ** 2 * 4, 0.001 ** 2 * 4])
