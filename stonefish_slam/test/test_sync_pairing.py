@@ -11,6 +11,7 @@ the node ran slower than real time (tracks/review-port.md, worker report).
 slam.py cannot be imported without rclpy, so this file pins the wiring by AST.
 """
 import ast
+import types
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,46 @@ def test_the_default_odometry_path_keeps_the_synchronizer_with_the_queue_paramet
     assert not isinstance(calls[0].args[1], ast.Constant), "queue size is hard-coded again"
     assert "sync_queue_size" in ast.dump(calls[0].args[1])
     assert "slam_callback_integrated" in ast.dump(orelse)
+
+
+def _lift(name, namespace):
+    """Execute a method of slam.py (its real source) in `namespace`; return it."""
+    module = ast.fix_missing_locations(ast.Module(body=[_func(_slam_tree(), name)], type_ignores=[]))
+    exec(compile(module, "slam.py", "exec"), namespace)
+    return namespace[name]
+
+
+def test_nav_callback_hands_the_stamp_pose_and_message_to_the_pairer_in_order():
+    calls = []
+    node = types.SimpleNamespace(nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
+    _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
+                            "lignav_local_pose3": lambda m: ("pose", m)})(node, msg)
+    assert calls == [("ns(STAMP)", ("pose", msg), msg)], "(stamp, pose, message): the pairer's add_nav order"
+
+
+def test_sonar_callback_hands_the_stamp_and_frame_to_the_pairer():
+    calls = []
+    node = types.SimpleNamespace(nav_pairer=types.SimpleNamespace(add_sonar=lambda *a: calls.append(a)))
+    frame = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
+    _lift("_sonar_callback", {"_stamp_to_ns": lambda s: f"ns({s})"})(node, frame)
+    assert calls == [("ns(STAMP)", frame)]
+
+
+def test_paired_converts_with_the_sonar_stamp_and_the_nearer_message_then_runs_slam():
+    seen = []
+    odom = object()
+    node = types.SimpleNamespace(
+        _lignav_to_world_odom=lambda pose, stamp, nav: seen.append(("convert", pose, stamp, nav)) or odom,
+        slam_callback_integrated=lambda sonar, o: seen.append(("slam", sonar, o)))
+    sonar = types.SimpleNamespace(header=types.SimpleNamespace(stamp="SONAR_STAMP"))
+    _lift("_paired", {})(node, sonar, "POSE", "NAV")
+    assert seen == [("convert", "POSE", "SONAR_STAMP", "NAV"), ("slam", sonar, odom)]
+
+    seen.clear()                                                     # the anchor may skip a frame
+    node._lignav_to_world_odom = lambda *a: None
+    _lift("_paired", {})(node, sonar, "POSE", "NAV")
+    assert seen == [], "a frame the anchor skips must not reach the SLAM callback"
 
 
 def test_every_pair_is_measured_and_logged_on_its_own_line():

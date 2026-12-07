@@ -1341,6 +1341,11 @@ class SLAMNode(Node):
     def _note_sync_offset(self, sonar_stamp, odom_stamp) -> None:
         """Accumulates the sonar − odom header-stamp offset of one paired frame."""
         dt = (_stamp_to_ns(sonar_stamp) - _stamp_to_ns(odom_stamp)) * 1e-9
+        if self.nav_pairer is not None:
+            # LIGnav: the pose is stamped like the sonar frame, so the stamp difference
+            # is 0; what says how stale the pose is = the distance to the farther sample
+            # it was interpolated from (the held sample when one was held).
+            dt = self.nav_pairer.stats['age_last_s']
         s = self.sync_stats
         s['t_ns'] = _stamp_to_ns(sonar_stamp)
         s['pairs'] += 1
@@ -1353,11 +1358,12 @@ class SLAMNode(Node):
 
         A line of its own, once per keyframe: `grep '\\[INSTR\\] sync'` gives the
         series. dt is the sonar stamp minus the stamp of the odometry pose it was
-        given: up to the slop with the synchronizer; with the LIGnav pairer it is 0
-        by construction (the pose is interpolated at the sonar stamp, or the nearer
-        sample is held across a dropout — `held` counts those, and then dt is NOT
-        the real age of the pose: see `nearest_*`, the distance to the nearest
-        sample, and `gap_max`). `t` is the sonar stamp (ns) of this keyframe.
+        given (up to the slop with the synchronizer). With the LIGnav pairer the pose
+        is interpolated at the sonar stamp, so dt is instead the age of the pose: the
+        distance to the farther of the two samples it was interpolated from (the
+        held sample's distance when a dropout made it hold one; `held` counts those).
+        `nearest_*` and `gap_max` describe the sample spacing. `t` is the sonar stamp
+        (ns) of this keyframe.
         """
         s = self.sync_stats
         mean = s['abs_sum'] / s['pairs'] if s['pairs'] else float('nan')

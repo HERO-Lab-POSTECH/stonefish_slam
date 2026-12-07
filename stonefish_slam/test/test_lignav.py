@@ -144,6 +144,52 @@ def _run(lignav, arrivals, max_gap_s=0.05, max_pending=1000):
     return emitted, pairer
 
 
+def test_time_jumping_back_clears_the_buffer_instead_of_dropping_what_follows(lignav):
+    import logging
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger("lignav").addHandler(handler)
+    buf = lignav.PoseBuffer()
+    for k in range(5):
+        buf.add(100 * SEC + k * SEC // 10, _nav_pose(100.0 + 0.1 * k))
+    assert buf.add(100 * SEC + SEC // 5, _nav_pose(100.2)) is False, "late message inside the span"
+    assert buf.add(100 * SEC + 4 * SEC // 10, _nav_pose(100.4)) is False, "repeated newest stamp"
+    try:
+        assert buf.add(10 * SEC, _nav_pose(10.0)) is False, "one stray old stamp is only ignored"
+        assert buf.span()[0] == 100 * SEC
+        assert buf.add(10 * SEC + SEC // 10, _nav_pose(10.1)) is True, "a second one in a row: time jumped"
+    finally:
+        logging.getLogger("lignav").removeHandler(handler)
+    assert buf.span() == (10 * SEC + SEC // 10, 10 * SEC + SEC // 10)
+    assert sum("time jumped back" in r.getMessage() for r in records) == 1
+    assert buf.add(10 * SEC + SEC * 2 // 10, _nav_pose(10.2)) is True
+    assert buf.at(10 * SEC + SEC * 15 // 100).__class__ is tuple, "interpolates in the new timeline"
+
+
+def test_a_single_sample_answers_its_own_stamp(lignav):
+    buf = lignav.PoseBuffer()
+    buf.add(10 * SEC, _nav_pose(10.0))
+    pose, before, after, alpha = buf.at(10 * SEC)
+    assert pose.equals(_nav_pose(10.0), 1e-12) and before is after and alpha == 0.0
+    assert buf.at(10 * SEC + 1) is None and buf.at(10 * SEC - 1) is None
+    emitted, pairer = _run(lignav, [('nav', 10 * SEC), ('sonar', 10 * SEC)])
+    assert [e[0] for e in emitted] == [10 * SEC] and pairer.stats['dropped_old'] == 0
+
+
+def test_age_of_the_pose_is_the_distance_to_the_farther_sample(lignav):
+    seen = []
+    pairer = lignav.SonarNavPairer(lambda s, p, n: seen.append(pairer.stats['age_last_s']),
+                                   max_gap_s=0.05, max_pending=10)
+    for t in (10 * SEC, 10 * SEC + SEC // 100):
+        pairer.add_nav(t, _nav_pose(t * 1e-9))
+    pairer.add_sonar(10 * SEC + SEC * 3 // 1000, 1)              # 3 ms after the first, 7 ms before the second
+    assert seen == [pytest.approx(0.007)]
+    pairer.add_nav(10 * SEC + SEC * 2 // 10, _nav_pose(10.2))    # a 0.19 s hole after the 10.01 s sample
+    pairer.add_sonar(10 * SEC + SEC * 4 // 100, 2)               # 0.03 s from the nearer sample: held
+    assert pairer.stats['held'] == 1 and seen[1] == pytest.approx(0.03)
+
+
 def test_pose_buffer_interpolates_translation_linearly_and_rotation_by_slerp(lignav):
     buf = lignav.PoseBuffer()
     buf.add(10 * SEC, _nav_pose(10.0))

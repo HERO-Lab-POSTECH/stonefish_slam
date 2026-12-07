@@ -34,12 +34,15 @@ synchronizer: interpolating there dropped or held most frames in the replay.
 Pure gtsam + numpy, testable without rclpy (test/test_lignav.py); the ROS
 message assembly is in `core/slam.py`.
 """
+import logging
 from bisect import bisect_left
 from collections import deque
 from typing import Callable, Optional, Tuple
 
 import gtsam
 import numpy as np
+
+_log = logging.getLogger('lignav')
 
 
 def euler_to_quaternion(roll: float, pitch: float, yaw: float) -> Tuple[float, float, float, float]:
@@ -100,15 +103,31 @@ class PoseBuffer(object):
     def __init__(self, buffer_s: float = 30.0):
         self._items = []                      # (stamp_ns, Pose3, payload), increasing stamps
         self._buffer_ns = int(buffer_s * 1e9)
+        self._behind_ns = None                # newest stamp seen older than the whole buffer
 
     def add(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> bool:
-        """Append one sample. Out-of-order (or repeated) stamps are ignored.
+        """Append one sample.
+
+        A repeated stamp, or one behind the newest sample (a late, out-of-order
+        message), is ignored. When samples keep arriving behind the whole buffer —
+        a second one in a row, newer than the first — time jumped back (a bag played
+        again, a clock reset): the buffer is cleared and one warning logged, as tf2
+        does, because keeping the old samples would silently discard everything after
+        the jump. A single stray old stamp is only ignored.
 
         Returns:
             bool: whether the sample was kept.
         """
         if self._items and stamp_ns <= self._items[-1][0]:
-            return False
+            if stamp_ns >= self._items[0][0]:
+                return False
+            if self._behind_ns is None or stamp_ns <= self._behind_ns:
+                self._behind_ns = stamp_ns
+                return False
+            _log.warning("time jumped back by %.3f s: buffer of %d samples cleared",
+                         (self._items[0][0] - stamp_ns) * 1e-9, len(self._items))
+            self._items.clear()
+        self._behind_ns = None
         self._items.append((stamp_ns, pose3, payload))
         drop = 0
         while self._items[drop][0] < stamp_ns - self._buffer_ns:
@@ -132,8 +151,11 @@ class PoseBuffer(object):
             ``(pose3, before, after, alpha)`` — `before` / `after` are the
             bracketing ``(stamp_ns, pose3, payload)`` samples, ``alpha`` the
             fraction of the way from `before` to `after` — or None when the stamp
-            is not between two buffered samples.
+            is not between two buffered samples. A single buffered sample answers a
+            stamp equal to its own (``before`` and ``after`` are both that sample).
         """
+        if len(self._items) == 1 and self._items[0][0] == stamp_ns:
+            return self._items[0][1], self._items[0], self._items[0], 0.0
         if len(self._items) < 2 or not self._items[0][0] <= stamp_ns <= self._items[-1][0]:
             return None
         i = min(max(bisect_left(self._items, stamp_ns, key=lambda s: s[0]), 1), len(self._items) - 1)
@@ -151,7 +173,9 @@ class SonarNavPairer(object):
     The sonar and navigation streams come from two players (or two sensors), so
     either can lead the other. Navigation samples are buffered; a sonar frame
     waits until a navigation sample at or after its stamp has arrived, then is
-    emitted with the pose interpolated at its stamp. Frames are emitted in
+    emitted with the pose interpolated at its stamp.  `stats['age_last_s']` is how
+    old the pose handed to `emit` is: the distance to the farther of the two
+    interpolated samples (the nearer one when a sample is held). Frames are emitted in
     arrival order, **at most one per `add_nav` / `add_sonar` call**: `emit` runs
     the SLAM step (about a second), and draining a backlog of waiting frames in one
     call kept the executor from reading the 100 Hz navigation meanwhile — its
@@ -183,7 +207,7 @@ class SonarNavPairer(object):
         self._max_pending = max_pending
         self._poses = PoseBuffer(buffer_s)
         self._pending = deque()               # (stamp_ns, sonar_msg)
-        self.stats = {'emitted': 0, 'held': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
+        self.stats = {'age_last_s': 0.0, 'emitted': 0, 'held': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
                       'gap_max_s': 0.0, 'nearest_abs_sum_s': 0.0, 'nearest_abs_max_s': 0.0}
 
     @property
@@ -218,6 +242,7 @@ class SonarNavPairer(object):
             pose, before, after, alpha = found
             gap_ns = after[0] - before[0]
             nearest = min(stamp_ns - before[0], after[0] - stamp_ns) * 1e-9
+            farther = max(stamp_ns - before[0], after[0] - stamp_ns) * 1e-9
             s = self.stats
             if gap_ns > self._max_gap_ns:
                 if nearest * 1e9 > self._max_gap_ns:
@@ -225,6 +250,8 @@ class SonarNavPairer(object):
                     continue
                 pose = (before if alpha <= 0.5 else after)[1]       # hold the nearer sample
                 s['held'] += 1
+                farther = nearest                                  # only the held sample is used
+            s['age_last_s'] = farther
             s['emitted'] += 1
             s['gap_max_s'] = max(s['gap_max_s'], gap_ns * 1e-9)
             s['nearest_abs_sum_s'] += nearest
