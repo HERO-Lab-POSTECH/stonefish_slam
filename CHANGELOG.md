@@ -23,8 +23,8 @@ All notable changes to this project will be documented in this file.
     `/{vehicle}/altitude`). 동기화기는 도착 즉시 slop 안의 가장 가까운 stamp 와 짝을 지으므로, 원본의
     slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일의 `sync_queue_size` 는 1000
     (설치된 message_filters 로 시뮬레이션, `test_sync_pairing.py`). 실제 짝 시각차는 키프레임마다
-    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). 동기화기는 이제 쓰지 않는다 —
-    아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리 깊이도
+    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). `odom_type: lignav` 는 동기화기를
+    쓰지 않는다 — 아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리 깊이도
     `max(20, sync_queue_size)` — 키프레임을 처리하는 동안 executor 가 멈추면 100 Hz odom 이 깊이 20
     에서 밀려나 그동안 쌓인 소나 프레임이 짝을 잃었다(가짜 bag 20 s: 짝 8 → 40). 기본값에선 20 그대로
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
@@ -97,7 +97,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- **소나–항법 짝은 소나 stamp 시각의 항법 자세를 보간해 짓는다 — 두 odom_type 모두**
+- **`odom_type: lignav` 의 소나–항법 짝은 소나 stamp 시각의 자세를 보간해 짓는다**
   (`core/lignav.py` `SonarNavPairer`, 독립 검토 #2). 동기화기는 slop 안에 처음 들어온 odom 과 짝을
   지어, 소나가 먼저 오면 짝이 slop 끝(50 ms)에 붙었다 — 키프레임마다 DR 이 40–50 ms 늦었다(실 재생
   120 s 의 `[INSTR] sync` abs_mean 0.0405 s, 마지막 줄 dt=+0.0500). 이제 소나 프레임은 stamp 를 감싸는
@@ -113,9 +113,10 @@ All notable changes to this project will be documented in this file.
   보간 오차는 간격 g 에서 최대 a·g²/8(a=0.5 m/s² 가정, g=0.5 s 에서 1.6 cm)),
   `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
   `[INSTR] sync` 줄은 같은 필드에 `interp=1 nearest_mean nearest_max gap_max pending dropped_*` 를
-  덧붙인다. **`odom_type: odometry`(기본) 의 짝도 바뀐다** — 기본 slop 0.5 s 에서 짝이 최대 0.5 s 어긋났다.
-  odometry 가 `sync_max_delay`(기본 0.5 s) 보다 성긴 표본 간격이면 그 프레임을 버린다.
-  시험: `test_lignav.py`(보간 정확도 · 도착 순서 · 끊김 · 상한), `test_sync_pairing.py`(배선)
+  덧붙인다. **`odom_type: odometry`(기본 · sim) 는 동기화기 그대로다.** 같은 보간을 sim 에 적용해 재생해 보았으나
+  (기본 slop 0.5 s 에서 붙은 항법이 평균 0.16–0.20 s 낡았다) 노드가 실시간보다 느려 입력 큐에서 항법을
+  잃었고, 보간은 프레임 ~2100 개 중 1528 개를 버려 키프레임이 152 → 94 로 줄거나(간격 상한에서 버림),
+  가까운 낡은 표본을 붙이게(`held` 505 / 610, 평균 0.29 s) 되어 되돌렸다. 시험: `test_lignav.py`(보간 정확도 · 도착 순서 · 끊김 · 상한), `test_sync_pairing.py`(배선)
 - **v2.7 프로파일이 `sonar.sonar_tilt_deg: 10.0` 을 덮는다** — 덮지 않아 slam.yaml 의 30° 를 썼다.
   근거: 김민종 v2.7 `bluerov2.scn:276` FLS rpy 1.39626 = 10° 아래, 그의 v2.7 `slam.py:118` 기본 10.0,
   데이터 역산(fls2 463 장 가운데 빔 첫 귀환 ÷ 고도 중앙 2.69 → 가파른 가장자리 21.8°, vfov 20° 에서

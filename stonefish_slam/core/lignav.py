@@ -26,9 +26,10 @@ two bags are played side by side.
 `SonarNavPairer` gives every sonar frame the navigation pose **at the sonar's own
 stamp**, interpolated between the two LIGnav samples around it (translation
 linear, rotation slerp) — the same interpolation the anchor uses for ground
-truth. The greedy ApproximateTimeSynchronizer it replaced (for both odometry types)
-paired at the slop edge, so the dead reckoning of every keyframe was up to `slop` old
-(40–50 ms at the v2.7 profile's 0.05 s).
+truth. The greedy ApproximateTimeSynchronizer it replaces for LIGnav paired at
+the slop edge, so the dead reckoning of every keyframe was 40–50 ms old (the v2.7
+profile's slop was 0.05 s). The simulator (odom_type odometry) still uses the
+synchronizer: interpolating there dropped or held most frames in the replay.
 
 Pure gtsam + numpy, testable without rclpy (test/test_lignav.py); the ROS
 message assembly is in `core/slam.py`.
@@ -162,8 +163,8 @@ class SonarNavPairer(object):
     the nearer sample is used as it is (`held`, the old synchronizer's behaviour)
     if that sample is within `max_gap_s` of the frame, and the frame is dropped
     otherwise (`dropped_gap`). A node that runs slower than real time loses
-    navigation messages from its input queue, so this is common there (sim replay:
-    1528 of ~2100 frames fell in such holes). Other drops, all counted in `stats`:
+    navigation messages from its input queue, so this is common there (replays: sim
+    1528 of ~2100 frames fell in such holes; v2.7 475 of ~700). Other drops, all counted in `stats`:
     a stamp older than the oldest buffered sample (`dropped_old`), and more than
     `max_pending` frames waiting for navigation (`dropped_overflow`, the oldest goes).
     """
