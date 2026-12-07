@@ -56,6 +56,10 @@ All notable changes to this project will be documented in this file.
     공분산을 P(t_j) − P(t_i) 를 앞 키프레임 좌표로 돌린 값으로 쓴다 — 보고가 없으면(`/lig_nav`) q 랜덤워크.
     DVL 이 끊기면 그래프가 항법을 덜 믿게 된다. 유지 밀도는 정답 없이 기록에서 정한다
     (`eval.noise_calibration.velocity_hold_density`), DVL 끊김 시험 조건 `eval.nav_bias.apply_dvl_outage`
+  - **항법 구독이 표본을 잃지 않게 (동작 변경)** — `odom_qos_profile` 을 KEEP_ALL 로. 키프레임을 처리하는 동안
+    단일 스레드 실행기가 돌지 않아, 깊이 20 이력은 그보다 긴 멈춤마다 항법 표본을 잃었고 짝짓기는 그 구멍을
+    항법 끊김으로 보고 소나 프레임을 버렸다(평가 녹화 런마다 77 ~ 207 프레임, 기록된 항법 흐름에는 없는 틈).
+    항법 메시지는 작고 짝짓기가 정해진 창만 들고 있으므로 읽는 쪽에서 버릴 까닭이 없다. 소나는 깊이 20 유지
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
