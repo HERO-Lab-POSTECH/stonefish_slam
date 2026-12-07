@@ -164,3 +164,10 @@ def random_walk_covariance(noise_density, dt: float) -> np.ndarray:
     """diag(q)^2 * dt for a navigation increment over `dt` seconds."""
     q = np.asarray(noise_density, dtype=float)
     return np.diag(q ** 2 * max(float(dt), 0.0))
+
+
+def position_only_precisions(cov) -> np.ndarray:
+    """1/variance of x and y of a diagonal increment covariance, and 0 for the heading: the
+    increment constrains position only (its heading is carried by unary heading factors)."""
+    c = np.asarray(cov, dtype=float)
+    return np.array([1.0 / c[0, 0], 1.0 / c[1, 1], 0.0])

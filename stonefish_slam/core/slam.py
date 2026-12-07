@@ -26,7 +26,7 @@ from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_loca
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.scan_match_covariance import (
     icp_hessian_covariance, icp_point_to_line_covariance, outlier_params_from_icp_yaml,
-    random_walk_covariance)
+    random_walk_covariance, position_only_precisions)
 from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
 from stonefish_slam.core.mapping_3d import SonarMapping3D
@@ -181,6 +181,8 @@ class SLAMNode(Node):
         self.declare_parameter('ssm.icp_robust_c', 0.0)
         self.declare_parameter('odom_covariance', 'fixed')
         self.declare_parameter('odom_noise_density', [0.0, 0.0, 0.0])
+        # Absolute heading of the navigation input, rad 1 sigma; 0 = off (config/slam.yaml).
+        self.declare_parameter('odom_heading_sigma', 0.0)
         default_icp_config = os.path.join(
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
@@ -525,10 +527,17 @@ class SLAMNode(Node):
                 len(self.odom_noise_density) != 3 or min(self.odom_noise_density) <= 0.0):
             raise ValueError("odom_covariance: random_walk needs odom_noise_density = three positive "
                              f"values [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)], got {self.odom_noise_density}")
+        self.odom_heading_sigma = float(self.get_parameter('odom_heading_sigma').value)
+        if self.odom_heading_sigma < 0.0:
+            raise ValueError(f"odom_heading_sigma={self.odom_heading_sigma}: must be >= 0 (0 = off)")
+        if self.odom_heading_sigma > 0.0 and self.odom_covariance != 'random_walk':
+            raise ValueError("odom_heading_sigma > 0 needs odom_covariance: random_walk "
+                             "(the increment then carries position only)")
         self.get_logger().info(
             f"SSM fusion: fuse_odometry={self.ssm_fuse_odometry} icp_covariance={self.ssm_icp_covariance} "
             f"x{self.ssm_icp_covariance_scale} robust_c={self.ssm_icp_robust_c} "
-            f"odom_covariance={self.odom_covariance} odom_noise_density={self.odom_noise_density}")
+            f"odom_covariance={self.odom_covariance} odom_noise_density={self.odom_noise_density} "
+            f"odom_heading_sigma={self.odom_heading_sigma}")
 
         # non sequential scan matching parameters (NSSM) aka loop closures (loaded from slam.yaml)
         if self.localization is not None:
@@ -2032,6 +2041,7 @@ class SLAMNode(Node):
             # 계측의 출발점이 자기가 답해야 할 질문에서만 안 보이는 셈이 된다.
             self.instr['ssm_init_failed'] += 1
             self.fg.add_odometry_factor(keyframe, self._odometry_noise_model(keyframe))
+            self._add_heading_factor(keyframe)
             self._log_instrumentation()
             return
 
@@ -2233,6 +2243,7 @@ class SLAMNode(Node):
             )
             self.fg.add_odometry_factor(keyframe, odom_model)
 
+        self._add_heading_factor(keyframe)
         self._log_instrumentation()
 
     def _altitude_callback(self, msg: Range) -> None:
@@ -2257,8 +2268,26 @@ class SLAMNode(Node):
         if dt <= 0.0:
             return None
         import gtsam
-        return gtsam.noiseModel.Gaussian.Covariance(
-            random_walk_covariance(self.odom_noise_density, dt))
+        cov = random_walk_covariance(self.odom_noise_density, dt)
+        if self.odom_heading_sigma > 0.0:
+            # The heading of an absolute-heading navigation (AHRS, INS) enters once per
+            # keyframe as a unary factor (_add_heading_factor); the increment's heading is
+            # the difference of two of those and would count the same measurement twice.
+            return gtsam.noiseModel.Diagonal.Precisions(position_only_precisions(cov))
+        return gtsam.noiseModel.Gaussian.Covariance(cov)
+
+    def _add_heading_factor(self, keyframe: Keyframe) -> None:
+        """Unary factor at the navigation's absolute heading, when odom_heading_sigma > 0.
+
+        An AHRS or INS reports heading against a fixed reference with a bounded, white
+        error, unlike the integrated position: the heading difference of two keyframes has
+        a constant variance 2 sigma^2, not one growing with the interval. Modelling it as a
+        random-walk increment lets scan-match errors accumulate into the heading where the
+        sensor does not drift; one unary factor per keyframe keeps the estimate's heading
+        error as bounded as the sensor's.
+        """
+        if self.odom_heading_sigma > 0.0:
+            self.fg.add_heading_factor(keyframe, self.odom_heading_sigma)
 
     def _log_keyframe_record(self, keyframe: Keyframe, ret2: ICPResult, icp_converged: bool,
                              fft_seeded: bool, seed_is_dr: bool, hess) -> None:
