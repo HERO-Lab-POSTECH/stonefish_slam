@@ -71,18 +71,20 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
     assert lines, "no [INSTR] sync line"
 
 
-def test_odometry_history_holds_a_full_sync_queue():
-    """The odometry subscription keeps at least sync_queue_size messages.
+def test_odometry_history_keeps_every_message():
+    """The odometry subscription is KEEP_ALL, with no depth.
 
-    A keyframe blocks the executor for a while; with the shared depth 20 the DDS
-    history of 100 Hz odometry drops the partners of the sonar frames that wait
-    meanwhile (fake-bag run: 8 pairs in 20 s, 40 with the deeper history).
+    A keyframe blocks the single-threaded executor for a while; any bounded depth
+    drops 100 Hz odometry meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40
+    with 1000; a v2.7 replay slower than real time still lost 77 % of the sonar
+    frames into holes at 1000).
     """
     tree = _slam_tree()
     assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                   and any(getattr(t, "id", None) == "odom_qos_profile" for t in n.targets))
-    depth = next(k.value for k in assign.value.keywords if k.arg == "depth")
-    assert "sync_queue_size" in ast.dump(depth)
+    keywords = {k.arg: k.value for k in assign.value.keywords}
+    assert "KEEP_ALL" in ast.dump(keywords["history"])
+    assert "depth" not in keywords, "a depth is ignored under KEEP_ALL and invites a bound again"
     sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     assert "odom_qos_profile" in ast.dump(sub.value)

@@ -782,16 +782,17 @@ class SLAMNode(Node):
                     f"(no ground truth in the estimation path)")
         else:
             raise ValueError(f"Invalid odom_type: {self.odom_type!r} (odometry | lignav)")
-        # The odometry history keeps as many messages as the synchronizer queue:
-        # while a keyframe is processed the executor does not spin, and 20 messages
-        # of 100 Hz /lig_nav (0.2 s) would drop the partners of the sonar frames
-        # that queue up meanwhile — no sync_queue_size could bring them back.
+        # The odometry subscription keeps every message (KEEP_ALL): while a keyframe is
+        # processed the single-threaded executor does not spin, and any bounded depth
+        # drops odometry meanwhile — 20 messages of 100 Hz /lig_nav are 0.2 s, and even
+        # 1000 overflowed in replays slower than real time (77 % of the sonar frames
+        # fell into holes, eval-loc ana_pairloss.py). Odometry is small and the pairing
+        # holds only a 30 s window, so there is no reason to drop it on the reading side.
         # Sonar keeps depth 20: big images, and a node that falls behind should
-        # drop old frames rather than queue them. Default (20) = the shared profile.
+        # drop old frames rather than queue them.
         odom_qos_profile = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=max(qos_sub_profile.depth, self.sync_queue_size)
+            history=HistoryPolicy.KEEP_ALL,
         )
         self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=odom_qos_profile)
 
