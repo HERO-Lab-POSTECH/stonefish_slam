@@ -16,7 +16,7 @@ import geometry_msgs.msg
 # stonefish_slam imports
 from stonefish_slam.core.depth import P_ATM_PA, dvl_body_rotation, pressure_to_depth
 from stonefish_slam.core.lignav import SonarNavPairer
-from stonefish_slam.core.nav_covariance import DeadReckoningCovariance, velocity_cov_body
+from stonefish_slam.core.nav_covariance import DeadReckoningCovariance, step_displacement, velocity_cov_body
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory
 
@@ -318,18 +318,15 @@ class DeadReckoningNode(Node):
             # get a rotation matrix with only roll and pitch
             rotation_flat = gtsam.Rot3.Ypr(0, rot.pitch(), rot.roll())
 
-            # propagate our movement forward using the GTSAM utilities
-            local_point = gtsam.Point2(trans[0], trans[1])
-
-            pose2 = gtsam.Pose2(
-                self.pose.x(), self.pose.y(), self.pose.rotation().yaw()
-            )
-            point = pose2.transformFrom(local_point)
-            self.nav_cov.step(dt, pose2.theta(), np.array([point[0] - pose2.x(), point[1] - pose2.y()]),
-                              self.dvl_velocity_cov, valid and self.dvl_velocity_cov is not None)
+            # the step's displacement in the world, rotated with the heading halfway through the step
+            # (step_displacement: second order, like the trapezoid on the velocity above). The
+            # step-start heading it replaces turned the direction dt/2 late in turns (0.1 s at 5 Hz).
+            disp, yaw_mid = step_displacement(self.pose.rotation().yaw(), rot.yaw(), trans)
+            self.nav_cov.step(dt, yaw_mid, disp, self.dvl_velocity_cov,
+                              valid and self.dvl_velocity_cov is not None)
 
             self.pose = gtsam.Pose3(
-                rot, gtsam.Point3(point[0], point[1], depth)
+                rot, gtsam.Point3(self.pose.x() + disp[0], self.pose.y() + disp[1], depth)
             )
 
         else:
