@@ -19,7 +19,7 @@
     # ---- Localization pipeline (FFT seed + ICP refine) ----
     ssm.enable: true
     ssm.target_frames: 5
-    fft_localization.max_position_error: 1.0  # real nav vs FFT disagree more than sim
+    # (fft_localization.max_position_error 는 없앴다 — χ² 검정이 항법 공분산으로 같은 일을 한다)
 
     # ---- Feature extraction: real sonar is noisier and sparser ----
     CFAR.Pfa: 0.05

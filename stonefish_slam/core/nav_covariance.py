@@ -33,6 +33,26 @@ def rot2(yaw: float) -> np.ndarray:
     return np.array([[c, -s], [s, c]])
 
 
+def step_displacement(yaw_start: float, yaw_end: float, displacement_body):
+    """World displacement of one dead-reckoning step, rotated with the heading halfway through it.
+
+    The body-frame displacement (mean DVL velocity x dt) is rotated with the mean of the headings at
+    the step's two ends (wrap-aware): the midpoint rule, second order like the trapezoid on the
+    velocity. On a circle (constant yaw rate w, constant speed) its direction is exact and its length
+    exceeds the chord by (w dt)^2 / 24 of a step; rotating with the step-start heading instead turns
+    the direction w dt / 2 late (first order) -- 0.1 s at the 5 Hz DVL.
+
+    Args:
+        yaw_start, yaw_end (float): heading at the step's start and end (rad)
+        displacement_body: body-frame displacement; x and y are used
+
+    Returns:
+        (np.ndarray (2,), float): the world x, y displacement and the heading it was rotated with
+    """
+    yaw_mid = yaw_start + 0.5 * np.arctan2(np.sin(yaw_end - yaw_start), np.cos(yaw_end - yaw_start))
+    return rot2(yaw_mid) @ np.asarray(displacement_body, float)[:2], float(yaw_mid)
+
+
 class DeadReckoningCovariance:
     """Propagates the 4x4 covariance of [p_x, p_y, e_x, e_y]; starts at zero (the origin is exact)."""
 
@@ -90,6 +110,23 @@ def velocity_cov_body(msg_cov, mount_rotation, velocity_body, spec_scale: float,
         return (Rm @ c @ Rm.T)[:2, :2], True
     sig = spec_scale * np.abs(np.asarray(velocity_body, dtype=float)[:2]) + spec_offset
     return np.diag(sig ** 2), True
+
+
+def agreement_d2(a, cov_a, b, cov_b) -> float:
+    """Squared Mahalanobis distance of two independent estimates of the same quantity,
+    (a - b)^T (cov_a + cov_b)^-1 (a - b); against a chi-square quantile (dof = len(a)) it tests
+    whether they agree. inf when the summed covariance is not positive definite or not finite."""
+    e = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    S = np.asarray(cov_a, dtype=float) + np.asarray(cov_b, dtype=float)
+    S = 0.5 * (S + S.T)
+    if not (np.all(np.isfinite(S)) and np.all(np.isfinite(e))):
+        return float('inf')
+    try:
+        L = np.linalg.cholesky(S)
+    except np.linalg.LinAlgError:
+        return float('inf')
+    z = np.linalg.solve(L, e)
+    return float(z @ z)
 
 
 def increment_position_covariance(P_i, P_j, yaw_i: float):

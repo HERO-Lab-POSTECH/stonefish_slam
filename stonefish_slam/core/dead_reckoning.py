@@ -10,15 +10,24 @@ from geometry_msgs.msg import TransformStamped
 # ros2-python imports
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import PointCloud2, Imu, FluidPressure
-from message_filters import ApproximateTimeSynchronizer, Subscriber
 from stonefish_msgs.msg import DVL
 import geometry_msgs.msg
 
 # stonefish_slam imports
 from stonefish_slam.core.depth import P_ATM_PA, dvl_body_rotation, pressure_to_depth
-from stonefish_slam.core.nav_covariance import DeadReckoningCovariance, velocity_cov_body
+from stonefish_slam.core.lignav import SonarNavPairer
+from stonefish_slam.core.nav_covariance import DeadReckoningCovariance, step_displacement, velocity_cov_body
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory
+
+
+# IMU history kept for the attitude interpolation (s): PoseBuffer's default.
+IMU_BUFFER_S = 30.0
+
+
+def _stamp_ns(stamp) -> int:
+    """builtin_interfaces/Time -> integer ns."""
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
 
 class DeadReckoningNode(Node):
@@ -137,9 +146,26 @@ class DeadReckoningNode(Node):
         self.get_logger().info(f'  Pressure: {pressure_topic}')
         self.get_logger().info(f'  Ground-truth error log: {odometry_gt_topic or "off"}')
 
-        # Subscribers using message_filters for synchronization
-        self.dvl_sub = Subscriber(self, DVL, dvl_topic, qos_profile=qos)
-        self.imu_sub = Subscriber(self, Imu, imu_topic, qos_profile=qos)
+        # IMU attitude at the DVL stamp. IMU samples go into the pairer SLAM uses for sonar +
+        # odometry (core/lignav.py SonarNavPairer: rotation slerp between the two samples around a
+        # stamp); each DVL sample waits there until the IMU reaches its stamp and gets the attitude
+        # interpolated at it. The ApproximateTimeSynchronizer this replaces (slop 0.1 s) paired a DVL
+        # sample with an IMU sample up to 0.1 s away, and the dead-reckoning heading lagged in turns:
+        # heading error against yaw rate fits a 36-50 ms delay on the three 2026-12-08 eval
+        # recordings (correlation -0.76 to -0.92).
+        #   - a DVL sample older than the oldest buffered IMU sample is dropped (stats dropped_old);
+        #     one newer than the newest waits, at most 200 of them (the old synchronizer's
+        #     queue_size; stats dropped_overflow)
+        #   - an IMU gap never drops a DVL sample (max_gap_s = the buffer, which no bracket can
+        #     exceed): dropping it would hand its interval to the next step, which rotates all of it
+        #     with one attitude; slerp across the gap is the better of the two
+        # IMU history is KEEP_ALL: the messages are small and the pairer keeps only its window, so a
+        # burst must not throw away samples the interpolation needs (as the SLAM odometry subscription).
+        self.imu_pairer = SonarNavPairer(self._dvl_with_attitude, max_gap_s=IMU_BUFFER_S,
+                                         max_pending=200, buffer_s=IMU_BUFFER_S)
+        imu_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_ALL)
+        self.dvl_sub = self.create_subscription(DVL, dvl_topic, self.dvl_callback, qos)
+        self.imu_sub = self.create_subscription(Imu, imu_topic, self.imu_callback, imu_qos)
 
         # Pressure subscriber (simple subscription for caching)
         self.pressure_sub = self.create_subscription(
@@ -159,14 +185,6 @@ class DeadReckoningNode(Node):
                 self.odometry_gt_callback,
                 qos
             )
-
-        # Approximate time synchronizer for IMU and DVL
-        self.ts = ApproximateTimeSynchronizer(
-            [self.imu_sub, self.dvl_sub],
-            queue_size=200,
-            slop=0.1
-        )
-        self.ts.registerCallback(self.callback)
 
         # Publishers - simplified topic names
         self.traj_pub = self.create_publisher(
@@ -194,11 +212,24 @@ class DeadReckoningNode(Node):
         """Cache the latest ground truth odometry message"""
         self.latest_odometry_gt = msg
 
-    def callback(self, imu_msg: Imu, dvl_msg: DVL) -> None:
+    def imu_callback(self, imu_msg: Imu) -> None:
+        """IMU sample (attitude, world <- IMU) -> the pairer, which emits every DVL sample it completes."""
+        self.imu_pairer.add_nav(_stamp_ns(imu_msg.header.stamp),
+                                gtsam.Pose3(r2g(imu_msg.orientation), gtsam.Point3(0.0, 0.0, 0.0)), imu_msg)
+
+    def dvl_callback(self, dvl_msg: DVL) -> None:
+        """DVL sample -> the pairer (waits there until the IMU reaches its stamp)."""
+        self.imu_pairer.add_sonar(_stamp_ns(dvl_msg.header.stamp), dvl_msg)
+
+    def _dvl_with_attitude(self, dvl_msg: DVL, imu_pose: gtsam.Pose3, _nearest_imu: Imu) -> None:
+        """The pairer's output: a DVL sample and the IMU attitude interpolated at its stamp."""
+        self.callback(imu_pose.rotation(), dvl_msg)
+
+    def callback(self, imu_attitude: gtsam.Rot3, dvl_msg: DVL) -> None:
         """Handle the dead reckoning using the IMU and DVL only. Fuse and publish an odometry message.
 
         Args:
-            imu_msg (Imu): the message from IMU
+            imu_attitude (gtsam.Rot3): the IMU attitude (world <- IMU) at the DVL stamp
             dvl_msg (DVL): the message from the DVL
         """
         # get the previous pressure msg
@@ -221,7 +252,7 @@ class DeadReckoningNode(Node):
         # IMU attitude (world <- IMU) -> body attitude: world <- body = (world <- IMU)(IMU <- body),
         # IMU <- body being the inverse of the imu_pose mounting (body <- IMU). This replaces a
         # hard-coded +90 deg on roll that compensated one particular mounting.
-        rot = r2g(imu_msg.orientation).compose(self.imu_rot.inverse())
+        rot = imu_attitude.compose(self.imu_rot.inverse())
 
         # if we have no yaw yet, set this one as zero
         if self.imu_yaw0 is None:
@@ -287,18 +318,15 @@ class DeadReckoningNode(Node):
             # get a rotation matrix with only roll and pitch
             rotation_flat = gtsam.Rot3.Ypr(0, rot.pitch(), rot.roll())
 
-            # propagate our movement forward using the GTSAM utilities
-            local_point = gtsam.Point2(trans[0], trans[1])
-
-            pose2 = gtsam.Pose2(
-                self.pose.x(), self.pose.y(), self.pose.rotation().yaw()
-            )
-            point = pose2.transformFrom(local_point)
-            self.nav_cov.step(dt, pose2.theta(), np.array([point[0] - pose2.x(), point[1] - pose2.y()]),
-                              self.dvl_velocity_cov, valid and self.dvl_velocity_cov is not None)
+            # the step's displacement in the world, rotated with the heading halfway through the step
+            # (step_displacement: second order, like the trapezoid on the velocity above). The
+            # step-start heading it replaces turned the direction dt/2 late in turns (0.1 s at 5 Hz).
+            disp, yaw_mid = step_displacement(self.pose.rotation().yaw(), rot.yaw(), trans)
+            self.nav_cov.step(dt, yaw_mid, disp, self.dvl_velocity_cov,
+                              valid and self.dvl_velocity_cov is not None)
 
             self.pose = gtsam.Pose3(
-                rot, gtsam.Point3(point[0], point[1], depth)
+                rot, gtsam.Point3(self.pose.x() + disp[0], self.pose.y() + disp[1], depth)
             )
 
         else:

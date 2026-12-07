@@ -19,6 +19,8 @@
 #                             h2-sim-base-1 (bag 2026-09-02 tilt30, same sonar and pipeline);
 #                             re-checked on the first evaluation-recording run (tracks/eval-loc.md)
 #   ssm.icp_robust_c          2.3849 = Cauchy constant of 95 % asymptotic efficiency, not tuned
+# Since 2026-12-08 these values are slam.yaml's defaults; kept so that the lanes' launch
+# commands stay valid (stacking it changes nothing on the simulator).
 /**:
   ros__parameters:
     ssm.fuse_odometry: true

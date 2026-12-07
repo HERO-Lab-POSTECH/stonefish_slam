@@ -6,8 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋을 빼면 기본값은
-  모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
+- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋 · 공분산 배선 · 항법 구독 ·
+  **융합 기본값**(아래 굵은 줄들)을 빼면 기본값은 모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
   - `stonefish_slam/eval/` — 오프라인 평가. 궤적: N1(끝 오차 ÷ 정답 경로 길이) · N2(5·10·20·50 m 구간
     상대 오차) · N3 · R(τ 0.25·0.5·1·2 m, 방위 5°) · ATE · 방위 RMSE, 정렬 first(주) · umeyama · none.
     지도: M1 부피 정확도 · F-score@τ · Chamfer · 체적 IoU · `compare_maps`(T1 형상 정답 · T2 정답 자세
@@ -22,6 +22,17 @@ All notable changes to this project will be documented in this file.
     (`imu_pose`, 시뮬 0), 압력 기준을 센서 속성으로(`pressure_reference`, Stonefish 는 게이지 — 깊이가
     10 m 얕았다). 장착값은 시험이 `bluerov2.scn` 에 묶는다. tilt30-shallow 추측항법 단독 ATE 0.350 →
     0.049 m, 깊이 오차 −10.07 → +0.016 m, roll 오차 90° → 0°
+  - **추측항법 IMU 짝 (동작 변경)**: DVL 표본마다 IMU 자세를 그 stamp 에서 보간한다(SLAM 의 소나–항법 짝과
+    같은 `core/lignav.py` `SonarNavPairer`, 회전 slerp). 근사 동기화기(slop 0.1 s)는 추측항법 노드에서 사라진다.
+    그 동기화기 아래에서 추측항법 방위는 회전 중 늦었다 — 2026-12-08 평가 녹화 셋에서 방위 오차를 요 각속도에
+    맞추면 지연 36 · 44 · 50 ms(상관 −0.76 · −0.88 · −0.92), 회전 중 방위 오차 1.0 · 1.5 · 1.2° 대 직진 0.26°.
+    IMU 구독은 KEEP_ALL. IMU 끊김은 DVL 표본을 버리지 않고(끊김을 건너 slerp), 버퍼보다 오래된 DVL 표본은
+    버린다. 시험 `test_dead_reckoning_imu_pairing.py`(일정 요 각속도에서 지연 0, ±π 감김 포함)
+  - **추측항법 걸음 변위를 가운데 방위로 (동작 변경)**: DVL 걸음(0.2 s)의 동체 변위를 걸음 양 끝 방위의
+    가운데로 돌린다(`core/nav_covariance.py` `step_displacement`, 중점 규칙 — 속도 사다리꼴과 같은 2차).
+    걸음 시작 방위로 돌리면 회전 중 변위 방향이 dt/2 = 0.1 s 늦는다(1차). 시험
+    `test_dead_reckoning_step.py`: 원 궤적에서 길이 오차가 해석 한계 (ω dt)²/24 안, dt 를 반으로 하면 오차
+    약 1/4(시작 방위 판은 약 1/2)
   - `ssm.fuse_odometry`(기본 false) — ICP 가 성공해도 항법 증분 인자를 같은 키프레임 쌍에 함께 넣는다.
     false(기존)는 ICP 가 항법을 **대체**하고, 루프가 없으면 그래프가 사슬이라 공분산과 무관하게 ICP
     증분의 합성이 해가 된다(v2.7 에서 SLAM 방위 RMSE 20° 대 항법 0.08° 의 원인)
@@ -56,6 +67,17 @@ All notable changes to this project will be documented in this file.
     공분산을 P(t_j) − P(t_i) 를 앞 키프레임 좌표로 돌린 값으로 쓴다 — 보고가 없으면(`/lig_nav`) q 랜덤워크.
     DVL 이 끊기면 그래프가 항법을 덜 믿게 된다. 유지 밀도는 정답 없이 기록에서 정한다
     (`eval.noise_calibration.velocity_hold_density`), DVL 끊김 시험 조건 `eval.nav_bias.apply_dvl_outage`
+  - **항법 구독이 표본을 잃지 않게 (동작 변경)** — `odom_qos_profile` 을 KEEP_ALL 로. 키프레임을 처리하는 동안
+    단일 스레드 실행기가 돌지 않아, 깊이 20 이력은 그보다 긴 멈춤마다 항법 표본을 잃었고 짝짓기는 그 구멍을
+    항법 끊김으로 보고 소나 프레임을 버렸다(평가 녹화 런마다 77 ~ 207 프레임, 기록된 항법 흐름에는 없는 틈).
+    항법 메시지는 작고 짝짓기가 정해진 창만 들고 있으므로 읽는 쪽에서 버릴 까닭이 없다. 소나는 깊이 20 유지
+  - **융합이 기본값 (기본 동작 변경, 2026-12-08)** — `slam.yaml`: `ssm.fuse_odometry: true`,
+    `ssm.icp_covariance: point_to_line` × 756.4(정답 없는 혁신 보정), `ssm.icp_robust_c: 2.3849`,
+    `odom_covariance: random_walk`(추측항법이 공분산을 주면 그 값, 없으면 q [1.12e-3, 1.0e-3, 6.17e-3] —
+    평가 장면의 장비 규격), `odom_heading_sigma: 4.36e-3`(TRAX2 0.25°). 세 평가 녹화에서 융합 ≥ 대체
+    (대체는 추측항법보다 20–40 배 나쁨), DVL 끊김에서 +0.76 ~ +0.87. v2.7 은 `v2_7_scenario_overrides.yaml`
+    에 자기 값(q · ICP 배율 보정). 옛 대체 경로와 고정 잡음은 코드에 남기고 지울 후보로 적음(운영자 승인
+    대상). `config/sim_eval_fusion.yaml` 은 이제 기본값과 같다 — 시험이 둘을 묶는다
 
 - **카메라 상대 운동 요인** (`core/visual_odometry.py` · `core/camera_vo_input.py`, `camera_vo.enable` 기본 끔, `feat/camera-vo-factor`, 2026-12-08) — 키프레임 쌍마다 카메라 몸체 Pose2 증분 + 추정 공분산(x `cov_scale`)을 Cauchy(2.3849) BetweenFactorPose2 로 넣는다. 실행 경로에 GT · 장면 모델 없음(영상 · CameraInfo · 장착값 · 추측항법 자세만). 스테레오: ORB 상호 최근접 짝, 옥타브별 잡음(ORB-SLAM 의 층별 정보) · 좌우 행 잔차로 잰 잡음, 역깊이 점, RANSAC EPnP 초기값, 두 시점 스테레오 번들 조정(LM, Schur 소거), 공분산 s^2 sigma^2 S^-1. 좌우 영상 시각이 다르면(보관 시뮬 bag: 우 영상이 32 ms 먼저) 그 사이 몸체 이동을 추측항법으로 넣는다. 영상 시각 ↔ 키프레임 시각은 추측항법으로 옮긴다. 단안: MAGSAC++ 기본행렬 → yaw 만. 보관 스테레오 bag 오프라인(V4, GT 는 평가에만, `tools/camera_vo_offline`): 1.5 s 쌍 290 개 중 192 개 성공, 병진 오차 중앙 6 cm(이동 0.73 m), yaw 0.15°, 축척 1.000, 시차는 메시 광선 대비 편향 0.02 px. NEES 중앙 10(기대 2.4) — 공분산이 아직 약 4 배 낙관적이라 `cov_scale` 을 추측항법 대비 혁신으로 정답 없이 맞춘다. 영상 시각은 GT 대비 약 −75 ms 늦게 찍힌다(`time_offset`)
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
@@ -148,6 +170,18 @@ All notable changes to this project will be documented in this file.
   탐색을 건너뛴다. 근거·측정 전문은 `.hq/community/posts/finding/019`.
 
 ### Changed
+
+- **FFT 시드 게이트를 χ² 검정으로 (동작 변경)** (`fix/fft-gate-chi2`, 카메라 가 갈래, 12-08). FFT 위치를
+  추측항법 증분과 고정 거리(`fft_localization.max_position_error` 0.25 m, real bag 1.0 m)로 견주던 것을
+  d² = (FFT − 추측항법)ᵀ (Σ_FFT + Σ_추측항법 증분)⁻¹ (FFT − 추측항법) ≤ χ²₂(`loop.confidence`, 0.99) 로 바꿨다.
+  Σ_추측항법 증분은 항법 인자와 같은 `_navigation_increment_cov`(추측항법이 낸 P(t_j) − P(t_i), 없으면 랜덤워크
+  q), Σ_FFT 는 FFT 가 이미 내던 공분산이다. 유의수준은 루프 모듈과 같은 이름 하나(선언되지 않았을 때만 선언).
+  `max_position_error` 파라미터는 없앴다. 회전 판정(`max_rotation_error`)과 ICP 뒤 검사는 그대로다(손 문턱).
+  까닭: DVL 끊김(B-r1 60 s 라이브)에서 추측항법이 틀린데 기준이 그 추측항법이라, 맞는 FFT 17 개 중 15 개가
+  기각되고 ICP 가 추측항법 시드 근처의 틀린 값으로 수렴했다(시드 오차 중앙 0.49 m). 기록을 새 게이트로 다시
+  판정하면 끊김 안 13 개를 새로 받아 시드 오차 0.19 m, 정상 구간 받아들임은 4–6 % 줄고(새로 기각된 것은 FFT 0.22 m
+  · 추측항법 0.006 m) 시드는 조금 나아진다. 근거 krit `tracks/cam-a.md` B4.12 · B4.13.
+  시험 `test_fft_gate_chi2.py`(χ² 경계 · 정상/끊김 공분산 · confidence 한 곳 · 배선 AST).
 
 - **소나–항법 짝은 소나 stamp 시각의 항법 자세를 보간해 짓는다 — 두 odom_type 모두**
   (`core/lignav.py` `SonarNavPairer`, 독립 검토 #2). 동기화기는 slop 안에 처음 들어온 odom 과 짝을

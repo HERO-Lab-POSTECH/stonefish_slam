@@ -69,17 +69,23 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
 
 
 def test_odometry_history_holds_a_full_sync_queue():
-    """The odometry subscription keeps at least sync_queue_size messages.
+    """The odometry subscription keeps at least sync_queue_size messages -- it keeps all.
 
     A keyframe blocks the executor for a while; with the shared depth 20 the DDS
     history of 100 Hz odometry drops the partners of the sonar frames that wait
-    meanwhile (fake-bag run: 8 pairs in 20 s, 40 with the deeper history).
+    meanwhile (fake-bag run: 8 pairs in 20 s, 40 with the deeper history). A depth of
+    sync_queue_size still lost samples over longer stalls (evaluation recordings, 5 Hz
+    dead reckoning: 77-207 frames a run dropped for navigation gaps the recorded stream
+    does not have), so the history is KEEP_ALL; sonar stays bounded.
     """
     tree = _slam_tree()
     assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                   and any(getattr(t, "id", None) == "odom_qos_profile" for t in n.targets))
-    depth = next(k.value for k in assign.value.keywords if k.arg == "depth")
-    assert "sync_queue_size" in ast.dump(depth)
+    history = next(k.value for k in assign.value.keywords if k.arg == "history")
+    assert ast.unparse(history) == "HistoryPolicy.KEEP_ALL"
+    sonar = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", None) == "qos_sub_profile" for t in n.targets))
+    assert "KEEP_LAST" in ast.dump(sonar.value)
     sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     assert "odom_qos_profile" in ast.dump(sub.value)
