@@ -52,12 +52,58 @@ if [ -n "$RECORD" ] && [ -e "$RECORD" ]; then
     exit 2
 fi
 
-PIDS=()
-cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; sleep 1; }
+# Every background job runs in its own session / process group (setsid) and is
+# stopped as a group: SIGINT (what `ros2 launch` and `ros2 bag` shut down cleanly
+# on, and pass on to their nodes), a bounded wait, then SIGTERM, then SIGKILL.
+# Humble's `ros2 launch` / `ros2 run` do not forward SIGTERM, so killing only the
+# job's own pid left slam_node, the static TF publisher and the accumulator running.
+# Run this as a script (not sourced, no job control) so setsid needs no fork and
+# $! is the group id.
+STOP_TIMEOUT="${STOP_TIMEOUT:-20}"    # s to wait after SIGINT before escalating
+PGIDS=()
+
+group_alive() {  # is any non-zombie process left in process group $1?
+    ps -e -o pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/ {found = 1} END {exit !found}'
+}
+
+start_group() {  # run "$@" in a new process group; its id lands in LAST_PGID
+    setsid "$@" &
+    LAST_PGID=$!
+    PGIDS+=("$LAST_PGID")
+    local i
+    for ((i = 0; i < 20; i++)); do   # setsid() runs right after the fork; wait for it
+        [ "$(ps -o pgid= -p "$LAST_PGID" 2>/dev/null | tr -d ' ')" = "$LAST_PGID" ] && return 0
+        kill -0 "$LAST_PGID" 2>/dev/null || return 0      # already gone: the caller checks
+        sleep 0.05
+    done
+    echo "[run] '$1' did not become its own process group — is this script being run with job control?" >&2
+    exit 1
+}
+
+stop_group() {
+    local g=$1 i
+    group_alive "$g" || return 0
+    kill -INT -- "-$g" 2>/dev/null
+    for ((i = 0; i < STOP_TIMEOUT * 2; i++)); do group_alive "$g" || return 0; sleep 0.5; done
+    echo "[run] process group $g still alive ${STOP_TIMEOUT}s after SIGINT — SIGTERM" >&2
+    kill -TERM -- "-$g" 2>/dev/null
+    for ((i = 0; i < 10; i++)); do group_alive "$g" || return 0; sleep 0.5; done
+    echo "[run] process group $g — SIGKILL" >&2
+    kill -KILL -- "-$g" 2>/dev/null
+}
+
+cleanup() {
+    local rc=$? i
+    trap - EXIT INT TERM
+    for ((i = ${#PGIDS[@]} - 1; i >= 0; i--)); do stop_group "${PGIDS[i]}"; done
+    exit "$rc"
+}
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "[run] stonefish_slam — sim time, rviz=$RVIZ"
-ros2 launch stonefish_slam slam.launch.py \
+start_group ros2 launch stonefish_slam slam.launch.py \
     vehicle_name:=bluerov2 \
     mode:=slam \
     use_sim_time:=true \
@@ -69,37 +115,35 @@ ros2 launch stonefish_slam slam.launch.py \
     effective_range:="${EFFECTIVE_RANGE:-0}" \
     map_fusion_2d:="${MAP_FUSION_2D:-ema}" \
     mapping_pose_source:="${MAPPING_POSE_SOURCE:-slam}" \
-    evaluate:=false &
-PIDS+=($!)
-ros2 run stonefish_slam traj_2d_error_accumulator --ros-args \
+    evaluate:=false
+start_group ros2 run stonefish_slam traj_2d_error_accumulator --ros-args \
     -p use_sim_time:=true \
     -p ground_truth_topic:=/vehicle_synced/dynamics/odometry \
-    -p align_first_pose:=true &
-PIDS+=($!)
+    -p align_first_pose:=true
 
 echo "[run] waiting 12s for the node to come up..."; sleep 12
 
 if [ -n "$RECORD" ]; then
     echo "[run] recording -> $RECORD"
-    ros2 bag record -s mcap -o "$RECORD" \
+    start_group ros2 bag record -s mcap -o "$RECORD" \
         /stonefish_slam/slam/odom \
         /stonefish_slam/slam/pose \
         /stonefish_slam/mapping/map_2d_image \
         /stonefish_slam/mapping/map_3d_octomap \
         /vehicle_synced/dynamics/odometry \
-        /lig_nav &
-    PIDS+=($!); sleep 3
+        /lig_nav
+    sleep 3
 fi
 
 echo "[run] play LIG(--clock) + kaist sensors from offset $START_OFFSET (rate $RATE)"
 # --disable-keyboard-controls 필수: 재생기가 터미널을 잡으려다 (timeout 이 만드는
 # 별도 프로세스 그룹에서) SIGTTIN 으로 정지(T state)되는 것을 막는다.
-ros2 bag play "$LIG_BAG" --storage sqlite3 --disable-keyboard-controls \
-    --start-offset "$START_OFFSET" --rate "$RATE" --clock 100 &
-PIDS+=($!)
-timeout --foreground "$PLAY_SECONDS" \
+start_group ros2 bag play "$LIG_BAG" --storage sqlite3 --disable-keyboard-controls \
+    --start-offset "$START_OFFSET" --rate "$RATE" --clock 100
+start_group timeout --foreground "$PLAY_SECONDS" \
     ros2 bag play "$KAIST_BAG" --storage sqlite3 --disable-keyboard-controls \
     --start-offset "$START_OFFSET" --rate "$RATE"
+wait "$LAST_PGID"
 
 echo "[run] draining 15s"; sleep 15
 echo "[run] DONE"
