@@ -119,7 +119,7 @@ def main():
 
     online = []
     for k in sorted(kfs):
-        _, key, t, dr, pose, points, alt = kfs[k]
+        key, t, dr, pose, points, alt = kfs[k][1:7]  # [7] = sonar image (newer dumps)
         assert key == len(fg.keyframes), f'keyframe {key} out of order'
         init = gtsam.Pose2(*pose) if not fg.keyframes else \
             fg.keyframes[-1].pose.compose(gtsam.Pose2(*kfs[k - 1][3]).between(gtsam.Pose2(*dr)))

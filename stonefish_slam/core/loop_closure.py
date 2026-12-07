@@ -218,7 +218,8 @@ class LoopClosure:
         source_frames: keyframes aggregated into each side's cloud.
         cov_samples: multi-start ICP runs for the sample covariance.
         log: callable for one-line instrumentation (the node passes get_logger().info).
-        dump_path: if set, every keyframe (stamp, odometry pose, points, altitude) and every
+        dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
+            and every
             factor pushed to ISAM2 is appended to this file (pickle records), so the graph can
             be rebuilt offline and loop-closure variants compared on identical input
             (scripts/loop_closure_offline.py).
@@ -497,9 +498,11 @@ class LoopClosure:
         for k in range(self.dumped_keys, len(kfs)):
             kf = kfs[k]
             dr = getattr(kf, 'dr_pose', kf.pose)
+            img = getattr(kf, 'image', None)
             recs.append(('keyframe', k, _stamp(kf.time), (dr.x(), dr.y(), dr.theta()),
                          (kf.pose.x(), kf.pose.y(), kf.pose.theta()),
-                         np.asarray(kf.points, np.float32), altitude))
+                         np.asarray(kf.points, np.float32), altitude,
+                         None if img is None else np.asarray(img)))
         self.dumped_keys = len(kfs)
         factors = self.fg.isam.getFactorsUnsafe()
         for n in range(self.dumped_factors, factors.size()):
