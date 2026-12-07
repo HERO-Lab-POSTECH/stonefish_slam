@@ -130,10 +130,19 @@ def read_slam_bag(path):
 
 
 class PoseSource:
-    """Body pose in world_ned at any stamp for one of slam / dr / gt."""
+    """Body pose in world_ned at any stamp for one of slam / dr / gt.
 
-    def __init__(self, kind, gt, kf_times, kf_poses, dr):
+    slam and dr estimate the planar part (x, y, yaw) — the factor graph is 2D.
+    Depth and roll / pitch come straight from the pressure sensor and the IMU
+    attitude, as in the 2.5D keyframe (types.Keyframe), but converted here:
+    on the simulator the dead-reckoning node's own z is about 10 m off (it
+    subtracts atmospheric pressure from a gauge reading) and its roll 90 deg
+    off (a fixed IMU mounting offset the simulated IMU does not have).
+    """
+
+    def __init__(self, kind, gt, kf_times, kf_poses, dr, attitude=None, depth=None):
         self.kind, self.kf_times, self.kf_poses, self.dr, self.gt = kind, kf_times, kf_poses, dr, gt
+        self.attitude, self.depth = attitude, depth            # Trajectory of IMU rotations; (t, z) arrays
         self.align = np.eye(4)
         if kind != 'gt':
             t0 = kf_times[0]
@@ -142,16 +151,41 @@ class PoseSource:
             self.align[:3, :3] = Rotation.from_euler('z', dyaw).as_matrix()
             self.align[:2, 3] = ref[:2, 3] - (self.align[:3, :3] @ est[:3, 3])[:2]
 
-    def _raw(self, t):
-        if self.kind == 'gt':
-            return self.gt.at(t)
+    def _planar(self, t):
         if self.kind == 'dr':
             return self.dr.at(t)
         k = int(np.argmin(np.abs(self.kf_times - t)))
         return self.kf_poses[k] @ np.linalg.inv(self.dr.at(self.kf_times[k])) @ self.dr.at(t)
 
+    def _raw(self, t):
+        if self.kind == 'gt':
+            return self.gt.at(t)
+        P = self._planar(t)
+        yaw = np.arctan2(P[1, 0], P[0, 0])
+        _, pitch, roll = Rotation.from_matrix(self.attitude.at(t)[:3, :3]).as_euler('ZYX')
+        T = np.eye(4)
+        T[:3, :3] = Rotation.from_euler('ZYX', [yaw, pitch, roll]).as_matrix()
+        T[:2, 3] = P[:2, 3]
+        T[2, 3] = np.interp(t, self.depth[0], self.depth[1])
+        return T
+
     def at(self, t):
         return self.align @ self._raw(t)
+
+
+def sensor_attitude_depth(data, pressure_reference):
+    """IMU attitude (Trajectory of rotations) and pressure depth ((t, z) arrays), sensor readings only.
+
+    The Stonefish pressure sensor reports gauge pressure (0 at the surface);
+    a real absolute sensor needs the atmosphere removed: --pressure-reference.
+    """
+    from stonefish_slam.core.depth import G, P_ATM_PA, RHO_SEAWATER
+    imu = np.load(os.path.join(data, 'imu.npy'))
+    rot = np.tile(np.eye(4), (len(imu), 1, 1))
+    rot[:, :3, :3] = Rotation.from_quat(imu[:, 1:5]).as_matrix()
+    pressure = np.load(os.path.join(data, 'pressure.npy'))
+    offset = P_ATM_PA if pressure_reference == 'absolute' else 0.0
+    return Trajectory(imu[:, 0], rot), (pressure[:, 0], (pressure[:, 1] - offset) / (RHO_SEAWATER * G))
 
 
 def nearest(stamps, t):
@@ -174,7 +208,7 @@ def build(args):
     odom = np.load(os.path.join(data, 'odom.npy'))
     gt = Trajectory(odom[:, 0], np.array([matrix_from(r[1:4], r[4:8]) for r in odom]))
     kf_times, kf_poses, dr = read_slam_bag(args.slam_bag)
-    poses = PoseSource(args.poses, gt, kf_times, kf_poses, dr)
+    poses = PoseSource(args.poses, gt, kf_times, kf_poses, dr, *sensor_attitude_depth(data, args.pressure_reference))
 
     left_t, left_files = stamps_of(os.path.join(data, 'left'))
     right_t, right_files = stamps_of(os.path.join(data, 'right'))
@@ -456,6 +490,8 @@ def main(argv=None):
     b.add_argument('--upper', type=float, nargs=3, default=(45.0, 45.0, 13.0))
     b.add_argument('--calibration-frames', type=int, default=60)
     b.add_argument('--max-frames', type=int, default=0, help='0 = all selected frames; >0 = even subset')
+    b.add_argument('--pressure-reference', choices=('gauge', 'absolute'), default='gauge',
+                   help='gauge: Stonefish FluidPressure (0 at the surface); absolute: subtract one atmosphere')
     b.add_argument('--out', required=True)
     e = sub.add_parser('evaluate')
     e.add_argument('--maps', required=True, help='folder holding one sub-folder per pose source')
