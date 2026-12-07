@@ -481,31 +481,51 @@ class VisualOdometry:
         m = self.matcher.match(da, db)
         return np.array([x.queryIdx for x in m], int), np.array([x.trainIdx for x in m], int)
 
+    def stereo_frame(self, left, right, T_rl=None):
+        """One stereo keyframe, kept for later pairs (sequential and loop).
+
+        Returns:
+            dict(pl, pr, des, sl, sr, sigma, T_rl) of the row-consistent left/right
+            matches plus 'left' = (pts, des, scale) of every left feature, or None.
+        """
+        pl, dl, sl = self.features(left)
+        pr, dr, sr = self.features(right)
+        il, ir = self._match(dl, dr)
+        if len(il) < 6:
+            return None
+        keep, sigma = stereo_rows(pl[il], pr[ir], self.rig.K, T_rl, sl[il], sr[ir])
+        if keep.sum() < 6:
+            return None
+        il, ir = il[keep], ir[keep]
+        return dict(pl=pl[il], pr=pr[ir], des=dl[il], sl=sl[il], sr=sr[ir], sigma=sigma, T_rl=T_rl,
+                    left=(pl, dl, sl))
+
+    def frame_motion(self, fa, b):
+        """Body Pose2 increment A -> B: stereo frame A, left features b = (pts, des, scale) at B."""
+        pb, db, sb = b
+        ia, ib = self._match(fa['des'], db)
+        res = stereo_pair_motion(fa['pl'][ia], fa['pr'][ia], pb[ib], self.rig.K, self.rig.baseline,
+                                 fa['sigma'], self.rig.T_bc[0], fa['T_rl'], (fa['sl'][ia], fa['sr'][ia], sb[ib]))
+        res.update(sigma_px=fa['sigma'], n_stereo=int(len(fa['pl'])), n_matches=int(len(ia)))
+        return res
+
     def stereo_motion(self, left_a, right_a, left_b, T_rl=None):
         """Body Pose2 increment A -> B and covariance: stereo pair at A, left image at B.
 
         T_rl: `right_from_left(...)` when the right image's stamp differs from the left's.
         """
-        pl, dl, sl = self.features(left_a)
-        pr, dr, sr = self.features(right_a)
-        il, ir = self._match(dl, dr)
-        if len(il) < 6:
-            return {'ok': False, 'why': 'stereo_matches'}
-        keep, sigma = stereo_rows(pl[il], pr[ir], self.rig.K, T_rl, sl[il], sr[ir])
-        if keep.sum() < 6:
+        fa = self.stereo_frame(left_a, right_a, T_rl)
+        if fa is None:
             return {'ok': False, 'why': 'stereo_points'}
-        il, ir = il[keep], ir[keep]
-        pb, db, sb = self.features(left_b)
-        ia, ib = self._match(dl[il], db)
-        res = stereo_pair_motion(pl[il[ia]], pr[ir[ia]], pb[ib], self.rig.K, self.rig.baseline,
-                                 sigma, self.rig.T_bc[0], T_rl, (sl[il[ia]], sr[ir[ia]], sb[ib]))
-        res.update(sigma_px=sigma, n_stereo=int(len(il)), n_matches=int(len(ia)))
-        return res
+        return self.frame_motion(fa, self.features(left_b))
 
     def mono_motion(self, img_a, img_b):
         """Yaw increment (with covariance) from one camera; x, y carry no information."""
-        pa, da, _ = self.features(img_a)
-        pb, db, _ = self.features(img_b)
+        return self.mono_frame_motion(self.features(img_a), self.features(img_b))
+
+    def mono_frame_motion(self, a, b):
+        """mono_motion on precomputed features a, b = (pts, des, scale)."""
+        (pa, da, _), (pb, db, _) = a, b
         ia, ib = self._match(da, db)
         res = essential_yaw(pa[ia], pb[ib], self.rig.K, self.rig.T_bc[0])
         res.update(n_matches=int(len(ia)))

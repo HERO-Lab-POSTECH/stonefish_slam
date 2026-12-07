@@ -18,7 +18,7 @@ dead-reckoning motion between them (`right_from_left`, full 3D: the DR attitude 
 world <- body since the IMU mounting became a sensor property, fa39049).
 """
 
-from collections import deque
+from collections import OrderedDict, deque
 
 import cv2
 import gtsam
@@ -63,20 +63,36 @@ class PoseBuffer:
             self.rows.popleft()
 
     def at(self, t):
-        """4x4 world <- body at t (linear position, normalised-linear attitude); None outside."""
+        """4x4 world <- body at t (linear position, normalised-linear attitude); None outside.
+
+        Past the newest sample the last sample interval is continued (constant
+        velocity) for at most one more interval: the keyframe's own image can be a
+        DR sample newer than the sonar frame that triggered it.
+        """
         if len(self.rows) < 2:
             return None
         a = np.array(self.rows)
-        if t < a[0, 0] or t > a[-1, 0]:
+        if t < a[0, 0] or t > a[-1, 0] + (a[-1, 0] - a[-2, 0]):
             return None
         i = int(np.clip(np.searchsorted(a[:, 0], t), 1, len(a) - 1))
         t0, t1 = a[i - 1, 0], a[i, 0]
         w = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+        if w > 1.0:
+            return self._continue(a[i - 1], a[i], w)
         q0, q1 = a[i - 1, 4:8], a[i, 4:8]
         if q0 @ q1 < 0:
             q1 = -q1
         q = (1 - w) * q0 + w * q1
         return se3(_rot(q / np.linalg.norm(q)), (1 - w) * a[i - 1, 1:4] + w * a[i, 1:4])
+
+    @staticmethod
+    def _continue(r0, r1, w):
+        """Pose at fraction w > 1 of the interval r0 -> r1, at the interval's body velocity."""
+        T0, T1 = se3(_rot(r0[4:8]), r0[1:4]), se3(_rot(r1[4:8]), r1[1:4])
+        M = np.linalg.inv(T0) @ T1
+        rv, _ = cv2.Rodrigues(M[:3, :3])
+        Rw, _ = cv2.Rodrigues(rv * w)
+        return T0 @ se3(Rw, M[:3, 3] * w)
 
     def motion(self, t0, t1):
         """Body at t1 in the body at t0 (4x4); None if either instant is outside the buffer."""
@@ -113,6 +129,7 @@ class CameraVOInput:
         d('camera_vo.robust_c', 2.3849)
         d('camera_vo.n_features', 2000)
         d('camera_vo.buffer_seconds', 3.0)
+        d('camera_vo.keep_keyframes', 1000)   # stereo features kept for loop measurements (~50 kB each)
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         self.log = node.get_logger()
         topics = list(g('camera_vo.image_topics'))
@@ -127,7 +144,8 @@ class CameraVOInput:
         self.images = [deque() for _ in topics]
         self.seconds = seconds
         self.dr = PoseBuffer(seconds)
-        self.prev = None
+        self.keep = int(g('camera_vo.keep_keyframes'))
+        self.frames = OrderedDict()       # key -> keyframe entry (see _entry)
         self.count = dict(keyframes=0, factors=0, failed=0, no_images=0)
         msg_type = CompressedImage if g('camera_vo.compressed') else Image
         node.create_subscription(CameraInfo, g('camera_vo.camera_info_topic'), self._on_info, qos)
@@ -162,51 +180,85 @@ class CameraVOInput:
         k = int(np.argmin([abs(tm - t) for tm, _ in buf]))
         return buf[k]
 
-    def _snapshot(self, t_kf: float):
+    def _entry(self, t_kf: float):
+        """Features of the keyframe's images: the stereo frame (stereo rig) and the left
+        features, the image content instant and D = body at the image instant in the
+        body at the keyframe instant (dead reckoning)."""
         left = self._nearest(0, t_kf - self.time_offset)
-        if left is None:
+        if left is None or self.vo is None:
             return None
-        right = self._nearest(1, left[0]) if len(self.images) > 1 else None
-        return dict(t_kf=t_kf, left=left, right=right)
+        img = _decode(left[1])
+        e = dict(t_kf=t_kf, t_img=left[0] + self.time_offset, frame=None)
+        e['D'] = self.dr.motion(t_kf, e['t_img'])
+        if self.vo.rig.stereo:
+            right = self._nearest(1, left[0])
+            if right is None:
+                return None
+            move = self.dr.motion(left[0], right[0])
+            T_rl = None if move is None else right_from_left(self.vo.rig.T_bc[0], self.vo.rig.T_bc[1], move)
+            e['frame'] = self.vo.stereo_frame(img, _decode(right[1]), T_rl)
+        e['left'] = e['frame']['left'] if e['frame'] is not None else self.vo.features(img)
+        return e
+
+    def _measure(self, ea, eb):
+        """Camera increment keyframe A -> keyframe B with its covariance (x cov_scale)."""
+        if self.vo.rig.stereo:
+            if ea['frame'] is None:
+                return None, {'ok': False, 'why': 'stereo_points'}
+            res = self.vo.frame_motion(ea['frame'], eb['left'])
+        else:
+            res = self.vo.mono_frame_motion(ea['left'], eb['left'])
+        if not res['ok']:
+            return None, res
+        z = gtsam.Pose2(*[float(v) for v in res['xyyaw']])
+        if ea['D'] is not None and eb['D'] is not None:      # image instants -> keyframe instants
+            z = _pose2(ea['D']).compose(z).compose(_pose2(eb['D']).inverse())
+        return (z, self.cov_scale * np.asarray(res['cov'], np.float64)), res
 
     def factor(self, t_kf: float, prev_key, key: int):
-        """Call at every keyframe (the first only stores its images).
+        """Call at every keyframe (the first only stores its features).
 
         Returns:
             (gtsam.BetweenFactorPose2 X(prev_key) -> X(key), info dict) or (None, info dict).
         """
         self.count['keyframes'] += 1
-        cur = self._snapshot(t_kf)
-        prev, self.prev = self.prev, cur
-        if prev is None or cur is None or self.vo is None or prev_key is None:
+        cur = self._entry(t_kf)
+        prev = self.frames.get(prev_key) if prev_key is not None else None
+        if prev is not None and prev['frame'] is not None:
+            prev['left'] = (prev['frame']['pl'], prev['frame']['des'], prev['frame']['sl'])  # memory
+        if prev is not None:
+            D = self.dr.motion(prev['t_kf'], prev['t_img'])   # interpolated now, not continued
+            if D is not None:
+                prev['D'] = D
+        if cur is not None:
+            self.frames[key] = cur
+            while len(self.frames) > self.keep:
+                self.frames.popitem(last=False)
+        if prev is None or cur is None:
             self.count['no_images'] += int(cur is None)
-            return None, dict(why='first' if prev is None else 'no_images')
-        stereo = self.vo.rig.stereo and prev['right'] is not None
-        if stereo:
-            T_rl = None
-            move = self.dr.motion(prev['left'][0], prev['right'][0])
-            if move is not None:
-                T_rl = right_from_left(self.vo.rig.T_bc[0], self.vo.rig.T_bc[1], move)
-            res = self.vo.stereo_motion(_decode(prev['left'][1]), _decode(prev['right'][1]),
-                                        _decode(cur['left'][1]), T_rl)
-        else:
-            res = self.vo.mono_motion(_decode(prev['left'][1]), _decode(cur['left'][1]))
-        info = dict(why=res.get('why', ''), stereo=stereo, t_prev=f"{prev['t_kf']:.3f}", t_kf=f'{t_kf:.3f}',
-                    dt_img=cur['left'][0] + self.time_offset - t_kf,
+            return None, dict(why='first' if prev_key is None else ('no_images' if cur is None else 'no_prev'))
+        meas, res = self._measure(prev, cur)
+        info = dict(why=res.get('why', ''), stereo=self.vo.rig.stereo, t_prev=f"{prev['t_kf']:.3f}",
+                    t_kf=f'{t_kf:.3f}', dt_img=round(cur['t_img'] - t_kf, 4),
                     n_inliers=res.get('n_inliers', 0), var_factor=res.get('var_factor', float('nan')))
-        if not res['ok']:
+        if meas is None:
             self.count['failed'] += 1
             return None, info
-        # image content instants -> keyframe instants, with dead reckoning
-        t_img_p, t_img_c = prev['left'][0] + self.time_offset, cur['left'][0] + self.time_offset
-        Dp = self.dr.motion(prev['t_kf'], t_img_p)
-        Dc = self.dr.motion(cur['t_kf'], t_img_c)
-        z = gtsam.Pose2(*[float(v) for v in res['xyyaw']])
-        if Dp is not None and Dc is not None:
-            z = _pose2(Dp).compose(z).compose(_pose2(Dc).inverse())
-        cov = self.cov_scale * np.asarray(res['cov'], np.float64)
+        z, cov = meas
         noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(self.robust_c),
                                                gtsam.noiseModel.Gaussian.Covariance(cov))
         self.count['factors'] += 1
         info.update(z=(z.x(), z.y(), z.theta()), sd=tuple(np.sqrt(np.diag(cov))))
         return gtsam.BetweenFactorPose2(X(prev_key), X(key), z, noise), info
+
+    def loop_measurement(self, key_i: int, key_j: int):
+        """Camera relative pose of keyframe j in keyframe i, for a loop candidate (i, j).
+
+        For the loop closure's own chi-square check and PCM — this only measures.
+        Returns:
+            ((gtsam.Pose2 z, 3x3 cov), result dict) or (None, result dict).
+        """
+        ei, ej = self.frames.get(key_i), self.frames.get(key_j)
+        if ei is None or ej is None or self.vo is None:
+            return None, {'ok': False, 'why': 'no_frame'}
+        return self._measure(ei, ej)

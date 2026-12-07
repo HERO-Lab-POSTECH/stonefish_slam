@@ -27,7 +27,11 @@ def test_motion_is_in_the_first_body_frame(load_module):
     # 0.5 m along world +y seen from the heading at 0.2 s (pi/2 + 0.02)
     np.testing.assert_allclose(T[:3, 3], (0.5 * np.cos(0.02), -0.5 * np.sin(0.02), 0.0), atol=1e-9)
     np.testing.assert_allclose(np.arctan2(T[1, 0], T[0, 0]), 0.05, atol=1e-6)
-    assert buf.motion(0.5, 1.5) is None            # outside the buffer: unknown, not extrapolated
+    assert buf.motion(0.5, 1.5) is None            # beyond one more sample interval: unknown
+    # within one interval past the newest sample: the last interval's velocity continues
+    T = buf.motion(0.9, 1.05)
+    np.testing.assert_allclose(T[:3, 3], (0.15 * np.cos(0.09), -0.15 * np.sin(0.09), 0.0), atol=1e-9)
+    np.testing.assert_allclose(np.arctan2(T[1, 0], T[0, 0]), 0.015, atol=1e-6)
 
 
 def test_pitch_rate_reaches_the_motion(load_module):

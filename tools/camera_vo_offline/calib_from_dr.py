@@ -8,8 +8,10 @@ yaw) and calibrates the two camera_vo constants from the camera increments of an
   - time_offset tau: the image-time shift that best matches the camera's yaw
     increments to dead reckoning's (median absolute difference over a grid),
   - cov_scale alpha: median NIS of (camera - DR) under alpha * Sigma_cam + Sigma_dr
-    equal to the chi2(3) median 2.366 (bisection; NIS falls monotonically in alpha).
-    Sigma_dr is the sensor-spec random walk q^2 * dt (pass --q).
+    equal to the chi2(3) median — the same estimator the fusion uses for the ICP
+    scale (`stonefish_slam.eval.noise_calibration.icp_scale_from_innovation`,
+    right-perturbation SE(2) error). Sigma_dr is the sensor-spec random walk
+    q^2 * dt (pass --q; default = h2-sim-fuse.yaml's odom_noise_density).
 The same procedure runs on a tank / sea recording with its own dead reckoning.
 
 usage: calib_from_dr.py <db3> <stonefish_msgs/msg dir> <eval_vo_bag.json> [--variant stereo_oct] [--q qx,qy,qyaw]
@@ -21,10 +23,11 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..', '..'))
 from scene_gt import Db3, stamp_s  # noqa: E402
-
-CHI2_3_MEDIAN = 2.366
+from stonefish_slam.eval.noise_calibration import icp_scale_from_innovation, increment_error  # noqa: E402
 
 
 def register(db, msg_dir):
@@ -75,8 +78,8 @@ def main():
     ap.add_argument('msg_dir')
     ap.add_argument('json')
     ap.add_argument('--variant', default='stereo_oct')
-    ap.add_argument('--q', default='0.0015,0.0015,1.7e-5', help='DR noise density (m/sqrt(s), rad/sqrt(s)); '
-                    'default = the .scn DVL / gyro noise of the sim bag')
+    ap.add_argument('--q', default='6.708e-4,6.708e-4,2.47e-6', help='DR noise density (m/sqrt(s), rad/sqrt(s)); '
+                    'default = odom_noise_density of eval-loc h2-sim-fuse.yaml (bluerov2.scn spec)')
     a = ap.parse_args()
     q = np.array([float(v) for v in a.q.split(',')])
     db = Db3(a.db3)
@@ -93,24 +96,16 @@ def main():
     tau = float(taus[int(np.argmin(c))])
     st = [(r['ta'], r['tb'], np.array(r[a.variant]['xyyaw']), np.array(r[a.variant]['cov']))
           for r in P if r[a.variant]['ok']]
-    nu = []
-    for ta, tb, z, S in st:
-        e = z - dr_increment(dr, ta + tau, tb + tau)
-        e[2] = (e[2] + np.pi) % (2 * np.pi) - np.pi
-        nu.append((e, S, np.diag(q ** 2 * (tb - ta))))
-
-    def nis_median(alpha):
-        return float(np.median([e @ np.linalg.solve(alpha * S + Sd, e) for e, S, Sd in nu]))
-    lo, hi = 1e-3, 1e4
-    for _ in range(60):
-        mid = np.sqrt(lo * hi)
-        lo, hi = (mid, hi) if nis_median(mid) > CHI2_3_MEDIAN else (lo, mid)
-    alpha = float(np.sqrt(lo * hi))
+    nu = [increment_error(dr_increment(dr, ta + tau, tb + tau), z) for ta, tb, z, _ in st]
+    cams = [S for _, _, _, S in st]
+    navs = [np.diag(q ** 2 * (tb - ta)) for ta, tb, _, _ in st]
+    alpha = icp_scale_from_innovation(nu, cams, navs)
     out = dict(source='dead reckoning rebuilt from IMU + DVL (no ground truth)', dr_samples=len(dr),
                tau_s=tau, mono_yaw_err_median_deg_at_tau=float(np.degrees(c.min())),
                mono_yaw_err_median_deg_at_0=float(np.degrees(cost(0.0))),
                variant=a.variant, n_pairs=len(nu), cov_scale=alpha,
-               nis_median_at_1=nis_median(1.0), q=q.tolist())
+               nis_median_at_1=float(np.median([v @ np.linalg.solve(C + N, v) for v, C, N in zip(nu, cams, navs)])),
+               q=q.tolist())
     print(json.dumps(out, indent=1))
 
 
