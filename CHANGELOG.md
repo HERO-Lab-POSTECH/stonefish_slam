@@ -6,8 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋을 빼면 기본값은
-  모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
+- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋 · 공분산 배선 · 항법 구독 ·
+  **융합 기본값**(아래 굵은 줄들)을 빼면 기본값은 모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
   - `stonefish_slam/eval/` — 오프라인 평가. 궤적: N1(끝 오차 ÷ 정답 경로 길이) · N2(5·10·20·50 m 구간
     상대 오차) · N3 · R(τ 0.25·0.5·1·2 m, 방위 5°) · ATE · 방위 RMSE, 정렬 first(주) · umeyama · none.
     지도: M1 부피 정확도 · F-score@τ · Chamfer · 체적 IoU · `compare_maps`(T1 형상 정답 · T2 정답 자세
@@ -60,6 +60,13 @@ All notable changes to this project will be documented in this file.
     단일 스레드 실행기가 돌지 않아, 깊이 20 이력은 그보다 긴 멈춤마다 항법 표본을 잃었고 짝짓기는 그 구멍을
     항법 끊김으로 보고 소나 프레임을 버렸다(평가 녹화 런마다 77 ~ 207 프레임, 기록된 항법 흐름에는 없는 틈).
     항법 메시지는 작고 짝짓기가 정해진 창만 들고 있으므로 읽는 쪽에서 버릴 까닭이 없다. 소나는 깊이 20 유지
+  - **융합이 기본값 (기본 동작 변경, 2026-12-08)** — `slam.yaml`: `ssm.fuse_odometry: true`,
+    `ssm.icp_covariance: point_to_line` × 756.4(정답 없는 혁신 보정), `ssm.icp_robust_c: 2.3849`,
+    `odom_covariance: random_walk`(추측항법이 공분산을 주면 그 값, 없으면 q [1.12e-3, 1.0e-3, 6.17e-3] —
+    평가 장면의 장비 규격), `odom_heading_sigma: 4.36e-3`(TRAX2 0.25°). 세 평가 녹화에서 융합 ≥ 대체
+    (대체는 추측항법보다 20–40 배 나쁨), DVL 끊김에서 +0.76 ~ +0.87. v2.7 은 `v2_7_scenario_overrides.yaml`
+    에 자기 값(q · ICP 배율 보정). 옛 대체 경로와 고정 잡음은 코드에 남기고 지울 후보로 적음(운영자 승인
+    대상). `config/sim_eval_fusion.yaml` 은 이제 기본값과 같다 — 시험이 둘을 묶는다
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
