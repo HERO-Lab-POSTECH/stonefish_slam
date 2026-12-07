@@ -114,6 +114,9 @@ def main():
             continue
         tl = stamp_s(ml.header)
         mr = nearest_by_header(Rr, tl)
+        if mr is None:
+            entries[t_kf] = None
+            continue
         tr = stamp_s(mr.header)
         T_rl = vom.right_from_left(rig.T_bc[0], rig.T_bc[1], motion(tl, tr))
         f = vo.stereo_frame(image_array(ml), image_array(mr), T_rl)
