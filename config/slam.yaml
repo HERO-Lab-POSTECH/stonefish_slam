@@ -183,6 +183,11 @@
       # 이 값과 무관하게 꺼진다(라벨 큐를 비우는 곳이 3D map tick 뿐이다).
       label_3d: true
 
+    # ==================== Map pose source (2D + 3D) ====================
+    mapping:
+      pose_source: 'slam'       # 'slam' = factor-graph estimate | 'odom' = raw dead reckoning.
+                                # 'odom' changes the maps only: localization, pose and trajectory stay SLAM.
+
     # ==================== 2D mapping (occupancy grid) ====================
     mapping_2d:
       map_2d_resolution: 0.2    # m/pixel. 0.2 keeps the grid message ~1 MB; 0.1 would be 4x (this key was

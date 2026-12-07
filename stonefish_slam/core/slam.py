@@ -22,7 +22,7 @@ from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_con
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
-from stonefish_slam.core.types import Keyframe, STATUS, ICPResult
+from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
 from stonefish_slam.core.mapping_3d import SonarMapping3D
 from stonefish_slam.core.feature_extraction import FeatureExtraction
@@ -48,6 +48,13 @@ def _stamp_to_ns(stamp) -> int:
         exactly.
     """
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+# Which pose the 2D/3D mappers place every keyframe's sonar image at
+# (parameter `mapping.pose_source`, launch arg `mapping_pose_source`).
+MAPPING_POSE_SOURCE_SLAM = 'slam'  # factor graph estimate: kf.pose / kf.pose3
+MAPPING_POSE_SOURCE_ODOM = 'odom'  # raw odometry: kf.dr_pose / kf.dr_pose3
+MAPPING_POSE_SOURCES = (MAPPING_POSE_SOURCE_SLAM, MAPPING_POSE_SOURCE_ODOM)
 
 
 class SLAMNode(Node):
@@ -159,6 +166,9 @@ class SLAMNode(Node):
         self.declare_parameter('mapping_2d.map_size', [4000, 4000])
         self.declare_parameter('mapping_2d.map_update_interval', 1)
         self.declare_parameter('mapping_2d.intensity_threshold', 10)
+        # Pose the maps are built on: 'slam' (factor graph) or 'odom' (raw DR).
+        # 'odom' only changes the maps -- localization keeps running as usual.
+        self.declare_parameter('mapping.pose_source', MAPPING_POSE_SOURCE_SLAM)
         self.declare_parameter('mapping_3d.map_3d_voxel_size', 0.2)
         self.declare_parameter('mapping_3d.min_probability', 0.6)
         self.declare_parameter('mapping_3d.log_odds_occupied', 2.0)
@@ -442,6 +452,16 @@ class SLAMNode(Node):
         # ===== 3D Mapping Parameters ===== (slam.yaml: mapping_3d)
         # ===== Mapping Enable Flags ===== (slam.yaml)
 
+        self.mapping_pose_source = self.get_parameter('mapping.pose_source').value
+        if self.mapping_pose_source not in MAPPING_POSE_SOURCES:
+            raise ValueError(
+                f"Invalid mapping.pose_source: {self.mapping_pose_source} "
+                f"(must be one of {MAPPING_POSE_SOURCES})")
+        self.get_logger().info(
+            f"Mapping pose source: {self.mapping_pose_source}"
+            + (" (raw odometry -- scan matching not applied to the maps)"
+               if self.mapping_pose_source == MAPPING_POSE_SOURCE_ODOM
+               else " (SLAM factor graph estimate)"))
         self.enable_2d_mapping = self.get_parameter('enable_2d_mapping').value
         self.map_update_interval = self.get_parameter('mapping_2d.map_update_interval').value
 
@@ -1010,9 +1030,12 @@ class SLAMNode(Node):
             # 프레임마다 다시 읽으면 C++ 옥트리 순회가 M+1 번 돈다.
             cloud = self.mapper_3d.get_point_cloud()
             for frame in self.pending_semantic_map:
+                # Same pose view the map tick used, so a voxel is un-projected
+                # with the transform that placed it (mapping.pose_source).
+                mapped = self.mapping_keyframes([frame])[0]
                 self.semantic_instr['voxels_labeled'] += \
                     self.mapper_3d.label_voxels_from_keyframe(
-                        self.mapper_3d.keyframe_pose_dict(frame), frame.detections,
+                        self.mapper_3d.keyframe_pose_dict(mapped), frame.detections,
                         points=cloud['points'])
 
             points, probs = cloud['points'], cloud['probabilities']
@@ -1462,7 +1485,7 @@ class SLAMNode(Node):
 
             # 5. Update 2D/3D maps immediately (synchronous)
             if (self.enable_2d_mapping or self.enable_3d_mapping) and (len(self.fg.keyframes) - self.last_map_update_kf >= self.map_update_interval):
-                new_keyframes = list(self.fg.keyframes[self.last_map_update_kf:])
+                new_keyframes = self.mapping_keyframes(self.fg.keyframes[self.last_map_update_kf:])
 
                 if new_keyframes:
                     try:
@@ -1720,6 +1743,25 @@ class SLAMNode(Node):
         # Global frame for RViz (see publish pose note).
         cloud_msg.header.frame_id = "world_ned"
         self.cloud_pub.publish(cloud_msg)
+
+    def mapping_keyframes(self, keyframes: list) -> list:
+        """Return the keyframes the mappers should read poses from.
+
+        With `mapping.pose_source: 'slam'` (default) the keyframes are handed over
+        unchanged, so the maps follow the factor graph estimate. With `'odom'` each
+        keyframe is wrapped in a DeadReckoningPoseView so the mappers project from the
+        raw odometry pose instead. Nothing else changes: localization keeps running
+        and the published pose/trajectory remain the SLAM estimate in both cases.
+
+        Args:
+            keyframes (list): Keyframe objects, in factor graph order
+
+        Returns:
+            list: keyframes (or DeadReckoningPoseView wrappers) for the mappers
+        """
+        if self.mapping_pose_source == MAPPING_POSE_SOURCE_ODOM:
+            return [DeadReckoningPoseView(kf) for kf in keyframes]
+        return list(keyframes)
 
     def add_sequential_scan_matching(self, keyframe: Keyframe) -> None:
         """Perform sequential scan matching and add to factor graph.
