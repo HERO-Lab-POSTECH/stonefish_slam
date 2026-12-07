@@ -26,6 +26,7 @@
                                # A ground-truth Odometry topic pins it to world_ned (interpolated at the LIGnav stamp),
                                # which erases the drift it had accumulated by the first frame (5-7 m on the v2.7 bags)
                                # — evaluation / multi-institution integration only, never tank or sea runs.
+    # sync_max_delay / sync_queue_size MEAN DIFFERENT THINGS by odom_type (odometry: synchronizer, lignav: interpolation).
     sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop = worst pair offset.
                                # odom_type lignav (pose interpolated at the sonar stamp instead): the widest spacing of the two
                                # /lig_nav samples around a frame; wider -> the nearer sample is held if within this, else dropped.

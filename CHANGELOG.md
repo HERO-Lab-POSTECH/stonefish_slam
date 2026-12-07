@@ -7,8 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
-  스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
-  (`odometry` · 유효 거리 끔 · `ema` · `slam`):
+  스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 기존 동작이다
+  (`odometry` · 유효 거리 끔 · `ema` · `slam`) — **단 하나, 항법 구독 QoS 가 KEEP_ALL 로 바뀐다**
+  (동작 변경, 아래 `sync_queue_size` 항목):
   - `odom_type: odometry | lignav` — v2.7 bag 의 `/lig_nav`(nav_interfaces/LIGnav, DR)를
     **있는 그대로** 받는다(`core/lignav.py`). `/lig_nav` 는 원점이 출발점인 로컬 프레임이 아니라
     축은 world_ned(GT 와 yaw 차 0.04°)이고 위치에 DR 드리프트가 얹힌 것이다 — 520 s 재생에서 GT
@@ -26,7 +27,10 @@ All notable changes to this project will be documented in this file.
     `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). `odom_type: lignav` 는 동기화기를
     쓰지 않는다 — 아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리는 KEEP_ALL(처음엔
     `max(20, sync_queue_size)` 깊이였으나 1000 도 느린 재생에서 넘쳤다) — 키프레임을 처리하는 동안 executor 가 멈추면 100 Hz odom 이 깊이 20
-    에서 밀려나 그동안 쌓인 소나 프레임이 짝을 잃었다(가짜 bag 20 s: 짝 8 → 40). 기본값에선 20 그대로
+    에서 밀려나 그동안 쌓인 소나 프레임이 짝을 잃었다(가짜 bag 20 s: 짝 8 → 40). 기본값(`odom_type: odometry`)에서도 깊이 20 → 무제한이다 — **동작 변경**이며 의도한 고침이다
+    (평가·위치 갈래가 시뮬 녹화에서도 5 Hz 항법 27–207 개 버림을 쟀다). 시뮬 경로의 전후 수치는 그
+    갈래의 최종 라이브 확인에서 나온다. `sync_max_delay` · `sync_queue_size` 의 뜻은 `odom_type` 에 따라
+    다르다(odometry: 동기화기 slop · 스트림당 큐 / lignav: 감싸는 두 표본의 최대 간격 · 항법을 기다리는 소나 프레임 상한)
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
     (`types.DeadReckoningPoseView`). 위치추정·발행 pose 는 그대로 SLAM. semantic 역투영도 같은 view
   - `mapping_2d.fusion_mode: ema | max` — max-hold. 원본은 한 프레임 안에서 같은 셀에 떨어진
@@ -97,6 +101,10 @@ All notable changes to this project will be documented in this file.
 
 ### Known issues
 
+- 2D · 3D 매퍼와 FFT 가 유효 거리로 줄어든 영상을 받는 부분은 시험하지 못했다(#4 일부: 지금 시험은
+  `set_parameters` 기하와 콜백 자르기까지).
+- DDS 읽기 큐 적체는 코드로 막지 못한다. KEEP_ALL 이면 항법을 잃지는 않으나, 소나 처리 틈 동안 쌓이는
+  양은 (처리 틈 × 항법 주기) 수준이다(항법 메시지는 작다).
 - **항법 구독 KEEP_ALL 의 재생 효과는 재지 못했다** — 평가·위치 갈래 측정은 v2.7 재생에서 소나 프레임
   77 % 가 틈으로 버려진다(기록된 항법의 실제 틈은 207/2802). 이 브랜치는 같은 고침(KEEP_ALL)을 넣었으나
   heavy.lock 대기열 때문에 전후 틈 수 재생을 마치지 못했다.
