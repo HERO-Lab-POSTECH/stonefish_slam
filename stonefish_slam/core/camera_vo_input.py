@@ -191,7 +191,8 @@ class CameraVOInput:
                                         _decode(cur['left'][1]), T_rl)
         else:
             res = self.vo.mono_motion(_decode(prev['left'][1]), _decode(cur['left'][1]))
-        info = dict(why=res.get('why', ''), stereo=stereo, dt_prev=prev['left'][0] + self.time_offset - t_kf,
+        info = dict(why=res.get('why', ''), stereo=stereo, t_prev=f"{prev['t_kf']:.3f}", t_kf=f'{t_kf:.3f}',
+                    dt_img=cur['left'][0] + self.time_offset - t_kf,
                     n_inliers=res.get('n_inliers', 0), var_factor=res.get('var_factor', float('nan')))
         if not res['ok']:
             self.count['failed'] += 1
