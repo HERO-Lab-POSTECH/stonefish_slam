@@ -34,7 +34,7 @@ from stonefish_slam.core.semantic import (
 from stonefish_slam.cpp import pcl
 from stonefish_slam.utils.sonar import crop_far_rows, effective_range_geometry
 from stonefish_slam.utils.topics import (
-    LOCALIZATION_ODOM_TOPIC, SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
+    SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
     SLAM_NS, SLAM_ODOM_TOPIC, SLAM_POSE_TOPIC, SLAM_TRAJ_TOPIC)
 
 
@@ -1116,15 +1116,11 @@ class SLAMNode(Node):
         if icp_config and self.localization is not None:
             self.localization.icp.loadFromYaml(icp_config)
 
-        # Extract robot ID from odometry topic
-        # LOCALIZATION_ODOM_TOPIC = "/bluerov2/odometry" → rov_id = "bluerov2"
-        if LOCALIZATION_ODOM_TOPIC.startswith('/'):
-            parts = LOCALIZATION_ODOM_TOPIC.split('/')
-            self.rov_id = parts[1] if len(parts) > 1 else ""
-        else:
-            self.rov_id = ""
-
-        self.get_logger().info(f"Detected vehicle ID: '{self.rov_id}' from topic {LOCALIZATION_ODOM_TOPIC}")
+        # Vehicle id for frame names: the vehicle_name parameter (it used to be cut out of the
+        # hard-coded LOCALIZATION_ODOM_TOPIC '/bluerov2/odometry', so any other vehicle was
+        # still named bluerov2 in frame ids).
+        self.rov_id = self.get_parameter('vehicle_name').value
+        self.get_logger().info(f"Vehicle ID: '{self.rov_id}'")
 
         # call the configure function
         self.configure()
@@ -1591,14 +1587,7 @@ class SLAMNode(Node):
                     try:
                         # Update 2D map if enabled
                         if self.enable_2d_mapping and self.mapper:
-                            source_frame = 'base_link_frd' if self.rov_id == "" else f"{self.rov_id}/base_link_frd"
-
-                            self.mapper.update_global_map_from_slam(
-                                new_keyframes,
-                                tf2_buffer=None,
-                                target_frame='world_ned',
-                                source_frame=source_frame
-                            )
+                            self.mapper.update_from_keyframes(new_keyframes)
 
                             map_image = self.mapper.get_map_image()
                             if map_image is not None and map_image.size > 0:
@@ -1614,7 +1603,7 @@ class SLAMNode(Node):
                         # Update 3D map if enabled
                         if self.enable_3d_mapping and self.mapper_3d:
                             try:
-                                self.mapper_3d.update_map_from_slam(
+                                self.mapper_3d.update_from_keyframes(
                                     new_keyframes
                                 )
 

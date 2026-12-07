@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **중복 정리 C2** (`refactor/cleanup`, 동작 보존 — 아래 한 건만 예외):
+  - 3D 지도 설정 dict 조립을 `core/mapping_3d.py:mapping_3d_config_from_params` 표 하나로 모았다.
+    `slam_node` 와 단독 3D 지도 노드가 키를 손으로 따로 적어 어긋나 있었다(단독 노드만
+    `gaussian_sigma_factor` 를 설정할 수 있었다). `slam_node` 에 `mapping_3d.gaussian_sigma_factor`(기본
+    2.5 = 지도 자체의 기본값) 선언을 더했다. **예외(이름 변경)**: 단독 3D 지도 노드의
+    `use_cpp_ray_processor`·`gaussian_sigma_factor` 파라미터는 `mapping_3d.` 접두사가 붙는다
+  - 지도 진입점 이름을 `update_from_keyframes(keyframes)` 로 통일했다(`SonarMapping3D` 는 이름만
+    바꿈, `SonarMapping2D` 는 기존 `update_global_map_from_slam` 을 부르는 얇은 진입점 추가). 세 번째 지도가
+    노드에 분기 없이 붙는 자리다. 2D tf2 분기(D-7)는 그대로
+  - `core/types.py:keyframe_world_pose(kf) -> 4x4` — 키프레임의 센서 자세 정책(SLAM x · y · yaw, DR z,
+    roll · pitch 0)을 한 곳에 둔다. 카메라가 같은 차체 자세를 쓸 자리. 소비자는 아직 없다(이음매)
+  - 차량 id(`rov_id`)를 `vehicle_name` 파라미터에서 가져온다(하드코딩 토픽 `/bluerov2/odometry` 에서 잘라
+    쓰던 것). `vehicle_name` 이 `bluerov2` 가 아닐 때만 프레임 id 가 달라진다
+  - 미룬 것: 소나 영상 디코드를 한 번만(B-2) — C3 에서 콜백을 가를 때 함께 한다
+
 ### Removed
 
 - **죽은 코드 정리 C1** (`refactor/cleanup`, 운영자 승인 목록 D-1~D-6·D-8 — D-7 2D 지도 tf2 분기는

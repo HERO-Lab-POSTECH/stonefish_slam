@@ -1321,9 +1321,9 @@ class SonarMapping3D:
         self.frame_count = 0
         return True
 
-    def update_map_from_slam(self, new_keyframes):
+    def update_from_keyframes(self, new_keyframes):
         """
-        Update 3D map from SLAM keyframes (similar to mapping_2d.update_global_map_from_slam)
+        Update 3D map from SLAM keyframes (the map entry point; same name on SonarMapping2D)
 
         Args:
             new_keyframes: List of new Keyframe objects
@@ -1371,7 +1371,7 @@ class SonarMapping3D:
         was drawn on, which is pure Python and leaves the C++ path untouched.
 
         Args:
-            robot_pose: pose dict as `update_map_from_slam` builds it
+            robot_pose: pose dict as `update_from_keyframes` builds it
                 (`{'position': {...}, 'orientation': {...}}`) for the keyframe
                 the detections belong to.
             detections: (K, 6) `[class, conf, x1, y1, x2, y2]` in image pixels.
