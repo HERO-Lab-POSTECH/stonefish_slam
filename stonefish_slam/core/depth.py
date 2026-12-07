@@ -11,24 +11,28 @@ RHO_SEAWATER = 1025.0    # seawater density, kg/m^3
 G = 9.80665              # standard gravity, m/s^2
 
 
-def pressure_to_depth(fluid_pressure: float) -> float:
-    """Convert an absolute fluid pressure to depth.
+def pressure_to_depth(fluid_pressure: float, reference_pa: float = P_ATM_PA) -> float:
+    """Convert a fluid pressure to depth.
 
-    ``sensor_msgs/FluidPressure.fluid_pressure`` is absolute pressure in
-    Pascals. Hydrostatics give ``P = P_atm + rho*g*h``, so
-    ``h = (P - P_atm) / (rho*g)``.
+    ``sensor_msgs/FluidPressure.fluid_pressure`` is defined as absolute pressure in
+    Pascals. Hydrostatics give ``P = P_ref + rho*g*h``, so
+    ``h = (P - P_ref) / (rho*g)``. ``reference_pa`` is what the sensor reads at
+    the surface: the atmosphere for an absolute sensor (the message definition,
+    the default), 0 for a gauge sensor — Stonefish publishes gauge pressure
+    (fit on the tilt30 bags: 0 Pa intercept against ground-truth depth).
 
     Frame convention: NED (z-down), so a deeper measurement returns a larger
-    POSITIVE depth; an above-atmospheric reading near the surface returns a
+    POSITIVE depth; an above-reference reading near the surface returns a
     small negative value (not clamped — honest sensor data).
 
     Args:
-        fluid_pressure (float): absolute pressure in Pascals.
+        fluid_pressure (float): pressure in Pascals.
+        reference_pa (float): surface reading of the sensor, Pascals.
 
     Returns:
         float: depth in metres, positive downward (NED).
     """
-    return (fluid_pressure - P_ATM_PA) / (RHO_SEAWATER * G)
+    return (fluid_pressure - reference_pa) / (RHO_SEAWATER * G)
 
 
 def dvl_body_rotation(roll: float, pitch: float, yaw: float) -> np.ndarray:

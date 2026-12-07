@@ -15,7 +15,7 @@ from stonefish_msgs.msg import DVL
 import geometry_msgs.msg
 
 # stonefish_slam imports
-from stonefish_slam.core.depth import dvl_body_rotation, pressure_to_depth
+from stonefish_slam.core.depth import P_ATM_PA, dvl_body_rotation, pressure_to_depth
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory
 
@@ -75,6 +75,9 @@ class DeadReckoningNode(Node):
         # frame. config/dead_reckoning.yaml carries the simulator's mounting (bluerov2.scn)
         # and a test holds the two together; a real vehicle sets its own.
         self.declare_parameter('dvl_mount_rpy', [0.0, 0.0, 0.0])
+        # What the pressure sensor reads at the surface (sensor datasheet / simulator model):
+        # 'absolute' = the atmosphere (the FluidPressure message definition), 'gauge' = 0.
+        self.declare_parameter('pressure_reference', 'absolute')
 
         # Get parameters
         self.vehicle_name = self.get_parameter('vehicle_name').get_parameter_value().string_value
@@ -89,6 +92,10 @@ class DeadReckoningNode(Node):
         if len(mount) != 3:
             raise ValueError(f"dvl_mount_rpy needs [roll, pitch, yaw], got {mount}")
         self.dvl_rot = dvl_body_rotation(*mount)
+        reference = self.get_parameter('pressure_reference').get_parameter_value().string_value
+        if reference not in ('absolute', 'gauge'):
+            raise ValueError(f"pressure_reference={reference!r}: expected absolute | gauge")
+        self.pressure_reference_pa = P_ATM_PA if reference == 'absolute' else 0.0
 
         # QoS profile
         qos = QoSProfile(
@@ -179,8 +186,8 @@ class DeadReckoningNode(Node):
         if pressure_msg is None:
             return
 
-        # Absolute pressure (Pa) -> depth (m), positive-down (NED).
-        curr_depth = pressure_to_depth(pressure_msg.fluid_pressure)
+        # Pressure (Pa) -> depth (m), positive-down (NED); surface reading per pressure_reference.
+        curr_depth = pressure_to_depth(pressure_msg.fluid_pressure, self.pressure_reference_pa)
 
         # Calculate time difference
         dvl_time_sec = dvl_msg.header.stamp.sec + dvl_msg.header.stamp.nanosec / 1e9
@@ -190,15 +197,17 @@ class DeadReckoningNode(Node):
         if abs(pd_delay) > 1.0:
             self.get_logger().debug(f"Missing pressure msg for {pd_delay}")
 
-        # convert the imu message from msg to gtsam rotation object
-        rot = r2g(imu_msg.orientation)
+        # IMU attitude (world <- IMU) -> body attitude: world <- body = (world <- IMU)(IMU <- body),
+        # IMU <- body being the inverse of the imu_pose mounting (body <- IMU). This replaces a
+        # hard-coded +90 deg on roll that compensated one particular mounting.
+        rot = r2g(imu_msg.orientation).compose(self.imu_rot.inverse())
 
         # if we have no yaw yet, set this one as zero
         if self.imu_yaw0 is None:
             self.imu_yaw0 = rot.yaw()
 
         # Get a rotation matrix
-        rot = gtsam.Rot3.Ypr(rot.yaw()-self.imu_yaw0, rot.pitch(), np.radians(90)+rot.roll())
+        rot = gtsam.Rot3.Ypr(rot.yaw()-self.imu_yaw0, rot.pitch(), rot.roll())
 
         # DVL velocity, sensor frame -> body frame (dvl_mount_rpy)
         vel = self.dvl_rot @ np.array([dvl_msg.velocity.x, dvl_msg.velocity.y, dvl_msg.velocity.z])

@@ -7,15 +7,26 @@ dead_reckoning_node:
     # Localization node
     dvl_max_velocity: 2.0
 
-    # [x y z roll pitch yaw] in radians
-    imu_pose: [0.0, 0.0, 0.0, -1.5708, 0.0, 0.0]  # roll = -90 degrees
-    # imu_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # IMU mounting, body <- IMU as [x y z roll pitch yaw] (m, rad); the node turns the IMU
+    # attitude into the body attitude with it. Simulator value: bluerov2.scn
+    # <sensor name="imu_filter"> <origin rpy="0 0 0">, and on the tilt30 bags the IMU attitude
+    # equals ground truth (roll / pitch / yaw differences: mean 0.000 deg, std <= 0.006 deg).
+    # The old value roll -90 deg was never read; the node added +90 deg to roll in code instead,
+    # which put the dead-reckoning roll at ~90 deg. test_dead_reckoning_sensor_frames.py holds
+    # this to the .scn.
+    imu_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # What the pressure sensor reads at the surface: absolute (atmosphere, the FluidPressure
+    # definition) | gauge (0). Stonefish's pressure sensor is gauge: fit against ground-truth
+    # depth on the tilt30 bags gives a 0 Pa intercept (-0.2 / +1.8 Pa), so 'absolute' put
+    # the dead-reckoning depth ~10 m too shallow. A real sensor: its datasheet.
+    pressure_reference: 'gauge'
 
     # DVL mounting, rotation base_link <- DVL frame as [roll, pitch, yaw] rad. The DVL reports
     # velocity in its own frame. This is the simulator's mounting: stonefish_description
     # bluerov2.scn <sensor name="dvl"> <origin rpy="3.14 0.0 0.0"> (facing down), which flips the
     # y and z velocity axes — measured on the 2026-09-03 tilt30-shallow bag: DVL vs ground-truth
-    # body twist gain x +1.000, y -1.000, z -1.000. test_dead_reckoning_dvl_mount.py holds this
+    # body twist gain x +1.000, y -1.000, z -1.000. test_dead_reckoning_sensor_frames.py holds this
     # value to the .scn. A real vehicle sets its own mounting here.
     dvl_mount_rpy: [3.14, 0.0, 0.0]
 
