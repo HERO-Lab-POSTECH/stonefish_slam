@@ -34,6 +34,9 @@ level shared with PCM:
    taken from the joint marginals of the iSAM2 graph. The window counts candidates, so
    it no longer collapses when ``nssm.try_interval`` > 1.
 
+An optional second registration of the same candidate (``camera``, e.g. stereo place
+recognition) takes the same verification (6) and joins the same PCM window (7).
+
 Ground truth is never read here: inputs are keyframe estimates, their marginal
 covariances, the sonar points and the altimeter.
 """
@@ -272,6 +275,10 @@ class LoopClosure:
         null_per_attempt: null draws added per attempt once the pool holds the minimum
             (a compute bound; the first attempt draws the whole minimum).
         log: callable for one-line instrumentation (the node passes get_logger().info).
+        camera: optional second registration of the same candidate, ``camera(i, j)`` ->
+            (gtsam.Pose2 z of i in j's frame, 3x3 covariance) or None — e.g. the camera lane's
+            ``CameraVOInput.loop_measurement``. Its result takes the same chi-square gate and
+            joins the same PCM window; it is not re-tested against the sonar overlap null.
         dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
             and every factor pushed to ISAM2 is appended to this file (pickle records), so the
             graph can be rebuilt offline and loop-closure variants compared on identical input
@@ -281,8 +288,9 @@ class LoopClosure:
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
                  min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
                  null_per_attempt: int = 5, log: Optional[Callable[[str], None]] = None,
-                 dump_path: str = ''):
+                 dump_path: str = '', camera: Optional[Callable] = None):
         self.fg = fg
+        self.camera = camera
         self.loc = localization
         self.rho = 0.5 * float(getattr(localization, 'point_resolution', 0.5) or 0.5)
         self.half_fov = 0.5 * sonar['horizontal_fov']
@@ -307,7 +315,8 @@ class LoopClosure:
         self.dumped_factors = 0
         self.counters = {k: 0 for k in (
             'attempted', 'no_candidate', 'few_points', 'null_warmup', 'no_structure', 'gate_reject',
-            'verified', 'retest_drop', 'inserted', 'pcm_runs', 'marginals_fallback', 'error')}
+            'verified', 'retest_drop', 'inserted', 'pcm_runs', 'marginals_fallback', 'error',
+            'cam_none', 'cam_gate_reject', 'cam_verified', 'cam_inserted')}
 
     # ----------------------------------------------------------------- eligibility
     def _register(self, key: int, altitude) -> None:
@@ -589,11 +598,51 @@ class LoopClosure:
             return False
         j, eov, cov_rel, unseen = cand
         tgt_t = _stamp(kfs[j].time)
-        head = f"[LOOP] key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
+        head = f"key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
         prior = kfs[j].pose.between(kfs[i].pose)
-        mu = np.array([prior.x(), prior.y(), prior.theta()])
         pr = f"pred={prior.x():.3f},{prior.y():.3f},{prior.theta():.4f} " \
              f"sp={np.sqrt(cov_rel[0, 0]):.3f},{np.sqrt(cov_rel[1, 1]):.3f},{np.sqrt(cov_rel[2, 2]):.4f}"
+        ctx = SimpleNamespace(i=i, j=j, prior=prior, cov_rel=cov_rel, head=head, pr=pr, src_t=src_t, tgt_t=tgt_t)
+        queued = self._camera_candidate(ctx) if self.camera is not None else False
+        queued = self._sonar_candidate(ctx, unseen) or queued
+        return self._pcm_and_insert() if queued else False
+
+    def _gate(self, ctx, z: gtsam.Pose2, cov: np.ndarray):
+        """d^2 of a measurement against the graph prediction and whether it passes chi2_3."""
+        e = gtsam.Pose2.Logmap(ctx.prior.between(z))
+        d2 = mahalanobis2(e, ctx.cov_rel + cov)
+        return d2, d2 <= self.chi2_3
+
+    def _queue(self, ctx, z: gtsam.Pose2, cov: np.ndarray, ov, source: str) -> None:
+        self.queue.append(SimpleNamespace(source_key=ctx.i, target_key=ctx.j, estimated_transform=z, cov=cov,
+                                          inserted=False, src_t=ctx.src_t, tgt_t=ctx.tgt_t, ov=ov, source=source))
+
+    def _camera_candidate(self, ctx) -> bool:
+        """The same candidate registered by the camera: same chi2 gate, same PCM window.
+
+        No overlap re-test — the camera measurement carries its own inlier test. Logged as
+        [LOOPCAM] so the sonar attempt line stays one per attempt.
+        """
+        m = self.camera(ctx.i, ctx.j)
+        if m is None:
+            self.counters['cam_none'] += 1
+            return False
+        z, cov = m[0], np.asarray(m[1], float)
+        d2, ok = self._gate(ctx, z, cov)
+        zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} " \
+             f"sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
+        if not ok:
+            self.counters['cam_gate_reject'] += 1
+            self.log(f"[LOOPCAM] {ctx.head} stage=gate_reject d2={d2:.2f} {zs} {ctx.pr}")
+            return False
+        self.counters['cam_verified'] += 1
+        self.log(f"[LOOPCAM] {ctx.head} stage=verified d2={d2:.2f} {zs} {ctx.pr}")
+        self._queue(ctx, z, cov, None, 'camera')
+        return True
+
+    def _sonar_candidate(self, ctx, unseen) -> bool:
+        i, j, head, pr = ctx.i, ctx.j, '[LOOP] ' + ctx.head, ctx.pr
+        mu = np.array([ctx.prior.x(), ctx.prior.y(), ctx.prior.theta()])
         source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
         target = self.cloud(j, self.target_keys(j))
         if len(source) < 3 or len(target) < 3:
@@ -601,9 +650,9 @@ class LoopClosure:
             self.log(f"{head} stage=few_points src={len(source)} tgt={len(target)} {pr}")
             return False
         f = overlap_fn(source, target, self.rho)
-        x, ov = self.local_max(f, mu, cov_rel)
+        x, ov = self.local_max(f, mu, ctx.cov_rel)
         z = gtsam.Pose2(*x)
-        self.add_null(source, mu, cov_rel, unseen, seed=i * 100003 + j)
+        self.add_null(source, mu, ctx.cov_rel, unseen, seed=i * 100003 + j)
         null = np.asarray(self.null)
         zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} ov={ov:.3f}"
         if len(null) < self.null_min:
@@ -617,26 +666,28 @@ class LoopClosure:
             self.counters['no_structure'] += 1
             self.log(f"{head} stage=no_structure {st} {zs} {pr}")
             return False
-        cov = self.peak_cov(f, x, crit, source, cov_rel)
-        e = gtsam.Pose2.Logmap(prior.between(z))
-        d2 = mahalanobis2(e, cov_rel + cov)
+        cov = self.peak_cov(f, x, crit, source, ctx.cov_rel)
+        d2, ok = self._gate(ctx, z, cov)
         zs += f" sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
-        if d2 > self.chi2_3:
+        if not ok:
             self.counters['gate_reject'] += 1
             self.log(f"{head} stage=gate_reject d2={d2:.2f} {st} {zs} {pr}")
             return False
         self.counters['verified'] += 1
         self.log(f"{head} stage=verified d2={d2:.2f} {st} {zs} {pr}")
-        self.queue.append(SimpleNamespace(source_key=i, target_key=j, estimated_transform=z, cov=cov,
-                                          inserted=False, src_t=src_t, tgt_t=tgt_t, ov=ov))
-        # Re-test the waiting candidates against the pool as it is now: one verified early was
-        # tested against the first ~100 null draws only.
-        kept = [r for r in self.queue if r.inserted or self.significant(r.ov)]
+        self._queue(ctx, z, cov, ov, 'sonar')
+        return True
+
+    def _pcm_and_insert(self) -> bool:
+        # Re-test the waiting sonar candidates against the pool as it is now: one verified
+        # early was tested against the first ~100 null draws only.
+        kept = [r for r in self.queue if r.inserted or r.ov is None or self.significant(r.ov)]
         if len(kept) < len(self.queue):
             self.counters['retest_drop'] += len(self.queue) - len(kept)
             self.log(f"[LOOP] retest dropped={[(r.source_key, r.target_key) for r in self.queue if r not in kept]}")
             self.queue = deque(kept, maxlen=self.queue.maxlen)
         clique, size = self.run_pcm()
+        kfs = self.fg.keyframes
         inserted = 0
         for idx in clique:
             r = self.queue[idx]
@@ -647,9 +698,11 @@ class LoopClosure:
             r.inserted = True
             inserted += 1
             self.fg.pcm_inserted_count += 1
+            if r.source == 'camera':
+                self.counters['cam_inserted'] += 1
             self.log(f"[LOOP] insert key={r.source_key} tgt={r.target_key} src_t={r.src_t:.3f} "
                      f"tgt_t={r.tgt_t:.3f} z={r.estimated_transform.x():.3f},"
-                     f"{r.estimated_transform.y():.3f},{r.estimated_transform.theta():.4f}")
+                     f"{r.estimated_transform.y():.3f},{r.estimated_transform.theta():.4f} source={r.source}")
         self.log(f"[LOOP] pcm window={len(self.queue)} clique={size} inserted={inserted}")
         if not inserted:
             return False

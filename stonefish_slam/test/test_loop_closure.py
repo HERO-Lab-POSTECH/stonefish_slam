@@ -290,7 +290,7 @@ class _KF:
             self.cov = new_cov
 
 
-def _run_lawnmower(lc, load_localization, scan):
+def _run_lawnmower(lc, load_localization, scan, camera=None):
     """Two-lane lawnmower with heading-biased odometry; scan(k, pose, band) -> points (sensor frame)."""
     loc_mod = load_localization
     types_mod = sys.modules['stonefish_slam.core.types']
@@ -307,7 +307,8 @@ def _run_lawnmower(lc, load_localization, scan):
     loc.icp_odom_sigmas = list(odom_sig)
     sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
     logs = []
-    mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, log=logs.append)
+    mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, log=logs.append,
+                         camera=camera)
     dr = dr_prev = truth[0]
     for k, p in enumerate(truth):
         if k:  # odometry with a heading bias: the drift a loop must undo
@@ -467,3 +468,36 @@ def test_dump_keeps_precisions_of_a_factor_with_a_free_direction(lc, load_locali
     free = [r for r in priors if np.ndim(r[4]) == 1]
     assert len(free) == 1 and np.allclose(free[0][4], prec)
     assert all(np.all(np.isfinite(r[4])) for r in recs if r[0] == 'factor' and r[4] is not None)
+
+
+def test_end_to_end_camera_measurements_close_loops_the_sonar_cannot(lc, load_localization):
+    """Speckle sonar (closes nothing) plus a camera that measures the candidate pair — right
+    with 3 cm / 0.1 deg noise, but every fifth answer 2.5 m off with the same small covariance:
+    the shared chi2 gate and PCM must keep only the right ones."""
+    rng = np.random.default_rng(9)
+    truth = _lawnmower()
+    calls = []
+    cov = np.diag([0.05, 0.05, 0.005]) ** 2
+
+    def camera(i, j):
+        calls.append((i, j))
+        z = truth[j].between(truth[i])
+        if len(calls) % 5 == 0:
+            return z.compose(gtsam.Pose2(2.5, 0.0, 0.05)), cov
+        return z.compose(gtsam.Pose2(*rng.normal(scale=[0.03, 0.03, 0.002]))), cov
+
+    def scan(k, p, band, hfov):
+        n = 1500
+        r = np.sqrt(rng.uniform(band[0] ** 2, band[1] ** 2, n))
+        b = rng.uniform(-hfov / 2, hfov / 2, n)
+        return np.c_[r * np.cos(b), r * np.sin(b)]
+
+    mod, fg, _, logs = _run_lawnmower(lc, load_localization, scan, camera=camera)
+    assert calls and mod.counters['cam_inserted'] >= 2, (mod.counters, logs[-5:])
+    errs = []
+    for s_key, cons in enumerate(fg.keyframes):
+        for t_key, z in cons.constraints:
+            e = truth[t_key].between(truth[s_key]).between(z)
+            errs.append((s_key, t_key, round(float(np.hypot(e.x(), e.y())), 3), round(float(np.degrees(e.theta())), 2)))
+    bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
+    assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'

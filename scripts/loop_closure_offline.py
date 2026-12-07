@@ -86,6 +86,10 @@ def main():
     ap.add_argument('--robust-c', type=float, default=3.0)
     ap.add_argument('--point-resolution', type=float, default=0.5)
     ap.add_argument('--log', default='')
+    ap.add_argument('--camera-table', default='',
+                    help='JSON list of camera loop measurements {src_t, tgt_t, z: [x, y, theta], cov: 3x3}, '
+                         'z = pose of the src keyframe in the tgt keyframe frame (as LoopClosure), looked up '
+                         'by the two keyframe stamps; a missing pair = no camera measurement')
     ap.add_argument('--base', default='dump', choices=['dump', 'odometry'],
                     help='dump = the run\'s own sequential factors; odometry = replace them by the '
                          'odometry increments with --odom sigmas (a graph without scan matching)')
@@ -114,11 +118,18 @@ def main():
     tilt, vfov, hfov, rmin, rmax = sig(a.sonar)
     logf = open(a.log, 'w') if a.log else None
     lc = None
+    camera = None
+    if a.camera_table:
+        import json
+        stamps = [round(kfs[k][2], 3) for k in sorted(kfs)]
+        tab = {(round(r['src_t'], 3), round(r['tgt_t'], 3)): (gtsam.Pose2(*r['z']), np.asarray(r['cov'], float))
+               for r in json.load(open(a.camera_table)) if r.get('z') is not None}
+        camera = lambda i, j: tab.get((stamps[i], stamps[j]))  # noqa: E731
     if a.method == 'probabilistic':
         lc = LoopClosure(fg, loc, dict(horizontal_fov=np.radians(hfov), vertical_fov=np.radians(vfov),
                                        tilt=np.radians(tilt), range_min=rmin, range_max=rmax),
                          confidence=a.confidence, min_pcm=a.min_pcm, pcm_window=a.pcm_window,
-                         source_frames=a.source_frames, null_per_attempt=a.null_per_attempt,
+                         source_frames=a.source_frames, null_per_attempt=a.null_per_attempt, camera=camera,
                          log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
 
     online = []
