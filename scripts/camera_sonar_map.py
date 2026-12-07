@@ -223,7 +223,12 @@ def build(args):
     os.makedirs(args.out, exist_ok=True)
     odom = np.load(os.path.join(data, 'odom.npy'))
     gt = Trajectory(odom[:, 0], np.array([matrix_from(r[1:4], r[4:8]) for r in odom]))
-    kf_times, kf_poses, dr = read_slam_bag(args.slam_bag)
+    if args.slam_bag:
+        kf_times, kf_poses, dr = read_slam_bag(args.slam_bag)
+    elif args.poses == 'gt' and args.frames != 'keyframes':
+        kf_times, kf_poses, dr = np.empty(0), np.empty((0, 4, 4)), None
+    else:
+        raise ValueError('--slam-bag is needed for --poses slam | dr and for --frames keyframes')
     poses = PoseSource(args.poses, gt, kf_times, kf_poses, dr, *sensor_attitude_depth(data, args.pressure_reference))
 
     left_t, left_files = stamps_of(os.path.join(data, 'left'))
@@ -281,8 +286,7 @@ def build(args):
         echo = sonar_ism.EchoModel(**meta['echo'])
         stereo.sigma_d, stereo.sigma_lr, stereo.mismatch = meta['sigma_d'], meta['sigma_lr'], meta['mismatch']
     else:
-        meta = calibrate_models(args, stereo, geom, gt, kf_times, kf_poses, dr, cam_idx, fls_idx,
-                                left_t, left_files, fls_files, right_of, motion)
+        meta = calibrate_models(args, stereo, geom, cam_idx, fls_idx, left_t, left_files, fls_files, right_of, motion)
         prior, stride, echo = meta['prior'], meta['beam_stride'], sonar_ism.EchoModel(**meta['echo'])
         meta.update({'align': poses.align.tolist(), 'keyframes': int(len(kf_times)),
                      'camera_frames': len(cam_idx), 'sonar_frames': len(fls_idx), 'chunks_done': []})
@@ -350,20 +354,21 @@ def build(args):
         np.save(os.path.join(args.out, 'deployed_points.npy'), deployed.get_point_cloud()['points'])
 
     np.save(os.path.join(args.out, 'trajectory.npy'),
-            np.array([poses.at(t)[:3, 3] for t in kf_times]))
+            np.array([poses.at(t)[:3, 3] for t in (kf_times if len(kf_times) else frame_times)]))
     meta.setdefault('chunks_done', []).append([k_chunk, n_chunks, len(events), time.time() - t_start])
     with open(meta_path, 'w') as fh:
         json.dump(meta, fh, indent=1)
 
 
-def calibrate_models(args, stereo, geom, gt, kf_times, kf_poses, dr, cam_idx, fls_idx,
-                     left_t, left_files, fls_files, right_of, motion):
+def calibrate_models(args, stereo, geom, cam_idx, fls_idx, left_t, left_files, fls_files, right_of, motion):
     """Noise and echo models and the prior, all fitted on a sample of the run's own frames.
 
     Stereo: the left-right fit gives the mismatch model; the disparity noise is
-    refit from depth consistency with the next left frame, moved there by dead
-    reckoning (`StereoDepth.calibrate_temporal`). Sonar: the intensity mixture.
-    Prior: resolution / median first-surface range of both sensors.
+    refit from depth consistency with the next left frame, moved there by the
+    IMU rate and DVL velocity (`StereoDepth.calibrate_temporal`) — sensor
+    readings only, so every pose source of a run gets the same calibration.
+    Sonar: the intensity mixture. Prior: resolution / median first-surface
+    range of both sensors.
     """
     res = args.resolution
     calib_cam = [i for i in cam_idx[::max(1, len(cam_idx) // args.calibration_frames)] if i + 1 < len(left_t)]
@@ -375,9 +380,8 @@ def calibrate_models(args, stereo, geom, gt, kf_times, kf_poses, dr, cam_idx, fl
     pairs = [pair(i) for i in calib_cam]
     _, mismatch = stereo.calibrate(pairs)
     sigma_lr = stereo.sigma_lr
-    dr_src = PoseSource('dr', gt, kf_times, kf_poses, dr, *sensor_attitude_depth(args.data, args.pressure_reference))
     T_bl = stereo.T_base_left
-    seqs = [(p, pair(i + 1), np.linalg.inv(dr_src._raw(left_t[i]) @ T_bl) @ dr_src._raw(left_t[i + 1]) @ T_bl)
+    seqs = [(p, pair(i + 1), np.linalg.inv(T_bl) @ motion(left_t[i], left_t[i + 1]) @ T_bl)
             for p, i in zip(pairs, calib_cam)]
     sigma_d, temporal_mismatch = stereo.calibrate_temporal(seqs)
     calib_fls = fls_idx[::max(1, len(fls_idx) // args.calibration_frames)]
@@ -629,7 +633,8 @@ def main(argv=None):
     sub = p.add_subparsers(dest='cmd', required=True)
     b = sub.add_parser('build')
     b.add_argument('--data', required=True)
-    b.add_argument('--slam-bag', required=True)
+    b.add_argument('--slam-bag', help='SLAM record (/stonefish_slam/slam/traj, /dead_reck/odom); '
+                                      'not needed for --poses gt at a fixed --frames rate')
     b.add_argument('--scn', required=True, help='robot .scn with the camera <origin>s (bluerov2.scn)')
     b.add_argument('--slam-yaml', required=True)
     b.add_argument('--method-yaml', required=True, help='config/mapping/method_<update_method>.yaml')
