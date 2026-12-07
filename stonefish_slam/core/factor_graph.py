@@ -125,11 +125,17 @@ class FactorGraph:
         self.graph.add(factor)
         self.values.insert(X(0), pose)
 
-    def add_odometry_factor(self, keyframe: Keyframe) -> None:
+    def add_odometry_factor(self, keyframe: Keyframe, noise_model=None,
+                            insert_value: bool = True) -> None:
         """Add odometry factor between current and previous keyframe.
 
         Args:
             keyframe: Current keyframe
+            noise_model: overrides `self.odom_model` (e.g. a covariance from the
+                navigation sensor's noise model); None keeps the fixed model.
+            insert_value: False when another factor (the ICP one) already
+                inserted the initial value of this keyframe — the odometry
+                factor is then fused with it rather than replacing it.
         """
         # Compute odometry from dead reckoning
         dr_odom = self.keyframes[-1].pose.between(keyframe.pose)
@@ -139,10 +145,19 @@ class FactorGraph:
             X(self.current_key - 1),
             X(self.current_key),
             dr_odom,
-            self.odom_model
+            self.odom_model if noise_model is None else noise_model
         )
         self.graph.add(factor)
-        self.values.insert(X(self.current_key), keyframe.pose)
+        if insert_value:
+            self.values.insert(X(self.current_key), keyframe.pose)
+
+    def add_heading_factor(self, keyframe: Keyframe, sigma: float) -> None:
+        """Unary factor on the heading of the newest keyframe at the navigation's absolute
+        heading (keyframe.dr_pose), standard deviation `sigma` rad; position left free
+        (zero precision on x and y)."""
+        model = gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
+        self.graph.add(gtsam.PriorFactorPose2(
+            X(self.current_key), gtsam.Pose2(0.0, 0.0, keyframe.dr_pose.theta()), model))
 
     def add_icp_factor(
         self,
@@ -151,6 +166,7 @@ class FactorGraph:
         transform: gtsam.Pose2,
         cov: np.ndarray = None,
         robust: bool = False,
+        robust_c: float = None,
     ) -> None:
         """Add ICP-based constraint factor.
 
@@ -161,9 +177,17 @@ class FactorGraph:
             cov: Covariance matrix (if None, uses default)
             robust: If True, wrap noise model with Cauchy robust kernel.
                     Should be True only for loop closure (NSSM) factors.
+            robust_c: Cauchy constant for a sequential-matching factor
+                    (ssm.icp_robust_c); takes precedence over `robust`.
         """
         # Select noise model
-        if cov is not None:
+        if robust_c is not None:
+            # Sequential matching with its own Cauchy kernel (ssm.icp_robust_c);
+            # also wraps the fixed model when no covariance is given.
+            base = self.create_full_noise_model(cov) if cov is not None else self.icp_odom_model
+            noise_model = gtsam.noiseModel.Robust.Create(
+                gtsam.noiseModel.mEstimator.Cauchy.Create(robust_c), base)
+        elif cov is not None:
             if robust:
                 noise_model = self.create_robust_full_noise_model(cov)
             else:

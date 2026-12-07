@@ -6,6 +6,85 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋 · 공분산 배선 · 항법 구독 ·
+  **융합 기본값**(아래 굵은 줄들)을 빼면 기본값은 모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
+  - `stonefish_slam/eval/` — 오프라인 평가. 궤적: N1(끝 오차 ÷ 정답 경로 길이) · N2(5·10·20·50 m 구간
+    상대 오차) · N3 · R(τ 0.25·0.5·1·2 m, 방위 5°) · ATE · 방위 RMSE, 정렬 first(주) · umeyama · none.
+    지도: M1 부피 정확도 · F-score@τ · Chamfer · 체적 IoU · `compare_maps`(T1 형상 정답 · T2 정답 자세
+    지도). 정답은 기록된 bag 토픽에서만 읽는다(`python3 -m stonefish_slam.eval`). 첫 v2.7 재생의
+    `metrics.py` 를 옮긴 것으로 그 결과를 최대 차 2.8e-13 으로 재현한다
+  - **B1 (기본 동작 변경)** 시뮬 기본 입력이 정답 `/bluerov2/odometry` 에서 추측항법 `/dead_reck/odom`
+    (IMU + DVL + 압력)으로 바뀐다. `slam.launch.py` 는 yaml 프로파일들의 `odom_topic` 이 그 토픽일 때만
+    `dead_reckoning_node` 를 띄운다(인자 `dead_reckoning`, 빈 값 = 자동). 추측항법 노드의 정답 구독은
+    `gt_compare_topic`(기본 '')으로 옵트인
+  - **추측항법 센서 읽기 셋 (동작 변경)**: DVL 속도를 센서→동체로 돌린다(`dvl_mount_rpy`, 시뮬 DVL 은
+    아래 향 rpy 3.14 0 0 이라 y · z 가 반대였다), IMU 장착을 실제로 적용하고 roll +90° 하드코딩을 뺀다
+    (`imu_pose`, 시뮬 0), 압력 기준을 센서 속성으로(`pressure_reference`, Stonefish 는 게이지 — 깊이가
+    10 m 얕았다). 장착값은 시험이 `bluerov2.scn` 에 묶는다. tilt30-shallow 추측항법 단독 ATE 0.350 →
+    0.049 m, 깊이 오차 −10.07 → +0.016 m, roll 오차 90° → 0°
+  - **추측항법 IMU 짝 (동작 변경)**: DVL 표본마다 IMU 자세를 그 stamp 에서 보간한다(SLAM 의 소나–항법 짝과
+    같은 `core/lignav.py` `SonarNavPairer`, 회전 slerp). 근사 동기화기(slop 0.1 s)는 추측항법 노드에서 사라진다.
+    그 동기화기 아래에서 추측항법 방위는 회전 중 늦었다 — 2026-12-08 평가 녹화 셋에서 방위 오차를 요 각속도에
+    맞추면 지연 36 · 44 · 50 ms(상관 −0.76 · −0.88 · −0.92), 회전 중 방위 오차 1.0 · 1.5 · 1.2° 대 직진 0.26°.
+    IMU 구독은 KEEP_ALL. IMU 끊김은 DVL 표본을 버리지 않고(끊김을 건너 slerp), 버퍼보다 오래된 DVL 표본은
+    버린다. 시험 `test_dead_reckoning_imu_pairing.py`(일정 요 각속도에서 지연 0, ±π 감김 포함)
+  - **추측항법 걸음 변위를 가운데 방위로 (동작 변경)**: DVL 걸음(0.2 s)의 동체 변위를 걸음 양 끝 방위의
+    가운데로 돌린다(`core/nav_covariance.py` `step_displacement`, 중점 규칙 — 속도 사다리꼴과 같은 2차).
+    걸음 시작 방위로 돌리면 회전 중 변위 방향이 dt/2 = 0.1 s 늦는다(1차). 시험
+    `test_dead_reckoning_step.py`: 원 궤적에서 길이 오차가 해석 한계 (ω dt)²/24 안, dt 를 반으로 하면 오차
+    약 1/4(시작 방위 판은 약 1/2)
+  - **ICP 배율 다시 맞춤 (기본값 변경)**: `ssm.icp_covariance_scale` 756.4 → 970.7(`slam.yaml` ·
+    `sim_eval_fusion.yaml`). 같은 정답 없는 혁신 일관성 규칙(앞 절반, χ²₃ 중앙값)을 새 추측항법(22157e1)의
+    eval-a-r1 에서 — 설정 녹화. 옛 값은 09-02 h2-sim-base-1 · 옛 추측항법(eval-a-r1 에서 옛 추측항법으로는 887).
+    오프라인 융합(루프 없음)의 새 추측항법 대비 개선도는 무편향 A-r1 −0.21 → −0.19, B-r1 −0.42 → −0.38,
+    A-r2 +0.20 → +0.19 로 거의 그대로 — 루프 없는 융합은 새 추측항법보다 두 녹화에서 나쁘다
+  - `ssm.fuse_odometry`(기본 false) — ICP 가 성공해도 항법 증분 인자를 같은 키프레임 쌍에 함께 넣는다.
+    false(기존)는 ICP 가 항법을 **대체**하고, 루프가 없으면 그래프가 사슬이라 공분산과 무관하게 ICP
+    증분의 합성이 해가 된다(v2.7 에서 SLAM 방위 RMSE 20° 대 항법 0.08° 의 원인)
+  - `ssm.icp_covariance`(fixed · point_to_line · point_to_point) · `ssm.icp_covariance_scale` ·
+    `ssm.icp_robust_c`(Cauchy, 2.3849 = 95 % 효율 상수), `odom_covariance`(fixed · random_walk) ·
+    `odom_noise_density` — 원리적 잡음 모형 노브. 값은 프로파일이 출처와 함께 준다
+  - `[INSTR] kf` — 순차 정합마다 두 키프레임 시각 · 항법 증분 · ICP 결과 · 시드 · 채택 · 두 헤시안 공분산
+  - 융합(`ssm.fuse_odometry: true`)일 때 새 키프레임의 초기값을 ICP 결과가 아니라 항법 예측으로 넣는다.
+    ISAM2 는 넣은 값에서 선형화하므로, ICP 결과에서 시작하면 ICP 인자의 잔차가 0 이라 강건 커널이
+    작동하지 않았다(재생 v27-arm-1 에서 확인)
+  - `stonefish_slam/eval/noise_calibration.py` — 융합 잡음 모형의 값을 기록에서 정한다: 기준 궤적이
+    있으면 항법 랜덤워크 밀도 q 와 median NEES 배율, 없으면 혁신(항법 증분 − ICP 증분)의 median NIS
+    일관성으로 ICP 배율(`python3 -m stonefish_slam.eval.noise_calibration`). 수조 · 실해역 재보정 경로
+  - `odom_heading_sigma`(기본 0 = 끔) — 항법이 **절대 방위**(AHRS · INS)를 줄 때 키프레임마다 방위 단항
+    인자를 넣고 항법 증분은 위치만 묶는다. 절대 방위의 오차는 묶인 백색이라 두 키프레임 차의 분산이
+    간격과 무관한 2σ² 인데, 증분(랜덤워크)으로 넣으면 치우친 ICP 가 방위를 끌고 간다(시험: 120 키프레임,
+    ICP 치우침 0.3°/키프레임에서 증분 모형 27° 대 단항 0.3°)
+  - `stonefish_slam/eval/nav_bias.py` — 평가 조건: 기록된 추측항법 궤적에 실기 규격의 계통 오차(DVL 축척
+    0.2 % · 방위 0.25° · 방위 표류 0.5°/h)를 오프라인으로 넣는다. Stonefish 잡음은 백색뿐이라 시뮬 추측항법이
+    실기보다 덜 표류하기 때문이다. 방위 0.25° 는 일정 편향(`constant`)과 방위에 따른 한 주기 지자기
+    편차(`deviation`) 두 모드로 나눈다. 일정 편향은 추측항법이 시작 방위를 0 으로 두고 평가가 첫 자세를
+    맞추므로 지표에서 정확히 지워진다 — `constant` 는 사실상 축척 · 표류만 보고, 남는 방위 오차는 편차다
+    (왕복 경로에서 다리마다 부호가 바뀌어 경로 길이에 비례해 쌓인다). 실현값은 시드로 고정해 갈래마다 같은
+    오차로 그래프를 다시 푼다(`python3 -m stonefish_slam.eval.nav_bias BAG --mode deviation --out-dir D`).
+    추정기에는 들어가지 않는다
+  - **추측항법 → SLAM 공분산 배선 (동작 변경, 융합 경로)** — `core/nav_covariance.py`: 추측항법이 걸음마다
+    수평 위치 공분산을 표준 선형 전파로 쌓는다. DVL 표본이 유효하면 그 속도 공분산(메시지가 주면 그 값,
+    0 이면 규격 `dvl_velocity_spec`), 유효하지 않으면(메시지 공분산 −1 · 비유한 · 범위 초과 — 노드는 마지막
+    유효 속도를 유지) 거의 등속 모형(Bar-Shalom 외 2001, 6 장)으로 속도 오차가 랜덤워크
+    (`dvl_hold_acceleration_density`)로 자라고, 절대 방위 백색 오차(`imu_heading_sigma`)가 걸음 변위를 옆으로
+    돌린다. `/dead_reck/odom` 의 pose.covariance(x · y, yaw)로 내고, slam 융합 경로는 키프레임 증분의 위치
+    공분산을 P(t_j) − P(t_i) 를 앞 키프레임 좌표로 돌린 값으로 쓴다 — 보고가 없으면(`/lig_nav`) q 랜덤워크.
+    DVL 이 끊기면 그래프가 항법을 덜 믿게 된다. 유지 밀도는 정답 없이 기록에서 정한다
+    (`eval.noise_calibration.velocity_hold_density`), DVL 끊김 시험 조건 `eval.nav_bias.apply_dvl_outage`
+  - **항법 구독이 표본을 잃지 않게 (동작 변경)** — `odom_qos_profile` 을 KEEP_ALL 로. 키프레임을 처리하는 동안
+    단일 스레드 실행기가 돌지 않아, 깊이 20 이력은 그보다 긴 멈춤마다 항법 표본을 잃었고 짝짓기는 그 구멍을
+    항법 끊김으로 보고 소나 프레임을 버렸다(평가 녹화 런마다 77 ~ 207 프레임, 기록된 항법 흐름에는 없는 틈).
+    항법 메시지는 작고 짝짓기가 정해진 창만 들고 있으므로 읽는 쪽에서 버릴 까닭이 없다. 소나는 깊이 20 유지.
+    아래 「v2.7 통합 시나리오 이식」 의 KEEP_ALL 과 같은 변경이다 — 두 브랜치가 따로 넣었고, 합칠 때 주석 · 시험을 하나로 맞췄다
+  - **융합이 기본값 (기본 동작 변경, 2026-12-08)** — `slam.yaml`: `ssm.fuse_odometry: true`,
+    `ssm.icp_covariance: point_to_line` × 970.7(정답 없는 혁신 보정 — 처음 756.4, 추측항법 고침 뒤 위의 「ICP 배율 다시 맞춤」), `ssm.icp_robust_c: 2.3849`,
+    `odom_covariance: random_walk`(추측항법이 공분산을 주면 그 값, 없으면 q [1.12e-3, 1.0e-3, 6.17e-3] —
+    평가 장면의 장비 규격), `odom_heading_sigma: 4.36e-3`(TRAX2 0.25°). 세 평가 녹화에서 융합 ≥ 대체
+    (대체는 추측항법보다 20–40 배 나쁨), DVL 끊김에서 +0.76 ~ +0.87. v2.7 은 `v2_7_scenario_overrides.yaml`
+    에 자기 값(q · ICP 배율 보정). 옛 대체 경로와 고정 잡음은 코드에 남기고 지울 후보로 적음(운영자 승인
+    대상). `config/sim_eval_fusion.yaml` 은 이제 기본값과 같다 — 시험이 둘을 묶는다
+
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`) — **단 하나, 항법 구독 QoS 가 KEEP_ALL 로 바뀐다**

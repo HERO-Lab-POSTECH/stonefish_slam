@@ -19,6 +19,19 @@
     # drift with ground truth — stays available for evaluation/integration only:
     # lignav_gt_anchor_topic: '/vehicle_synced/dynamics/odometry'.
     odom_type: 'lignav'
+    # Fusion (the slam.yaml default since 2026-12-08) with this data's values. /lig_nav reports no
+    # covariance, so the q random walk is used. No datasheet for this aided navigation output, so:
+    #   odom_noise_density  random-walk ML on the first half of the v2.7 replay h2-v27-base-1
+    #                       (115 keyframe increments, ground truth as an OFFLINE label);
+    #                       v2.7's IMU is idealised (0.01 deg) -- do not carry this q to tank / sea
+    #   ssm.icp_covariance_scale  innovation consistency on the same half, no ground truth
+    #                       (stonefish_slam.eval.noise_calibration; the ground-truth NEES fit: 9607.6)
+    #   odom_heading_sigma  0: the q heading term carries the heading (the measured run used it so)
+    # tracks/eval-loc.md §11 (v2.7 replay: N1 1.37 -> 0.46 %, ATE 4.52 -> 0.99 m against the
+    # replacing path).
+    odom_noise_density: [0.07342, 0.08034, 0.000247]
+    odom_heading_sigma: 0.0
+    ssm.icp_covariance_scale: 8436.1
     altitude_topic: '/vehicle_synced/navigator/altitude'      # input of sonar.projection: altitude
     # kaist and lig are played by two `ros2 bag play` processes, so one stream can lead the
     # other by seconds (the 63 GB kaist bag seeks slowly; the bags' starts differ by 0.3 s).

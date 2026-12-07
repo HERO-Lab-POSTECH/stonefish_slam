@@ -19,6 +19,9 @@ mode:=localization → ICP on, loop closure off, no maps; mode:=mapping → no s
 
 Two read-only evaluation observers (SLAM-vs-ground-truth accuracy monitor and the
 2D trajectory-error accumulator) start alongside the node unless evaluate:=false.
+They read ground truth; nothing in the estimation path does. The SLAM input on the
+simulator is dead reckoning (dead_reckoning_node, IMU + DVL + pressure), started
+here whenever odom_topic is its output (dead_reckoning:=true/false forces it).
 """
 
 import os
@@ -71,6 +74,23 @@ def _yaml_default_update_method():
     with open(SLAM_YAML) as fh:
         params = yaml.safe_load(fh)['/**']['ros__parameters']
     return params['mapping_3d']['update_method']
+
+
+# The dead-reckoning node publishes here; slam.yaml makes it the default SLAM input.
+DEAD_RECKONING_TOPIC = '/dead_reck/odom'
+
+
+def _effective_odom_topic(yaml_paths):
+    """odom_topic as slam_node will see it: the last yaml that sets it wins."""
+    topic = ''
+    for path in yaml_paths:
+        with open(path) as fh:
+            doc = yaml.safe_load(fh) or {}
+        for section in doc.values():
+            params = (section or {}).get('ros__parameters', {}) if isinstance(section, dict) else {}
+            if 'odom_topic' in params:
+                topic = params['odom_topic']
+    return topic
 
 
 def _as_bool(text):
@@ -185,7 +205,22 @@ def launch_setup(context, *args, **kwargs):
         condition=IfCondition(LaunchConfiguration('evaluate')),
     )
 
-    return [slam_node, world_ned_to_map_tf, rviz_node, accuracy_monitor, traj_error]
+    # Dead reckoning (IMU + DVL + pressure) — the SLAM input whenever odom_topic is its
+    # output, which is the simulator default. '' = start it exactly then.
+    dr_arg = LaunchConfiguration('dead_reckoning').perform(context)
+    dr_on = (_as_bool(dr_arg) if dr_arg
+             else _effective_odom_topic(parameters[:-1]) == DEAD_RECKONING_TOPIC)
+    dead_reckoning = Node(
+        package='stonefish_slam',
+        executable='dead_reckoning_node',
+        name='dead_reckoning_node',
+        output='screen',
+        parameters=[os.path.join(PKG_SHARE, 'config', 'dead_reckoning.yaml'),
+                    {'vehicle_name': vehicle_name, 'use_sim_time': use_sim_time}],
+        condition=IfCondition(str(dr_on).lower()),
+    )
+
+    return [slam_node, dead_reckoning, world_ned_to_map_tf, rviz_node, accuracy_monitor, traj_error]
 
 
 def generate_launch_description():
@@ -240,6 +275,11 @@ def generate_launch_description():
             description='Optional yaml profile(s) loaded after config/slam.yaml; comma-separate '
                         'several to stack them, later wins (e.g. config/real_bag_overrides.yaml,'
                         'config/v2_7_scenario_overrides.yaml)'),
+        DeclareLaunchArgument(
+            'dead_reckoning', default_value='',
+            description='true/false; empty = start dead_reckoning_node exactly when the SLAM '
+                        f'odom_topic (yaml profiles) is {DEAD_RECKONING_TOPIC} — the simulator '
+                        'default; real-bag profiles use their own navigation topic'),
         DeclareLaunchArgument(
             'evaluate', default_value='true',
             description='Start the accuracy monitor and 2D trajectory-error accumulator'),

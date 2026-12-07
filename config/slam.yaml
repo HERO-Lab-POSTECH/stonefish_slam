@@ -18,7 +18,11 @@
     # ==================== Data source ====================
     vehicle_name: 'bluerov2'
     sonar_topic: ''            # '' = /{vehicle_name}/fls/image      (real bag: the bag's FLS topic)
-    odom_topic: ''             # '' = /{vehicle_name}/odometry       (real bag: the nav solution topic)
+    # Navigation input. Simulator default: dead reckoning from IMU + DVL + pressure
+    # (dead_reckoning_node, started by slam.launch.py whenever this is /dead_reck/odom).
+    # '' = /{vehicle_name}/odometry = the simulator's noise-free ground truth — PRIVILEGED,
+    # comparison runs only. Real bags: their navigation solution (real_bag_overrides.yaml).
+    odom_topic: '/dead_reck/odom'
     sonar_compressed: false    # true = subscribe sensor_msgs/CompressedImage instead of Image
     odom_type: 'odometry'      # 'odometry' = nav_msgs/Odometry | 'lignav' = nav_interfaces/LIGnav
                                # (v2.7 scenario /lig_nav: dead reckoning, world_ned axes + accumulated drift)
@@ -104,6 +108,32 @@
     slam_prior_noise: [0.1, 0.1, 0.01]  # [x_sigma_m, y_sigma_m, theta_sigma_rad] initial pose
     slam_odom_noise: [0.2, 0.2, 0.02]   # dead-reckoning factor
     slam_icp_noise: [0.1, 0.1, 0.01]    # ICP factor
+    # Covariance of the navigation (dead-reckoning) increment between keyframes:
+    #   fixed        slam_odom_noise above (the behaviour before 2026-12-08)
+    #   random_walk  (default since 2026-12-08) the covariance the navigation reports with each
+    #                message (dead_reckoning.py propagates it, core/nav_covariance.py: it grows over
+    #                a DVL dropout); diag(odom_noise_density)^2 * dt when the navigation reports none
+    #                (e.g. /lig_nav). odom_noise_density = [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)]
+    #                from the navigation sensor's spec (profiles must say where their numbers come
+    #                from). core/scan_match_covariance.py
+    # Defaults = the simulator's evaluation scene (bluerov2_eval_a, vehicle datasheet noise):
+    #   x  DVL 0.2 % x 0.387 m/s (median speed) + 1.5 mm/s = 2.3 mm/s (README measured 2.5 mm/s)
+    #      at 5 Hz: q = 0.0025 * sqrt(0.2 s) = 1.12e-3 m/sqrt(s)
+    #   y  DVL 1.5 mm/s -> 6.7e-4, plus the heading noise turning the velocity sideways
+    #      (0.387 m/s * 0.2 s * 0.25 deg -> 7.5e-4): 1.0e-3 m/sqrt(s)
+    #   yaw unused while odom_heading_sigma > 0; sqrt(2) * 0.25 deg at 1 s for reference
+    # Judged on three evaluation recordings (tracks/eval-loc.md §16-§18): fused >= the replacing
+    # path everywhere (that path is 20-40x worse than dead reckoning), and with the propagated
+    # covariance a DVL dropout no longer drags the graph (+0.76 .. +0.87 improvement).
+    odom_covariance: 'random_walk'
+    odom_noise_density: [1.12e-3, 1.0e-3, 6.17e-3]
+    # Absolute heading of the navigation (AHRS / INS heading accuracy, rad 1 sigma). 0 = off.
+    # > 0 (needs random_walk): every keyframe gets a unary heading factor at the navigation
+    # heading and the increment above carries position only — an absolute heading has a
+    # bounded white error, so its keyframe-to-keyframe difference does not grow with time.
+    # Default: TRAX2 heading accuracy 0.25 deg = 4.36e-3 rad (the 0.5 deg/h drift adds 0.07 deg
+    # over a 500 s run and is left out).
+    odom_heading_sigma: 4.36e-3
     slam_loop_along_sigma_scale: 1.0    # 루프 인자 공분산의 전진축 표준편차 배율. 1.0 = off
     slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure (NSSM) factors only
     point_downsample_resolution: 0.5    # voxel leaf size (m) for ICP / publishing
@@ -117,6 +147,34 @@
       max_rotation: 0.5236   # rad (30°), rejection gate
       max_icp_move: 0.0      # m; ICP 결과가 FFT 시드에서 이보다 멀면 시드로 되돌림. 0 = off
       target_frames: 3       # previous keyframes the current frame is matched against
+      # false: an accepted ICP match REPLACES the navigation increment for that keyframe pair
+      #        (navigation only enters when ICP fails) — the behaviour before 2026-12-08.
+      # true:  (default) both enter the graph as two factors on the same pair, so the solution is
+      #        their covariance-weighted combination (fused, not switched).
+      fuse_odometry: true
+      # Covariance of the ICP factor: fixed = slam_icp_noise (previous behaviour);
+      # point_to_line = s^2 H^-1 of the point-to-line cost at the converged match — sliding
+      # along the seafloor structure costs nothing there, so that direction stays uncertain;
+      # point_to_point = the same for the point-to-point cost, known to be over-confident
+      # (Bonnabel et al., arXiv:1410.7632). core/scan_match_covariance.py.
+      # Every match logs both on an [INSTR] kf line either way.
+      # Default point_to_line (fixed = the behaviour before 2026-12-08).
+      icp_covariance: 'point_to_line'
+      # Multiplies the point_to_line / point_to_point covariance. The closed forms assume
+      # independent residuals and come out optimistic; a profile sets this from a calibration
+      # (median NEES against a reference on a calibration run / 2.366, the chi2(3) median) and
+      # says where it came from. 1.0 = the closed form as is. Ignored for fixed.
+      # Default 970.7: innovation consistency WITHOUT ground truth (eval.noise_calibration's rule, first
+      # half, chi2(3) median) on eval-a-r1 with the dead reckoning of 22157e1 (IMU attitude at the DVL
+      # stamp, mid-step heading), the settings recording. Before that fix: 756.4 (simulator run
+      # h2-sim-base-1), 887 on eval-a-r1.
+      icp_covariance_scale: 970.7
+      # Cauchy kernel on the sequential ICP factor, in sigmas of its covariance. 0 = off
+      # (previous behaviour). 2.3849 is the constant at which the Cauchy M-estimator keeps
+      # 95 % asymptotic efficiency under Gaussian noise (computed in test_scan_match_fusion.py):
+      # a wrong ICP match (local minimum, ~2 deg heading jumps on v2.7) is down-weighted
+      # against navigation instead of being trusted as a Gaussian measurement. Default 2.3849.
+      icp_robust_c: 2.3849
 
     # ==================== Loop closure (NSSM) + pairwise consistency (PCM) ====================
     nssm:

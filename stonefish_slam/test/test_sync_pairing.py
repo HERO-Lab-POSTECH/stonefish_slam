@@ -113,19 +113,23 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
 
 
 def test_odometry_history_keeps_every_message():
-    """The odometry subscription is KEEP_ALL, with no depth.
+    """The navigation subscription is KEEP_ALL, with no depth; sonar stays bounded.
 
     A keyframe blocks the single-threaded executor for a while; any bounded depth
-    drops 100 Hz odometry meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40
-    with 1000; a v2.7 replay slower than real time still lost 77 % of the sonar
-    frames into holes at 1000).
+    drops navigation meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40 with
+    1000; a v2.7 replay slower than real time still lost 77 % of the sonar frames
+    into holes at 1000; evaluation recordings with 5 Hz dead reckoning: 77-207 frames
+    a run dropped for navigation gaps the recorded stream does not have).
     """
     tree = _slam_tree()
     assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                   and any(getattr(t, "id", None) == "odom_qos_profile" for t in n.targets))
     keywords = {k.arg: k.value for k in assign.value.keywords}
-    assert "KEEP_ALL" in ast.dump(keywords["history"])
+    assert ast.unparse(keywords["history"]) == "HistoryPolicy.KEEP_ALL"
     assert "depth" not in keywords, "a depth is ignored under KEEP_ALL and invites a bound again"
+    sonar = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", None) == "qos_sub_profile" for t in n.targets))
+    assert "KEEP_LAST" in ast.dump(sonar.value)
     sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     assert "odom_qos_profile" in ast.dump(sub.value)
