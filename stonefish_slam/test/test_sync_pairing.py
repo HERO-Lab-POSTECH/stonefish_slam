@@ -90,4 +90,5 @@ def test_the_v27_profile_keeps_the_values_the_pairer_needs():
     with open(REPO / "config" / "v2_7_scenario_overrides.yaml") as fh:
         p = yaml.safe_load(fh)["/**"]["ros__parameters"]
     assert p["sync_queue_size"] >= 100, "two players: either stream can lead by seconds (9 Hz sonar)"
-    assert 0.01 < p["sync_max_delay"] <= 0.1, "wider than the 100 Hz spacing, far below a dropout"
+    assert p.get("sync_max_delay", 0.5) >= 0.2, \
+        "the replayed /lig_nav is lossy (gaps up to 0.21 s in 120 s): a tighter limit drops most frames"

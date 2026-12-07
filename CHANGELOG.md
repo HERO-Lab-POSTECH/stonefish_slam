@@ -21,7 +21,7 @@ All notable changes to this project will be documented in this file.
     남는다. nav_interfaces 는 lignav 일 때만 지연 import, package.xml 에 exec_depend
   - `sync_max_delay`·`sync_queue_size`(기본 0.5·20 = 옛 하드코딩), `altitude_topic`(기본
     `/{vehicle}/altitude`). 동기화기는 도착 즉시 slop 안의 가장 가까운 stamp 와 짝을 지으므로, 원본의
-    slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일은 1000 · 0.05
+    slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일의 `sync_queue_size` 는 1000
     (설치된 message_filters 로 시뮬레이션, `test_sync_pairing.py`). 실제 짝 시각차는 키프레임마다
     `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). 동기화기는 이제 쓰지 않는다 —
     아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리 깊이도
@@ -103,7 +103,10 @@ All notable changes to this project will be documented in this file.
   120 s 의 `[INSTR] sync` abs_mean 0.0405 s, 마지막 줄 dt=+0.0500). 이제 소나 프레임은 stamp 를 감싸는
   `/lig_nav` 두 표본 사이를 보간한 자세(위치 선형, 회전 slerp — GT 앵커의 보간과 같은 코드,
   `PoseBuffer`)를 받는다. `sync_max_delay` 는 감싸는 두 표본의 최대 간격(끊김 건너 보간하지 않고
-  그 프레임을 버려 센다), `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
+  그 프레임을 버려 센다. v2.7 프로파일은 기본 0.5 s 그대로 — 재생된 `/lig_nav` 는 손실이 있어 120 s 에
+  0.05 s 넘는 간격이 1 %(최대 0.21 s)이고, 0.05 s 로 두면 소나 프레임 ~665 개 중 441 개가 버려졌다.
+  보간 오차는 간격 g 에서 최대 a·g²/8(a=0.5 m/s² 가정, g=0.5 s 에서 1.6 cm)),
+  `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
   `[INSTR] sync` 줄은 같은 필드에 `interp=1 nearest_mean nearest_max gap_max pending dropped_*` 를
   덧붙인다. **`odom_type: odometry`(기본) 의 짝도 바뀐다** — 기본 slop 0.5 s 에서 짝이 최대 0.5 s 어긋났다.
   odometry 가 `sync_max_delay`(기본 0.5 s) 보다 성긴 표본 간격이면 그 프레임을 버린다.

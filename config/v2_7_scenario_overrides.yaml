@@ -27,14 +27,17 @@
     # The ApproximateTimeSynchronizer it replaced paired with the first message inside its
     # slop — at the slop edge when the sonar came first, so the dead reckoning of every
     # keyframe was 40-50 ms old (real replay, 120 s: abs_mean 0.0405 s).
-    # sync_max_delay is here the widest spacing of the two /lig_nav samples around a frame
-    # (100 Hz = 0.01 s; 0.05 tolerates a few dropped samples, a longer dropout drops the frame
-    # instead of inventing a path). sync_queue_size is the most sonar frames held while
+    # sync_max_delay (left at its default 0.5 s) is the widest spacing of the two /lig_nav
+    # samples around a frame. The nominal spacing is 0.01 s, but the replayed stream is lossy:
+    # in the 120 s replays 1 % of the gaps were > 0.05 s (up to 0.21 s). A 0.05 s limit dropped
+    # 441 of ~665 sonar frames there. Linear interpolation across a gap g errs by at most
+    # a*g^2/8 for an acceleration a: at 0.5 s and an (assumed) 0.5 m/s^2 that is 1.6 cm, far
+    # below the 0.6 m/s * 0.05 s = 3 cm of the stale pair it replaces; longer dropouts drop the
+    # frame instead of inventing a path. sync_queue_size is the most sonar frames held while
     # /lig_nav is behind, and the odometry history depth: a keyframe blocks the executor for
     # a while and 20 messages of 100 Hz are only 0.2 s. The two bags are played by two
     # `ros2 bag play` processes, so either stream can lead by seconds (the 63 GB kaist bag
     # seeks slowly; the bags' starts differ by 0.3 s); 1000 messages = 10 s of /lig_nav.
     sync_queue_size: 1000
-    sync_max_delay: 0.05
     # His run script passed nssm_enable:=false; main's launch has no such argument.
     nssm.enable: false

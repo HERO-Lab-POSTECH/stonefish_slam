@@ -30,7 +30,7 @@
                                # samples around it; this is their widest allowed spacing — a dropout is not interpolated
                                # across, the frame is dropped (counted in [INSTR] sync dropped_gap).
     sync_queue_size: 20        # sonar frames held while the odometry stream is behind (stream lead x sonar rate), and the
-                               # odometry history depth. [INSTR] sync logs the pairing. v2.7 profile: 1000 / 0.05
+                               # odometry history depth. [INSTR] sync logs the pairing. v2.7 profile: 1000
     altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude
 
     # ==================== Module switches ====================
