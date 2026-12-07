@@ -14,10 +14,10 @@
 #                             0.5 deg/h heading drift adds 0.07 deg over a 500 s run (left out)
 #   odom_noise_density yaw    unused while odom_heading_sigma > 0 (the increment then carries
 #                             position only); the equivalent sqrt(2) * 0.25 deg at 1 s for reference
-#   ssm.icp_covariance_scale  innovation consistency without ground truth
-#                             (stonefish_slam.eval.noise_calibration) on the simulator run
-#                             h2-sim-base-1 (bag 2026-09-02 tilt30, same sonar and pipeline);
-#                             re-checked on the first evaluation-recording run (tracks/eval-loc.md)
+#   ssm.icp_covariance_scale  innovation consistency without ground truth (eval.noise_calibration's
+#                             rule) on eval-a-r1 with the dead reckoning of 22157e1. Before that
+#                             fix: 756.4 (simulator run h2-sim-base-1), 887 on eval-a-r1
+#                             (tracks/eval-loc.md section 20)
 #   ssm.icp_robust_c          2.3849 = Cauchy constant of 95 % asymptotic efficiency, not tuned
 # Since 2026-12-08 these values are slam.yaml's defaults; kept so that the lanes' launch
 # commands stay valid (stacking it changes nothing on the simulator).
@@ -25,7 +25,7 @@
   ros__parameters:
     ssm.fuse_odometry: true
     ssm.icp_covariance: 'point_to_line'
-    ssm.icp_covariance_scale: 756.4
+    ssm.icp_covariance_scale: 970.7
     ssm.icp_robust_c: 2.3849
     odom_covariance: 'random_walk'
     odom_noise_density: [1.12e-3, 1.0e-3, 6.17e-3]

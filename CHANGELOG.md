@@ -33,6 +33,11 @@ All notable changes to this project will be documented in this file.
     걸음 시작 방위로 돌리면 회전 중 변위 방향이 dt/2 = 0.1 s 늦는다(1차). 시험
     `test_dead_reckoning_step.py`: 원 궤적에서 길이 오차가 해석 한계 (ω dt)²/24 안, dt 를 반으로 하면 오차
     약 1/4(시작 방위 판은 약 1/2)
+  - **ICP 배율 다시 맞춤 (기본값 변경)**: `ssm.icp_covariance_scale` 756.4 → 970.7(`slam.yaml` ·
+    `sim_eval_fusion.yaml`). 같은 정답 없는 혁신 일관성 규칙(앞 절반, χ²₃ 중앙값)을 새 추측항법(22157e1)의
+    eval-a-r1 에서 — 설정 녹화. 옛 값은 09-02 h2-sim-base-1 · 옛 추측항법(eval-a-r1 에서 옛 추측항법으로는 887).
+    오프라인 융합(루프 없음)의 새 추측항법 대비 개선도는 무편향 A-r1 −0.21 → −0.19, B-r1 −0.42 → −0.38,
+    A-r2 +0.20 → +0.19 로 거의 그대로 — 루프 없는 융합은 새 추측항법보다 두 녹화에서 나쁘다
   - `ssm.fuse_odometry`(기본 false) — ICP 가 성공해도 항법 증분 인자를 같은 키프레임 쌍에 함께 넣는다.
     false(기존)는 ICP 가 항법을 **대체**하고, 루프가 없으면 그래프가 사슬이라 공분산과 무관하게 ICP
     증분의 합성이 해가 된다(v2.7 에서 SLAM 방위 RMSE 20° 대 항법 0.08° 의 원인)

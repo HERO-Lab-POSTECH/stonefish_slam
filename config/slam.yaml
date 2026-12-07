@@ -162,9 +162,11 @@
       # independent residuals and come out optimistic; a profile sets this from a calibration
       # (median NEES against a reference on a calibration run / 2.366, the chi2(3) median) and
       # says where it came from. 1.0 = the closed form as is. Ignored for fixed.
-      # Default 756.4: innovation consistency WITHOUT ground truth (eval.noise_calibration) on the
-      # simulator run h2-sim-base-1 (same sonar and pipeline); re-checked on eval-a-r1: 887.
-      icp_covariance_scale: 756.4
+      # Default 970.7: innovation consistency WITHOUT ground truth (eval.noise_calibration's rule, first
+      # half, chi2(3) median) on eval-a-r1 with the dead reckoning of 22157e1 (IMU attitude at the DVL
+      # stamp, mid-step heading), the settings recording. Before that fix: 756.4 (simulator run
+      # h2-sim-base-1), 887 on eval-a-r1.
+      icp_covariance_scale: 970.7
       # Cauchy kernel on the sequential ICP factor, in sigmas of its covariance. 0 = off
       # (previous behaviour). 2.3849 is the constant at which the Cauchy M-estimator keeps
       # 95 % asymptotic efficiency under Gaussian noise (computed in test_scan_match_fusion.py):
