@@ -469,10 +469,20 @@ def scene(args):
         else:
             entry.update(volume=volume, volume_closed=closed)
             spec['objects'].append(entry)
+    if args.truth_objects:
+        # The recording's own truth list wins: its volume above the seabed (what a map can see) is
+        # the M1 truth, and the volume read here from the same world file is kept as a cross-check.
+        listed = {o['name']: o for o in json.load(open(args.truth_objects))['objects']}
+        for o in spec['objects']:
+            t = listed[o['name']]
+            o.update(volume_scene=o['volume'], volume_listed=float(t['volume_m3']),
+                     volume=float(t['volume_above_seabed_m3']))
     with open(args.out, 'w') as fh:
         json.dump(spec, fh, indent=1)
     for o in spec['objects']:
-        print(f"{o['name']}: {o['volume']:.4f} m^3{'' if o['volume_closed'] else ' (mesh NOT closed - volume unreliable)'}")
+        note = '' if o['volume_closed'] else ' (mesh not closed: own volume unreliable)'
+        check = f", listed {o['volume_listed']:.4f}, read here {o['volume_scene']:.4f}" if args.truth_objects else ''
+        print(f"{o['name']}: M1 truth {o['volume']:.4f} m^3{check}{note}")
 
 
 def evaluate(args):
@@ -661,6 +671,8 @@ def main(argv=None):
     s.add_argument('--world', required=True, help='world .scn with <static> terrain and objects')
     s.add_argument('--data-root', required=True, help='folder the .scn mesh paths are relative to')
     s.add_argument('--terrain', nargs='+', default=('infrastructure',), help='statics that are terrain, not objects')
+    s.add_argument('--truth-objects', help="the recording's objects.json (sim-data ground_truth.py): its "
+                                           "volume_above_seabed_m3 becomes the M1 truth, matched by name")
     s.add_argument('--out', required=True)
     args = p.parse_args(argv)
     if args.cmd == 'build':
