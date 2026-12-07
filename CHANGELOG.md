@@ -24,8 +24,8 @@ All notable changes to this project will be documented in this file.
     slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일의 `sync_queue_size` 는 1000
     (설치된 message_filters 로 시뮬레이션, `test_sync_pairing.py`). 실제 짝 시각차는 키프레임마다
     `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). `odom_type: lignav` 는 동기화기를
-    쓰지 않는다 — 아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리 깊이도
-    `max(20, sync_queue_size)` — 키프레임을 처리하는 동안 executor 가 멈추면 100 Hz odom 이 깊이 20
+    쓰지 않는다 — 아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리는 KEEP_ALL(처음엔
+    `max(20, sync_queue_size)` 깊이였으나 1000 도 느린 재생에서 넘쳤다) — 키프레임을 처리하는 동안 executor 가 멈추면 100 Hz odom 이 깊이 20
     에서 밀려나 그동안 쌓인 소나 프레임이 짝을 잃었다(가짜 bag 20 s: 짝 8 → 40). 기본값에선 20 그대로
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
     (`types.DeadReckoningPoseView`). 위치추정·발행 pose 는 그대로 SLAM. semantic 역투영도 같은 view
@@ -97,6 +97,9 @@ All notable changes to this project will be documented in this file.
 
 ### Known issues
 
+- **항법 구독 KEEP_ALL 의 재생 효과는 재지 못했다** — 평가·위치 갈래 측정은 v2.7 재생에서 소나 프레임
+  77 % 가 틈으로 버려진다(기록된 항법의 실제 틈은 207/2802). 이 브랜치는 같은 고침(KEEP_ALL)을 넣었으나
+  heavy.lock 대기열 때문에 전후 틈 수 재생을 마치지 못했다.
 - **소나–항법 짝 시각 (독립 검토 #2, 근본 고침은 다음 PR)** — `odom_type: odometry`(기본 · sim)의
   동기화기 짝은 오래된 자세를 붙인다(sim 재생 측정: 평균 0.16–0.20 s, 최대 0.49 s; 정답 odometry 입력에서
   키프레임 증분 오차 x 0.07 m · yaw 2–3°). 같은 보간(`SonarNavPairer`)을 sim 에 적용해 보았으나 노드가
