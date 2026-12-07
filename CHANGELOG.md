@@ -6,6 +6,27 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **확률 게이트 루프 클로저** (`loop.method: probabilistic`, `core/loop_closure.py`; 기본은 `legacy` =
+  기존 동작). 손 문턱 대신 자세 불확실도와 χ² 분위로 판정한다 — 신뢰수준은 `loop.confidence`(0.99,
+  PCM 과 같은 값) 하나다. 두 방법 모두 `nssm.enable` 일 때만 돈다:
+  - 자격: 과거 키프레임은 차량의 소나 자국이 그 자국을 한 번 완전히 벗어난 뒤에만 후보가 된다
+    (`nssm.min_st_sep` 대체). 자국 = `sonar.*` 기하(기울기 ± 수직 화각/2, 수평 화각)가 그 때 고도에서
+    바닥에 닿는 띠
+  - 후보: 상대 자세 분포(두 주변 공분산의 독립 합 — 보수 쪽) 아래 기대 자국 겹침을 무향 변환 시그마
+    점으로 구해 가장 큰 하나를 고른다. 0 이면 시도하지 않는다(5σ · 점 수 10 · `min_points` 대체)
+  - 초기값: SHGO 상자 ±√χ²₃ σ(5σ 대체). 공분산: 다중 시작 ICP 표본(`loop.cov_samples` 30) — 실 bag
+    프로파일의 `nssm.cov_samples: 0` 을 쓰지 않는다
+  - 검증: 그래프 예측 대비 마할라노비스 χ² 검정(`max_translation` · `max_rotation` · 겹침 150 대체)
+  - PCM: Mangelson 외(ICRA 2018) 의 오차 공분산 — 두 측정 + 두 경로(도착점끼리 · 출발점끼리).
+    경로 공분산은 iSAM2 그래프의 결합 주변 공분산(`gtsam.Marginals`), 실패하면 독립 합. 창은 후보
+    개수(`loop.pcm_window` 10)로 세어 `nssm.try_interval` > 1 에서도 `min_pcm` 을 채울 수 있다
+  - 루프가 들어가면 키프레임 자세를 전부 갱신한다(`pose_refresh_window` 창만으로는 옛 자세가 낡는다)
+  - 기록: 시도마다 `[LOOP]` 한 줄(두 키프레임 stamp, 단계, E[ov], d², 측정 z, 예측), 키프레임마다
+    `[INSTR] loop` 계수. 정답은 읽지 않는다 — 평가는 오프라인에서 stamp 로 정답 상대 자세를 찾는다
+  - `config/loop_probabilistic.yaml` — 켜는 프로파일. v2.7 프로파일의 `nssm.enable: false` 를 되돌린다
+  - 기존 경로가 실 bag 프로파일에서 루프를 받아들일 수 없던 까닭 셋(v2.7 은 `nssm.enable: false`,
+    `nssm.cov_samples: 0` 이면 `verify_pcm` 이 모든 쌍을 건너뜀, `try_interval: 5` 와 키프레임 수
+    창 5 로는 후보가 최대 2 개라 `min_pcm` 4 미달)은 기존 경로에서 고치지 않았다 — legacy 는 그대로다
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):

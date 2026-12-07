@@ -23,6 +23,7 @@ from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_con
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
+from stonefish_slam.core.loop_closure import LoopClosure
 from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
 from stonefish_slam.core.mapping_3d import SonarMapping3D
@@ -182,6 +183,13 @@ class SLAMNode(Node):
         self.declare_parameter('pcm_queue_size', 5)
         self.declare_parameter('min_pcm', 4)
         self.declare_parameter('pose_refresh_window', 10)
+        # Loop-closure method, both gated by nssm.enable: 'legacy' = add_nonsequential_scan_matching
+        # below; 'probabilistic' = core/loop_closure.py (uncertainty-gated candidates,
+        # chi-square verification, PCM with path covariances).
+        self.declare_parameter('loop.method', 'legacy')
+        self.declare_parameter('loop.confidence', 0.99)
+        self.declare_parameter('loop.pcm_window', 10)
+        self.declare_parameter('loop.cov_samples', 30)
 
         # Mapping parameters (slam.yaml: mapping section)
         self.declare_parameter('mapping_2d.map_2d_resolution', 0.2)
@@ -505,6 +513,24 @@ class SLAMNode(Node):
         self.fg.pcm_queue_size = self.get_parameter('pcm_queue_size').value
         self.fg.min_pcm = self.get_parameter('min_pcm').value
         self.fg.pose_refresh_window = self.get_parameter('pose_refresh_window').value
+
+        self.loop_closure = None
+        if self.localization is not None and self.get_parameter('loop.method').value == 'probabilistic':
+            self.loop_closure = LoopClosure(
+                self.fg, self.localization,
+                sonar={'horizontal_fov': np.radians(self.get_parameter('sonar.horizontal_fov').value),
+                       'vertical_fov': np.radians(self.get_parameter('sonar.vertical_fov').value),
+                       'tilt': np.radians(self.get_parameter('sonar.sonar_tilt_deg').value),
+                       'range_min': self.get_parameter('sonar.range_min').value,
+                       'range_max': self.get_parameter('sonar.range_max').value},
+                confidence=self.get_parameter('loop.confidence').value,
+                min_pcm=self.fg.min_pcm,
+                pcm_window=self.get_parameter('loop.pcm_window').value,
+                source_frames=self.localization.nssm_params.source_frames,
+                cov_samples=self.get_parameter('loop.cov_samples').value,
+                log=self.get_logger().info)
+        self.get_logger().info(f"Loop closure method: "
+                               f"{'probabilistic' if self.loop_closure else 'legacy'}")
 
     def _init_mappers(self) -> None:
         """Configures and creates the 2D and 3D sonar mappers (loaded from slam.yaml)."""
@@ -1613,10 +1639,15 @@ class SLAMNode(Node):
 
                 # Loop closure (slam mode only) — throttled via nssm.try_interval
                 # to bound NSSM's O(N) candidate search on long runs
-                if self.mode == 'slam' and self.localization.nssm_params.enable \
-                        and (self.fg.current_key % self.nssm_try_interval == 0) \
-                        and self.add_nonsequential_scan_matching():
-                    self.fg.update_graph()
+                if self.mode == 'slam' and self.localization.nssm_params.enable:
+                    attempt = self.fg.current_key % self.nssm_try_interval == 0
+                    if self.loop_closure is not None:
+                        # observes every keyframe (eligibility), attempts on the interval
+                        closed = self.loop_closure.on_keyframe(attempt, self.altitude_m)
+                    else:
+                        closed = attempt and self.add_nonsequential_scan_matching()
+                    if closed:
+                        self.fg.update_graph()
             else:
                 # mapping-only mode: use DR pose directly
                 frame.pose = frame.dr_pose
@@ -2144,6 +2175,9 @@ class SLAMNode(Node):
                 "[INSTR] semantic " + " ".join(f"{k}={v}" for k, v in si.items())
                 + f" pending={len(self.pending_semantic)}"
             )
+        if self.loop_closure is not None:
+            self.get_logger().info(
+                "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items()))
 
     def add_nonsequential_scan_matching(self) -> bool:
         """Perform non-sequential scan matching (loop closure detection).
