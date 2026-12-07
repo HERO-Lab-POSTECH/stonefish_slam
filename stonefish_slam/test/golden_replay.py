@@ -104,6 +104,10 @@ def collect(node):
         'pose': np.array([[k.pose.x(), k.pose.y(), k.pose.theta()] for k in kfs]),
         'dr_pose': np.array([[k.dr_pose.x(), k.dr_pose.y(), k.dr_pose.theta()] for k in kfs]),
         'cloud': (np.concatenate([k.transf_points for k in kfs]) if kfs else np.zeros((0, 2))),
+        # FFT seed handed to ICP for each keyframe (nan = none): tells FFT drift from ICP drift.
+        'fft_seed': np.array([
+            [t.x(), t.y(), t.theta()] if (t := getattr(k, 'fft_transform', None)) is not None
+            else [np.nan] * 3 for k in kfs]),
         'n_points': np.array([len(k.points) for k in kfs]),
         'n_constraints': np.array([len(k.constraints) for k in kfs]),
     }
@@ -125,8 +129,40 @@ def save(rec, path):
     np.savez_compressed(path, **rec)
 
 
+#: With loop-closure search on (`nssm.enable`), two replays of the *same* code differ:
+#: measured 2026-12-07, poses up to 0.53 m, 4-5 loop constraints, +-3 % map cells.  With
+#: `nssm.enable=false` the replay is bit-identical run to run.  So the NSSM replay is
+#: compared coarsely (catches a broken pipeline, not a changed decimal), and the strict
+#: replay is the one that proves "same arithmetic".
+LOOSE = {'pose_m': 1.0, 'cloud_m': 1.5, 'constraints': 3, 'map_cells_frac': 0.1}
+
+
+def compare_loose(rec, gold):
+    """Coarse comparison for the nondeterministic NSSM replay; same row format as `compare`."""
+    rows = []
+
+    def add(name, ok, detail):
+        rows.append((name, bool(ok), detail))
+
+    add('n_keyframes', int(rec['n_keyframes']) == int(gold['n_keyframes']),
+        f"{int(rec['n_keyframes'])} vs {int(gold['n_keyframes'])}")
+    add('dr_pose', np.array_equal(rec['dr_pose'], gold['dr_pose']), 'DR input is fixed: exact')
+    add('fft_seed', np.array_equal(np.nan_to_num(rec['fft_seed']), np.nan_to_num(gold['fft_seed'])),
+        'FFT seeds are loop-independent: exact')
+    add('n_points', np.array_equal(rec['n_points'], gold['n_points']), 'CFAR output: exact')
+    d = float(np.abs(rec['pose'] - gold['pose']).max())
+    add('pose', d <= LOOSE['pose_m'], f"max|d|={d:.3f} (loose {LOOSE['pose_m']})")
+    c1, c2 = int(np.sum(rec['n_constraints'])), int(np.sum(gold['n_constraints']))
+    add('n_constraints', abs(c1 - c2) <= LOOSE['constraints'], f'{c1} vs {c2}')
+    a, b = int((np.asarray(rec['map2d']) > 0).sum()), int((np.asarray(gold['map2d']) > 0).sum())
+    add('map2d_cells', abs(a - b) <= LOOSE['map_cells_frac'] * b, f'{a} vs {b} nonzero cells')
+    a, b = len(rec['map3d']), len(gold['map3d'])
+    add('map3d_voxels', abs(a - b) <= LOOSE['map_cells_frac'] * b, f'{a} vs {b} voxels')
+    return rows
+
+
 def compare(rec, gold):
-    """Returns a list of (name, ok, detail) for every recorded quantity."""
+    """Returns a list of (name, ok, detail) for every recorded quantity (strict)."""
     rows = []
 
     def add(name, ok, detail):
