@@ -236,6 +236,21 @@ def _mod(lc, rho_voxel=0.5):
     return lc.LoopClosure(SimpleNamespace(keyframes=[]), SimpleNamespace(point_resolution=rho_voxel), sonar)
 
 
+def test_target_cloud_is_reused_only_while_its_poses_are_unchanged(lc):
+    mod = _mod(lc)
+    rng = np.random.default_rng(0)
+    mod.fg.keyframes = [SimpleNamespace(pose=gtsam.Pose2(float(i), 0.0, 0.0), points=rng.uniform(-5, 5, (200, 2)))
+                        for i in range(7)]
+    c1, t1 = mod._target(3)
+    c2, t2 = mod._target(3)
+    assert c2 is c1 and t2 is t1
+    assert np.array_equal(c1, mod.cloud(3, mod.target_keys(3)))
+    mod.fg.keyframes[4].pose = gtsam.Pose2(4.0, 0.1, 0.0)   # a window pose moved
+    c3, t3 = mod._target(3)
+    assert c3 is not c1 and t3 is not t1
+    assert np.array_equal(c3, mod.cloud(3, mod.target_keys(3)))
+
+
 def test_overlap_and_thinning(lc):
     pts = np.array([[0.0, 0.0], [0.1, 0.1], [3.0, 0.0]])
     assert len(lc.thin(pts, 0.25)) == 2

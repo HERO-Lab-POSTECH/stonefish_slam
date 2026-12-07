@@ -44,7 +44,7 @@ covariances, the sonar points and the altimeter.
 from __future__ import annotations
 
 import logging
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -272,10 +272,10 @@ def _stamp(t) -> float:
 # --------------------------------------------------------------------------- the module
 
 
-def overlap_fn(source: np.ndarray, target: np.ndarray, rho: float):
+def overlap_fn(source: np.ndarray, target: np.ndarray, rho: float, tree=None):
     """f(x) = fraction of source points, placed at pose x in the target frame, with a target
-    point within rho."""
-    tree = cKDTree(target)
+    point within rho. ``tree``: a k-d tree already built on ``target``."""
+    tree = cKDTree(target) if tree is None else tree
 
     def f(x) -> float:
         c, s = np.cos(x[2]), np.sin(x[2])
@@ -342,6 +342,7 @@ class LoopClosure:
         self.box_k = float(np.sqrt(self.chi2_3))
         self.null_min = int(np.ceil(1.0 / (1.0 - confidence))) - 1   # 99 at 0.99
         self.null = deque(maxlen=10 * self.null_min)
+        self._targets = OrderedDict()   # j -> (window poses, target cloud, k-d tree)
         self.null_per_attempt = max(1, int(null_per_attempt))
         self.min_pcm = int(min_pcm)
         self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm)))
@@ -488,6 +489,30 @@ class LoopClosure:
                     out.append(np.c_[rel.x() + c * p[:, 0] - s * p[:, 1], rel.y() + s * p[:, 0] + c * p[:, 1]])
         return thin(np.vstack(out), self.rho) if out else np.zeros((0, 2))
 
+    # ponytail: least-recently-used cap on cached target clouds (~50 kB each); a long mission
+    # rebuilds the oldest ones on demand. Raise it if profiling shows misses on revisits.
+    TARGET_CACHE = 256
+
+    def _target(self, j: int):
+        """Target cloud of keyframe j and its k-d tree, reused while every pose of the window is
+        unchanged bit for bit (a stored keyframe pose moves only when the graph refreshes it), so
+        the result equals cloud(j, target_keys(j)). Most of an attempt's time is null draws whose
+        targets are old keyframes: their clouds and trees no longer need rebuilding."""
+        kfs = self.fg.keyframes
+        keys = tuple(k for k in self.target_keys(j) if 0 <= k < len(kfs))
+        poses = tuple((kfs[k].pose.x(), kfs[k].pose.y(), kfs[k].pose.theta()) for k in (j,) + keys)
+        hit = self._targets.get(j)
+        if hit is not None and hit[0] == poses:
+            self._targets.move_to_end(j)
+            return hit[1], hit[2]
+        cloud = self.cloud(j, keys)
+        tree = cKDTree(cloud) if len(cloud) >= 3 else None
+        self._targets[j] = (poses, cloud, tree)
+        self._targets.move_to_end(j)
+        if len(self._targets) > self.TARGET_CACHE:
+            self._targets.popitem(last=False)
+        return cloud, tree
+
     def target_keys(self, j: int):
         half = self.source_frames // 2
         return range(j - half, j + half + 1)
@@ -512,9 +537,9 @@ class LoopClosure:
         need = max(self.null_per_attempt, self.null_min - len(self.null))
         rng = np.random.default_rng(seed)
         for k in rng.choice(unseen, size=need, replace=len(unseen) < need):
-            target = self.cloud(int(k), self.target_keys(int(k)))
+            target, tree = self._target(int(k))
             if len(target) >= 3:
-                self.null.append(self.local_max(overlap_fn(source, target, self.rho), mu, cov)[1])
+                self.null.append(self.local_max(overlap_fn(source, target, self.rho, tree), mu, cov)[1])
 
     def peak_cov(self, f, z: np.ndarray, crit: float, source: np.ndarray, cov_prior: np.ndarray) -> np.ndarray:
         """Diagonal covariance from where f stays significant around z.
@@ -761,12 +786,12 @@ class LoopClosure:
         i, j, head, pr = ctx.i, ctx.j, '[LOOP] ' + ctx.head, ctx.pr
         mu = np.array([ctx.prior.x(), ctx.prior.y(), ctx.prior.theta()])
         source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
-        target = self.cloud(j, self.target_keys(j))
+        target, tree = self._target(j)
         if len(source) < 3 or len(target) < 3:
             self.counters['few_points'] += 1
             self.log(f"{head} stage=few_points src={len(source)} tgt={len(target)} {pr}")
             return False
-        f = overlap_fn(source, target, self.rho)
+        f = overlap_fn(source, target, self.rho, tree)
         x, ov = self.local_max(f, mu, ctx.cov_rel)
         z = gtsam.Pose2(*x)
         self.add_null(source, mu, ctx.cov_rel, unseen, seed=i * 100003 + j)
