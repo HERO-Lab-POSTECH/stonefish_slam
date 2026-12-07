@@ -136,6 +136,35 @@ def volume_accuracy(estimates, truths):
     return acc, float(acc.mean()) if len(acc) else float('nan')
 
 
+def volumetric_scores(est, ref, top, key_min_xy, resolution, taus):
+    """Precision that also accepts occupied voxels inside solid matter (FLS_stereocam_fusion's definition).
+
+    An occupied voxel is right when it lies within tau of the surface or below
+    the surface of its column (NED: z larger than the top) — sensors cannot see
+    there, but the matter is solid. Recall is the usual share of surface samples
+    with an occupied voxel within tau. Reported beside the surface-distance
+    F-score so that a map that fills the ground under the seabed is not scored
+    as if those voxels floated in the water.
+    """
+    from scipy.spatial import cKDTree
+    est, ref = np.asarray(est, dtype=float).reshape(-1, 3), np.asarray(ref, dtype=float).reshape(-1, 3)
+    out = {}
+    if len(est) == 0:
+        return {f'f@{t:g}': {'precision': 0.0, 'recall': 0.0, 'fscore': 0.0} for t in taus}
+    d_est = cKDTree(ref).query(est)[0]
+    d_ref = cKDTree(est).query(ref)[0]
+    ij = np.floor(est[:, :2] / resolution).astype(np.int64) - np.asarray(key_min_xy)
+    ok = np.all((ij >= 0) & (ij < np.array(top.shape)), axis=1)
+    column_top = np.full(len(est), np.nan)
+    column_top[ok] = top[ij[ok, 0], ij[ok, 1]]
+    solid = np.nan_to_num(est[:, 2] > column_top, nan=False).astype(bool)
+    for t in taus:
+        p = float(np.mean((d_est <= t) | solid))
+        r = float(np.mean(d_ref <= t))
+        out[f'f@{t:g}'] = {'precision': p, 'recall': r, 'fscore': 2 * p * r / (p + r) if p + r else 0.0}
+    return out
+
+
 def mask_scores(est, ref):
     """Precision, recall, F1, IoU and area accuracy of a 2D boolean mask against a reference."""
     tp = float(np.sum(est & ref))

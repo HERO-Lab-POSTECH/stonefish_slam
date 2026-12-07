@@ -253,49 +253,45 @@ def build(args):
                                  sonar_cfg['sonar_tilt_deg'], sonar_cfg['sonar_position'])
     res = args.resolution
 
-    # --- calibration from the data itself: stereo noise, echo model, prior
-    calib_cam = cam_idx[::max(1, len(cam_idx) // args.calibration_frames)]
-    pairs = []
-    for i in calib_cam:
-        tr, fr = right_of(i)
-        pairs.append((cv2.imread(left_files[i]), cv2.imread(fr), motion(left_t[i], tr)))
-    sigma_d, mismatch = stereo.calibrate(pairs)
-    calib_fls = fls_idx[::max(1, len(fls_idx) // args.calibration_frames)]
-    hist = np.zeros(sonar_ism.LEVELS)
-    images = [cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE) for i in calib_fls]
-    for im in images:
-        hist += np.bincount(im.ravel(), minlength=sonar_ism.LEVELS)
-    echo = sonar_ism.EchoModel.fit(hist)
-    sonar_ranges = np.concatenate([sonar_ism.first_return_ranges(im, echo, geom) for im in images])
-    cam_ranges = np.concatenate([stereo.measure(l, r, m)['ranges'] for l, r, m in pairs[:10]])
-    rng = np.random.RandomState(0)
-    n = min(len(cam_ranges), np.isfinite(sonar_ranges).sum())
-    prior = prior_from_ranges(res, np.concatenate([rng.choice(cam_ranges, n, replace=False),
-                                                   rng.choice(sonar_ranges[np.isfinite(sonar_ranges)], n,
-                                                              replace=False)]))
+    meta_path = os.path.join(args.out, 'meta.json')
     lower = np.array(args.lower, dtype=float)
     upper = np.array(args.upper, dtype=float)
-    camera = EvidenceGrid(lower, upper, res, prior)
-    sonar = EvidenceGrid.like(camera)
-    stride = geom.beam_stride(res, float(np.nanmedian(sonar_ranges)))
-    meta = {'poses': args.poses, 'align': poses.align.tolist(), 'prior': prior, 'resolution': res,
-            'sigma_d': sigma_d, 'mismatch': mismatch, 'stereo_max_range': stereo.max_range(),
-            'num_disparities': stereo.num_disparities, 'baseline': stereo.baseline,
-            'echo': echo.to_dict(), 'beam_stride': stride, 'keyframes': int(len(kf_times)),
-            'camera_frames': len(cam_idx), 'sonar_frames': len(fls_idx),
-            'calibration_frames': {'camera': len(calib_cam), 'sonar': len(calib_fls)}}
+    k_chunk, n_chunks = args.chunk
+    if k_chunk > 0:
+        # Later chunk: the calibration of chunk 0 is reused so every chunk scores with one model.
+        meta = json.load(open(meta_path))
+        prior, stride = meta['prior'], meta['beam_stride']
+        echo = sonar_ism.EchoModel(**meta['echo'])
+        stereo.sigma_d, stereo.sigma_lr, stereo.mismatch = meta['sigma_d'], meta['sigma_lr'], meta['mismatch']
+    else:
+        meta = calibrate_models(args, stereo, geom, gt, kf_times, kf_poses, dr, cam_idx, fls_idx,
+                                left_t, left_files, fls_files, right_of, motion)
+        prior, stride, echo = meta['prior'], meta['beam_stride'], sonar_ism.EchoModel(**meta['echo'])
+        meta.update({'align': poses.align.tolist(), 'keyframes': int(len(kf_times)),
+                     'camera_frames': len(cam_idx), 'sonar_frames': len(fls_idx), 'chunks_done': []})
     print(json.dumps(meta, indent=1), flush=True)
 
+    def grid(name):
+        path = os.path.join(args.out, name + '.npz')
+        return EvidenceGrid.load(path) if k_chunk > 0 and os.path.exists(path) else EvidenceGrid(lower, upper, res, prior)
+
+    camera, sonar = grid('camera'), grid('sonar')
     deployed = None
     if 'deployed' in args.channels:
+        if n_chunks > 1:
+            raise ValueError("the deployed SonarMapping3D octree cannot be resumed: run it in one chunk")
         from stonefish_slam.core.mapping_3d import SonarMapping3D
         deployed = SonarMapping3D(config=deployed_config(args.slam_yaml, args.method_yaml))
 
     # Sequential channels: the sonar arcs are shared out by the current posterior of the grid they
     # update (sonar_seq: its own; fused_seq: camera + sonar), so frames go in time order.
-    seq = {name: EvidenceGrid.like(camera) for name in ('sonar_seq', 'fused_seq') if name in args.channels}
+    seq = {name: grid(name) for name in ('sonar_seq', 'fused_seq') if name in args.channels}
     need_camera = 'camera' in args.channels or 'fused_seq' in seq
-    events = sorted([(left_t[i], 0, i) for i in cam_idx if need_camera] + [(fls_t[i], 1, i) for i in fls_idx])
+    events = sorted([(left_t[i], 0, i) for i in cam_idx if need_camera]
+                    + [(fls_t[i], 1, i) for i in fls_idx if args.channels & {'sonar', 'sonar_seq', 'fused_seq', 'deployed'}])
+    bounds = np.linspace(frame_times[0], frame_times[-1] + 1e-6, n_chunks + 1)
+    events = [e for e in events if bounds[k_chunk] <= e[0] < bounds[k_chunk + 1]
+              or (k_chunk == 0 and e[0] < bounds[0]) or (k_chunk == n_chunks - 1 and e[0] >= bounds[-1])]
     t0, done = time.time(), 0
     for _, is_sonar, i in events:
         if not is_sonar:
@@ -338,9 +334,53 @@ def build(args):
 
     np.save(os.path.join(args.out, 'trajectory.npy'),
             np.array([poses.at(t)[:3, 3] for t in kf_times]))
-    meta['seconds'] = time.time() - t_start
-    with open(os.path.join(args.out, 'meta.json'), 'w') as fh:
+    meta.setdefault('chunks_done', []).append([k_chunk, n_chunks, len(events), time.time() - t_start])
+    with open(meta_path, 'w') as fh:
         json.dump(meta, fh, indent=1)
+
+
+def calibrate_models(args, stereo, geom, gt, kf_times, kf_poses, dr, cam_idx, fls_idx,
+                     left_t, left_files, fls_files, right_of, motion):
+    """Noise and echo models and the prior, all fitted on a sample of the run's own frames.
+
+    Stereo: the left-right fit gives the mismatch model; the disparity noise is
+    refit from depth consistency with the next left frame, moved there by dead
+    reckoning (`StereoDepth.calibrate_temporal`). Sonar: the intensity mixture.
+    Prior: resolution / median first-surface range of both sensors.
+    """
+    res = args.resolution
+    calib_cam = [i for i in cam_idx[::max(1, len(cam_idx) // args.calibration_frames)] if i + 1 < len(left_t)]
+
+    def pair(i):
+        tr, fr = right_of(i)
+        return cv2.imread(left_files[i]), cv2.imread(fr), motion(left_t[i], tr)
+
+    pairs = [pair(i) for i in calib_cam]
+    _, mismatch = stereo.calibrate(pairs)
+    sigma_lr = stereo.sigma_lr
+    dr_src = PoseSource('dr', gt, kf_times, kf_poses, dr, *sensor_attitude_depth(args.data, args.pressure_reference))
+    T_bl = stereo.T_base_left
+    seqs = [(p, pair(i + 1), np.linalg.inv(dr_src._raw(left_t[i]) @ T_bl) @ dr_src._raw(left_t[i + 1]) @ T_bl)
+            for p, i in zip(pairs, calib_cam)]
+    sigma_d, temporal_mismatch = stereo.calibrate_temporal(seqs)
+    calib_fls = fls_idx[::max(1, len(fls_idx) // args.calibration_frames)]
+    hist = np.zeros(sonar_ism.LEVELS)
+    images = [cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE) for i in calib_fls]
+    for im in images:
+        hist += np.bincount(im.ravel(), minlength=sonar_ism.LEVELS)
+    echo = sonar_ism.EchoModel.fit(hist)
+    sonar_ranges = np.concatenate([sonar_ism.first_return_ranges(im, echo, geom) for im in images])
+    sonar_ranges = sonar_ranges[np.isfinite(sonar_ranges)]
+    cam_ranges = np.concatenate([stereo.measure(*p)['ranges'] for p in pairs[:10]])
+    rng = np.random.RandomState(0)
+    n = min(len(cam_ranges), len(sonar_ranges))
+    prior = prior_from_ranges(res, np.concatenate([rng.choice(cam_ranges, n, replace=False),
+                                                   rng.choice(sonar_ranges, n, replace=False)]))
+    return {'poses': args.poses, 'prior': prior, 'resolution': res, 'sigma_d': sigma_d, 'sigma_lr': sigma_lr,
+            'mismatch': mismatch, 'temporal_mismatch': temporal_mismatch, 'stereo_max_range': stereo.max_range(),
+            'num_disparities': stereo.num_disparities, 'baseline': stereo.baseline, 'echo': echo.to_dict(),
+            'beam_stride': geom.beam_stride(res, float(np.median(sonar_ranges))),
+            'calibration_frames': {'camera': len(calib_cam), 'sonar': len(calib_fls)}}
 
 
 def deployed_config(slam_yaml, method_yaml):
@@ -379,6 +419,9 @@ def evaluate(args):
             g['fused'] = fuse(g['camera'], g['sonar'])
         grids[kind] = g
         maps[kind] = {name: grid.occupied() for name, grid in g.items()}
+        if args.ml_decision:
+            # Sensitivity: occupied when the observations favour it (Bayes factor > 1), prior ignored.
+            maps[kind].update({name + '_ml': grid.observed() & (grid.evidence > 0) for name, grid in g.items()})
         dep = os.path.join(folder, 'deployed_points.npy')
         if os.path.exists(dep):
             any_grid = next(iter(g.values()))
@@ -423,6 +466,7 @@ def evaluate(args):
                 'M1a': m1a_mean, 'M1a_objects': m1a.tolist(),
                 'M1b': m1b_mean, 'M1b_objects': m1b.tolist(), 'M1b_est_volume': est_b.tolist(),
                 'T1': compare_maps(in_region(pts), ref_pts, res, taus),
+                'T1_vol': ref.volumetric_scores(in_region(pts), ref_pts, gt_top, key_min[:2], res, taus),
                 '2D_structure': ref.mask_scores((stand > args.min_height) & region, labels > 0),
                 '2D_height_rmse': float(np.sqrt(np.mean((top[both] - gt_top[both]) ** 2))) if both.any() else None,
                 '2D_coverage': float(both.sum() / region.sum()),
@@ -505,6 +549,9 @@ def main(argv=None):
     b.add_argument('--upper', type=float, nargs=3, default=(45.0, 45.0, 13.0))
     b.add_argument('--calibration-frames', type=int, default=60)
     b.add_argument('--max-frames', type=int, default=0, help='0 = all selected frames; >0 = even subset')
+    b.add_argument('--chunk', type=int, nargs=2, default=(0, 1), metavar=('K', 'N'),
+                   help='process the K-th of N equal time spans; K > 0 resumes the grids and calibration '
+                        'that chunk K-1 left in --out (one heavy-lock slot per chunk)')
     b.add_argument('--pressure-reference', choices=('gauge', 'absolute'), default='gauge',
                    help='gauge: Stonefish FluidPressure (0 at the surface); absolute: subtract one atmosphere')
     b.add_argument('--out', required=True)
@@ -521,6 +568,8 @@ def main(argv=None):
     e.add_argument('--sample-density', type=float, default=100.0)
     e.add_argument('--taus', type=float, nargs='+', default=(0.3, 0.6, 1.0))
     e.add_argument('--figures', action='store_true')
+    e.add_argument('--ml-decision', action='store_true',
+                   help='also score each evidence grid with the maximum-likelihood decision (evidence > 0)')
     e.add_argument('--out', required=True)
     args = p.parse_args(argv)
     if args.cmd == 'build':
