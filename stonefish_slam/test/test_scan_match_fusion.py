@@ -85,6 +85,52 @@ def test_add_odometry_factor_without_value_insert(load_factor_graph):
     assert fg.graph.at(2).error(v) == pytest.approx(0.5, rel=1e-6)
 
 
+def _isam2_one_update(start):
+    """Prior X0, then X1 with a navigation factor (heading 0) and a Cauchy ICP factor that
+    is 20 sigma off in heading, both inserted in ONE ISAM2 update from `start`."""
+    isam = gtsam.ISAM2(gtsam.ISAM2Params())
+    g = gtsam.NonlinearFactorGraph()
+    v = gtsam.Values()
+    g.add(gtsam.PriorFactorPose2(0, gtsam.Pose2(), gtsam.noiseModel.Isotropic.Sigma(3, 1e-6)))
+    v.insert(0, gtsam.Pose2())
+    z_nav, z_icp = gtsam.Pose2(1.0, 0.0, 0.0), gtsam.Pose2(1.0, 0.0, 0.2)
+    g.add(gtsam.BetweenFactorPose2(0, 1, z_nav, gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, 0.005]))))
+    icp_model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(2.3849),
+                                               gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, 0.01])))
+    g.add(gtsam.BetweenFactorPose2(0, 1, z_icp, icp_model))
+    v.insert(1, z_nav if start == 'nav' else z_icp)
+    isam.update(g, v)
+    return isam.calculateEstimate().atPose2(1).theta()
+
+
+def test_isam2_robust_kernel_acts_only_from_the_navigation_start():
+    # weights 1/0.005^2 = 40000 (nav) and 1/0.01^2 = 10000 (icp)
+    from_icp = _isam2_one_update('icp')
+    assert from_icp == pytest.approx(10000 * 0.2 / 50000, abs=2e-3)      # kernel never acted
+    from_nav = _isam2_one_update('nav')
+    w = 2.3849 ** 2 / (2.3849 ** 2 + 20.0 ** 2)                        # Cauchy weight at 20 sigma
+    assert from_nav == pytest.approx(w * 10000 * 0.2 / (40000 + w * 10000), abs=2e-4)
+    assert from_nav < 0.1 * from_icp
+
+
+def test_fused_keyframe_starts_at_the_navigation_prediction():
+    """slam.py wiring: with ssm.fuse_odometry the new pose is inserted by the odometry
+    factor (navigation prediction); only the switch path inserts target * ICP."""
+    import ast
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[2] / 'stonefish_slam' / 'core' / 'slam.py'
+    fn = next(n for n in ast.walk(ast.parse(src.read_text()))
+              if isinstance(n, ast.FunctionDef) and n.name == 'add_sequential_scan_matching')
+    branch = next(n for n in ast.walk(fn) if isinstance(n, ast.If) and ast.unparse(n.test) == 'self.ssm_fuse_odometry')
+    calls = [ast.unparse(c) for c in ast.walk(ast.Module(body=branch.body, type_ignores=[]))
+             if isinstance(c, ast.Call)]
+    assert any('add_odometry_factor' in c and 'insert_value=True' in c for c in calls)
+    assert not any('values.insert' in c for c in calls)
+    other = [ast.unparse(c) for c in ast.walk(ast.Module(body=branch.orelse, type_ignores=[]))
+             if isinstance(c, ast.Call)]
+    assert any('values.insert' in c and 'estimated_transform' in c for c in other)
+
+
 def test_outlier_params_from_icp_yaml(smc, tmp_path):
     p = tmp_path / "icp.yaml"
     p.write_text("outlierFilters:\n  - MaxDistOutlierFilter:\n      maxDist: 1.5\n"

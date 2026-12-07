@@ -2187,17 +2187,23 @@ class SLAMNode(Node):
                 robust_c=self.ssm_icp_robust_c if self.ssm_icp_robust_c > 0.0 else None,
             )
 
-            # Add initial guess for new pose
-            target_pose = self.fg.keyframes[ret2.target_key].pose
-            self.fg.values.insert(
-                X(ret2.source_key), target_pose.compose(ret2.estimated_transform)
-            )
             ret2.inserted = True
-            # Navigation measured the same increment: with fusion on it enters as
-            # a second factor on the same pair, so the solution weighs the two by
-            # their covariances instead of discarding navigation.
             if self.ssm_fuse_odometry:
-                self.fg.add_odometry_factor(keyframe, odom_model, insert_value=False)
+                # Navigation measured the same increment: it enters as a second
+                # factor on the same pair, so the solution weighs the two by their
+                # covariances instead of discarding navigation. The new pose starts
+                # at the navigation prediction (keyframe.pose): ISAM2 linearizes
+                # there and evaluates the ICP factor's robust kernel there. Starting
+                # at the ICP result would put that factor's residual at zero, and a
+                # wrong registration would keep full weight (ISAM2 relinearizes
+                # only every relinearizeSkip updates).
+                self.fg.add_odometry_factor(keyframe, odom_model, insert_value=True)
+            else:
+                # Add initial guess for new pose
+                target_pose = self.fg.keyframes[ret2.target_key].pose
+                self.fg.values.insert(
+                    X(ret2.source_key), target_pose.compose(ret2.estimated_transform)
+                )
         else:
             # Fall back to odometry
             self.instr['odom_factor_fallback'] += 1   # I3
