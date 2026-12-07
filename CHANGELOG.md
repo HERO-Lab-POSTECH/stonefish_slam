@@ -35,6 +35,10 @@ All notable changes to this project will be documented in this file.
   - `stonefish_slam/eval/noise_calibration.py` — 융합 잡음 모형의 값을 기록에서 정한다: 기준 궤적이
     있으면 항법 랜덤워크 밀도 q 와 median NEES 배율, 없으면 혁신(항법 증분 − ICP 증분)의 median NIS
     일관성으로 ICP 배율(`python3 -m stonefish_slam.eval.noise_calibration`). 수조 · 실해역 재보정 경로
+  - `odom_heading_sigma`(기본 0 = 끔) — 항법이 **절대 방위**(AHRS · INS)를 줄 때 키프레임마다 방위 단항
+    인자를 넣고 항법 증분은 위치만 묶는다. 절대 방위의 오차는 묶인 백색이라 두 키프레임 차의 분산이
+    간격과 무관한 2σ² 인데, 증분(랜덤워크)으로 넣으면 치우친 ICP 가 방위를 끌고 간다(시험: 120 키프레임,
+    ICP 치우침 0.3°/키프레임에서 증분 모형 27° 대 단항 0.3°)
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다

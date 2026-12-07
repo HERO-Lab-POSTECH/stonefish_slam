@@ -247,3 +247,66 @@ def test_icp_factor_robust_c_wraps_cauchy(load_factor_graph):
 def test_random_walk_covariance(smc):
     cov = smc.random_walk_covariance([0.02, 0.02, 0.001], 4.0)
     assert np.allclose(np.diag(cov), [0.02 ** 2 * 4, 0.02 ** 2 * 4, 0.001 ** 2 * 4])
+
+
+def test_position_only_precisions(smc):
+    p = smc.position_only_precisions(np.diag([0.04, 0.01, 1e-4]))
+    assert p == pytest.approx([25.0, 100.0, 0.0])
+
+
+def test_add_heading_factor_constrains_heading_only(load_factor_graph):
+    fg_mod = load_factor_graph
+    fg = fg_mod.FactorGraph()
+    diag = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, 0.01]))
+    fg.set_noise_models(prior_model=diag, odom_model=diag, icp_odom_model=diag)
+    kf0 = fg_mod.Keyframe(True, None, gtsam.Pose3())
+    fg.add_prior_factor(kf0)
+    fg.keyframes.append(kf0)
+    kf1 = fg_mod.Keyframe(True, None, gtsam.Pose3(gtsam.Rot3.Yaw(0.1), gtsam.Point3(1.0, 0.0, 0.0)))
+    position_only = gtsam.noiseModel.Diagonal.Precisions(np.array([100.0, 100.0, 0.0]))
+    fg.add_odometry_factor(kf1, position_only, insert_value=True)
+    fg.add_heading_factor(kf1, 0.01)
+    sol = gtsam.LevenbergMarquardtOptimizer(fg.graph, fg.values).optimize().atPose2(fg_mod.X(1))
+    assert (sol.x(), sol.theta()) == pytest.approx((1.0, 0.1), abs=1e-6)
+    heading = fg.graph.at(fg.graph.size() - 1)
+    v = gtsam.Values()
+    v.insert(fg_mod.X(1), gtsam.Pose2(5.0, -3.0, 0.1 + 0.01))       # one sigma off, position anywhere
+    assert heading.error(v) == pytest.approx(0.5, rel=1e-6)
+
+
+def _heading_chain(unary, n=120, sigma=np.radians(0.25), icp_bias=np.radians(0.3),
+                   icp_sigma=np.radians(0.2), seed=7):
+    """Straight run, true heading 0. The navigation heading is ABSOLUTE with white noise sigma;
+    each pair also has a scan match whose heading is biased. Returns the solved headings."""
+    rng = np.random.default_rng(seed)
+    h = rng.normal(0.0, sigma, n + 1)                       # absolute heading measurements
+    g = gtsam.NonlinearFactorGraph()
+    v = gtsam.Values()
+    g.add(gtsam.PriorFactorPose2(0, gtsam.Pose2(0, 0, h[0]), gtsam.noiseModel.Isotropic.Sigma(3, 1e-6)))
+    v.insert(0, gtsam.Pose2(0, 0, h[0]))
+    icp = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.05, 0.05, icp_sigma]))
+    for k in range(1, n + 1):
+        z_nav = gtsam.Pose2(np.cos(h[k - 1]), -np.sin(h[k - 1]), h[k] - h[k - 1])  # exact 1 m forward, seen with heading h
+        if unary:
+            g.add(gtsam.BetweenFactorPose2(k - 1, k, z_nav, gtsam.noiseModel.Diagonal.Precisions(
+                np.array([1e4, 1e4, 0.0]))))
+            g.add(gtsam.PriorFactorPose2(k, gtsam.Pose2(0, 0, h[k]), gtsam.noiseModel.Diagonal.Precisions(
+                np.array([0.0, 0.0, 1.0 / sigma ** 2]))))
+        else:                                               # random-walk view: increment sigma sqrt(2) sigma
+            g.add(gtsam.BetweenFactorPose2(k - 1, k, z_nav, gtsam.noiseModel.Diagonal.Sigmas(
+                np.array([0.01, 0.01, np.sqrt(2.0) * sigma]))))
+        g.add(gtsam.BetweenFactorPose2(k - 1, k, gtsam.Pose2(1.0, 0.0, icp_bias), icp))
+        v.insert(k, gtsam.Pose2(float(k), 0.0, h[k]))
+    sol = gtsam.LevenbergMarquardtOptimizer(g, v).optimize()
+    return np.array([sol.atPose2(k).theta() for k in range(n + 1)])
+
+
+def test_unary_heading_keeps_heading_error_bounded_under_biased_scan_matching():
+    """With the heading as an increment (random walk) a biased scan matcher walks the heading
+    away; with the same measurements as unary factors the heading error stays at the sensor's
+    level. Expected sizes from the generator: increment view drifts about
+    n * bias * w_icp / (w_icp + w_nav) = 120 * 0.3 deg * 25 / (25 + 8) = 27 deg."""
+    drift = np.degrees(np.abs(_heading_chain(unary=False)).max())
+    bounded = np.degrees(np.abs(_heading_chain(unary=True)).max())
+    assert drift > 10.0
+    assert bounded < 1.0

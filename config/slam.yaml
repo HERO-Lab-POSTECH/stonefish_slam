@@ -114,6 +114,11 @@
     #                (profiles must say where their numbers come from). core/scan_match_covariance.py
     odom_covariance: 'fixed'
     odom_noise_density: [0.0, 0.0, 0.0]
+    # Absolute heading of the navigation (AHRS / INS heading accuracy, rad 1 sigma). 0 = off.
+    # > 0 (needs random_walk): every keyframe gets a unary heading factor at the navigation
+    # heading and the increment above carries position only — an absolute heading has a
+    # bounded white error, so its keyframe-to-keyframe difference does not grow with time.
+    odom_heading_sigma: 0.0
     slam_loop_along_sigma_scale: 1.0    # 루프 인자 공분산의 전진축 표준편차 배율. 1.0 = off
     slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure (NSSM) factors only
     point_downsample_resolution: 0.5    # voxel leaf size (m) for ICP / publishing

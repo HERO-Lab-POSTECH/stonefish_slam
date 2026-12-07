@@ -151,6 +151,14 @@ class FactorGraph:
         if insert_value:
             self.values.insert(X(self.current_key), keyframe.pose)
 
+    def add_heading_factor(self, keyframe: Keyframe, sigma: float) -> None:
+        """Unary factor on the heading of the newest keyframe at the navigation's absolute
+        heading (keyframe.dr_pose), standard deviation `sigma` rad; position left free
+        (zero precision on x and y)."""
+        model = gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
+        self.graph.add(gtsam.PriorFactorPose2(
+            X(self.current_key), gtsam.Pose2(0.0, 0.0, keyframe.dr_pose.theta()), model))
+
     def add_icp_factor(
         self,
         source_key: int,
