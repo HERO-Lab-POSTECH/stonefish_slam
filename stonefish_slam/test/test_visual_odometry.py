@@ -90,6 +90,74 @@ def test_stereo_pnp_recovers_motion_with_consistent_covariance(load_module):
         assert 2.0 < np.mean(nees) < nees_hi, (sigma, np.mean(nees))
 
 
+def test_right_from_left_moves_the_right_camera_with_the_body(load_module):
+    """1 m/s forward for 0.1 s: body x is (0, -0.5, 0.866) in the 30-deg-down optical frame."""
+    m = _vo(load_module)
+    Tl = m.se3(m.rpy_matrix(*LEFT[1]), np.array(LEFT[0]))
+    Tr = m.se3(m.rpy_matrix(*RIGHT[1]), np.array(RIGHT[0]))
+    T0 = m.right_from_left(Tl, Tr, m.twist_motion((0, 0, 0), (0, 0, 0), 0.1))
+    np.testing.assert_allclose(T0[:3, 3], (-0.12, 0, 0), atol=1e-3)
+    T1 = m.right_from_left(Tl, Tr, m.twist_motion((1.0, 0, 0), (0, 0, 0), 0.1))
+    np.testing.assert_allclose(T1[:3, 3], -np.array([0.12, -0.05, 0.0866]), atol=2e-3)
+
+
+def test_desynchronised_stereo_is_compensated(load_module):
+    """Right image 32 ms before the left while the body moves and turns: with the
+    right camera's pose at its own stamp the BA is unbiased again (NEES near 3)."""
+    m = _vo(load_module)
+    T_bc = m.se3(m.rpy_matrix(*LEFT[1]), np.array(LEFT[0]))
+    Tr_b = m.se3(m.rpy_matrix(*RIGHT[1]), np.array(RIGHT[0]))
+    T_rl = m.right_from_left(T_bc, Tr_b, m.twist_motion((0.5, 0.15, 0.05), (0.0, 0.0, 0.15), -0.032))
+    rng = np.random.default_rng(3)
+    truth = np.array([0.7, 0.05, np.radians(4.0)])
+    T_cam = _cam_transform(m, _body_T(*truth), T_bc)
+    nees = {False: [], True: []}
+    for _ in range(60):
+        P = _scene(rng)
+        ul, _ = _project(P)
+        ur, zr = _project(P, T_rl)
+        ub, zb = _project(P, T_cam)
+        ok = (ub[:, 0] > 0) & (ub[:, 0] < 640) & (ub[:, 1] > 0) & (ub[:, 1] < 480) & (zb > 0) & (zr > 0)
+        ul, ur, ub = (a[ok] + rng.normal(0, 0.5, a[ok].shape) for a in (ul, ur, ub))
+        for comp in (False, True):
+            keep, s = m.stereo_rows(ul, ur, K, T_rl if comp else None)
+            res = m.stereo_pair_motion(ul[keep], ur[keep], ub[keep], K, 0.12, s, T_bc,
+                                       T_rl if comp else None)
+            assert res['ok']
+            e = res['xyyaw'] - truth
+            nees[comp].append(e @ np.linalg.solve(res['cov'], e))
+    assert 2.0 < np.mean(nees[True]) < 4.5, np.mean(nees[True])
+    assert np.mean(nees[False]) > 3 * np.mean(nees[True]), np.mean(nees[False])
+
+
+def test_octave_scaled_noise_keeps_the_covariance_consistent(load_module):
+    """Each view's feature at its own pyramid octave 0-3, noise 0.5 px * 1.2**octave:
+    with those scales passed, the measured base noise and NEES are right again."""
+    m = _vo(load_module)
+    T_bc = m.se3(m.rpy_matrix(*LEFT[1]), np.array(LEFT[0]))
+    rng = np.random.default_rng(4)
+    truth = np.array([0.7, 0.05, np.radians(4.0)])
+    T_cam = _cam_transform(m, _body_T(*truth), T_bc)
+    nees, sig = [], []
+    for _ in range(60):
+        P = _scene(rng)
+        ul, _ = _project(P)
+        ur, _ = _project(P, m.se3(np.eye(3), np.array([-0.12, 0, 0])))
+        ub, zb = _project(P, T_cam)
+        ok = (ub[:, 0] > 0) & (ub[:, 0] < 640) & (ub[:, 1] > 0) & (ub[:, 1] < 480) & (zb > 0)
+        sc = [1.2 ** rng.integers(0, 4, ok.sum()) for _ in range(3)]
+        ul, ur, ub = (a[ok] + rng.normal(0, 0.5, a[ok].shape) * s[:, None] for a, s in zip((ul, ur, ub), sc))
+        keep, s = m.stereo_rows(ul, ur, sl=sc[0], sr=sc[1])
+        res = m.stereo_pair_motion(ul[keep], ur[keep], ub[keep], K, 0.12, s, T_bc, None,
+                                   tuple(x[keep] for x in sc))
+        assert res['ok']
+        e = res['xyyaw'] - truth
+        nees.append(e @ np.linalg.solve(res['cov'], e))
+        sig.append(s)
+    assert np.mean(sig) == pytest.approx(0.5, rel=0.15)
+    assert 2.0 < np.mean(nees) < 4.5, np.mean(nees)
+
+
 def test_measured_pixel_noise_tracks_the_true_noise(load_module):
     m = _vo(load_module)
     rng = np.random.default_rng(1)
