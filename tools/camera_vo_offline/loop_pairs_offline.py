@@ -84,6 +84,7 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--tau', type=float, default=-0.05)
     ap.add_argument('--cov-scale', type=float, default=16.6)
+    ap.add_argument('--no-desync', action='store_true')
     a = ap.parse_args()
     db = Db3(a.db3)
     register(db, a.msg_dir)
@@ -118,7 +119,8 @@ def main():
             entries[t_kf] = None
             continue
         tr = stamp_s(mr.header)
-        T_rl = vom.right_from_left(rig.T_bc[0], rig.T_bc[1], motion(tl, tr))
+        # --no-desync (diagnosis only): treat the pair as simultaneous, the static rig
+        T_rl = vom.right_from_left(rig.T_bc[0], rig.T_bc[1], np.eye(4) if a.no_desync else motion(tl, tr))
         f = vo.stereo_frame(image_array(ml), image_array(mr), T_rl)
         entries[t_kf] = None if f is None else dict(frame=f, D=pose2(motion(t_kf, tl + a.tau)), t_img=tl)
     out = []
