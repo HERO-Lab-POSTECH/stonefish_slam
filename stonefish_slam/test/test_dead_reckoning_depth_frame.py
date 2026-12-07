@@ -100,7 +100,11 @@ def test_dead_reckoning_output_consumer_is_only_the_slam_input():
         for p in sources
         if "/dead_reck/" in p.read_text()
     )
-    assert referencing == ["config/slam.yaml", "launch/slam.launch.py"], (
+    # eval/nav_bias.py: offline evaluation, reads the recorded topic from a bag and changes only
+    # x, y, yaw in the recorded plane (depth copied) -- frame checked by
+    # test/test_eval_nav_bias.py::test_biased_course_follows_the_biased_heading
+    assert referencing == ["config/slam.yaml", "launch/slam.launch.py",
+                           "stonefish_slam/eval/nav_bias.py"], (
         f"{referencing} reference the dead-reckoning topics; re-examine the "
         "NED convention recorded in this module's docstring for any new consumer"
     )

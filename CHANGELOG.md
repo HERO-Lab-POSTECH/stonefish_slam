@@ -39,6 +39,23 @@ All notable changes to this project will be documented in this file.
     인자를 넣고 항법 증분은 위치만 묶는다. 절대 방위의 오차는 묶인 백색이라 두 키프레임 차의 분산이
     간격과 무관한 2σ² 인데, 증분(랜덤워크)으로 넣으면 치우친 ICP 가 방위를 끌고 간다(시험: 120 키프레임,
     ICP 치우침 0.3°/키프레임에서 증분 모형 27° 대 단항 0.3°)
+  - `stonefish_slam/eval/nav_bias.py` — 평가 조건: 기록된 추측항법 궤적에 실기 규격의 계통 오차(DVL 축척
+    0.2 % · 방위 0.25° · 방위 표류 0.5°/h)를 오프라인으로 넣는다. Stonefish 잡음은 백색뿐이라 시뮬 추측항법이
+    실기보다 덜 표류하기 때문이다. 방위 0.25° 는 일정 편향(`constant`)과 방위에 따른 한 주기 지자기
+    편차(`deviation`) 두 모드로 나눈다. 일정 편향은 추측항법이 시작 방위를 0 으로 두고 평가가 첫 자세를
+    맞추므로 지표에서 정확히 지워진다 — `constant` 는 사실상 축척 · 표류만 보고, 남는 방위 오차는 편차다
+    (왕복 경로에서 다리마다 부호가 바뀌어 경로 길이에 비례해 쌓인다). 실현값은 시드로 고정해 갈래마다 같은
+    오차로 그래프를 다시 푼다(`python3 -m stonefish_slam.eval.nav_bias BAG --mode deviation --out-dir D`).
+    추정기에는 들어가지 않는다
+  - **추측항법 → SLAM 공분산 배선 (동작 변경, 융합 경로)** — `core/nav_covariance.py`: 추측항법이 걸음마다
+    수평 위치 공분산을 표준 선형 전파로 쌓는다. DVL 표본이 유효하면 그 속도 공분산(메시지가 주면 그 값,
+    0 이면 규격 `dvl_velocity_spec`), 유효하지 않으면(메시지 공분산 −1 · 비유한 · 범위 초과 — 노드는 마지막
+    유효 속도를 유지) 거의 등속 모형(Bar-Shalom 외 2001, 6 장)으로 속도 오차가 랜덤워크
+    (`dvl_hold_acceleration_density`)로 자라고, 절대 방위 백색 오차(`imu_heading_sigma`)가 걸음 변위를 옆으로
+    돌린다. `/dead_reck/odom` 의 pose.covariance(x · y, yaw)로 내고, slam 융합 경로는 키프레임 증분의 위치
+    공분산을 P(t_j) − P(t_i) 를 앞 키프레임 좌표로 돌린 값으로 쓴다 — 보고가 없으면(`/lig_nav`) q 랜덤워크.
+    DVL 이 끊기면 그래프가 항법을 덜 믿게 된다. 유지 밀도는 정답 없이 기록에서 정한다
+    (`eval.noise_calibration.velocity_hold_density`), DVL 끊김 시험 조건 `eval.nav_bias.apply_dvl_outage`
 
 - **카메라 상대 운동 요인** (`core/visual_odometry.py` · `core/camera_vo_input.py`, `camera_vo.enable` 기본 끔, `feat/camera-vo-factor`, 2026-12-08) — 키프레임 쌍마다 카메라 몸체 Pose2 증분 + 추정 공분산(x `cov_scale`)을 Cauchy(2.3849) BetweenFactorPose2 로 넣는다. 실행 경로에 GT · 장면 모델 없음(영상 · CameraInfo · 장착값 · 추측항법 자세만). 스테레오: ORB 상호 최근접 짝, 옥타브별 잡음(ORB-SLAM 의 층별 정보) · 좌우 행 잔차로 잰 잡음, 역깊이 점, RANSAC EPnP 초기값, 두 시점 스테레오 번들 조정(LM, Schur 소거), 공분산 s^2 sigma^2 S^-1. 좌우 영상 시각이 다르면(보관 시뮬 bag: 우 영상이 32 ms 먼저) 그 사이 몸체 이동을 추측항법으로 넣는다. 영상 시각 ↔ 키프레임 시각은 추측항법으로 옮긴다. 단안: MAGSAC++ 기본행렬 → yaw 만. 보관 스테레오 bag 오프라인(V4, GT 는 평가에만, `tools/camera_vo_offline`): 1.5 s 쌍 290 개 중 192 개 성공, 병진 오차 중앙 6 cm(이동 0.73 m), yaw 0.15°, 축척 1.000, 시차는 메시 광선 대비 편향 0.02 px. NEES 중앙 10(기대 2.4) — 공분산이 아직 약 4 배 낙관적이라 `cov_scale` 을 추측항법 대비 혁신으로 정답 없이 맞춘다. 영상 시각은 GT 대비 약 −75 ms 늦게 찍힌다(`time_offset`)
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
