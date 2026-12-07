@@ -100,6 +100,14 @@ install(PROGRAMS
   RENAME slam_node
 )
 
+# Camera images -> class-probability maps for camera_class (PLAN 단계 E).
+# OPT-IN: slam_node only reads its output when camera_class.enable is true.
+install(PROGRAMS
+  stonefish_slam/nodes/camera_semantic_node.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME camera_semantic_node
+)
+
 install(PROGRAMS
   stonefish_slam/nodes/mapping_3d_standalone_node.py
   DESTINATION lib/${PROJECT_NAME}
