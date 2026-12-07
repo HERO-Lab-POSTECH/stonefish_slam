@@ -35,7 +35,11 @@ All notable changes to this project will be documented in this file.
     센서 모형 통일 때 다룬다(`P4_FLAGS.md`)
   - launch 인자 `mapping_pose_source`·`map_fusion_2d`·`effective_range`(빈 값 = yaml)
   - `config/v2_7_scenario_overrides.yaml`(real_bag 프로파일 위에 얹는 v2.7 차분),
-    `scripts/run_v2_7_scenario.sh`(하드코딩 경로 → `SCENARIO_DIR`/`KAIST_BAG`·`LIG_BAG`·`WS_SETUP`),
+    `scripts/run_v2_7_scenario.sh`(하드코딩 경로 → `SCENARIO_DIR`/`KAIST_BAG`·`LIG_BAG`·`WS_SETUP`.
+    작업마다 프로세스 그룹으로 띄워 끝날 때 노드를 남기지 않고, 입력 경로·노드 기동·재생 rc 를
+    확인해 실패면 0 이 아닌 값으로 끝난다. 재생 구간은 bag 시각 `START_OFFSET`..`END_OFFSET`,
+    기록은 sqlite3 기본, 비워 둔 launch 인자 환경변수는 yaml 값을 따른다. 합성 v2.7 꼴 bag 으로만
+    끝까지 돌려 봤다),
     `scripts/analyze_tilt_icp_error.py`(docstring 을 main 투영에 맞게 정정)
 
   **들이지 않은 것.** `sonar.slant_correction: floor` — 피처 점군에서는 main 의 기본
