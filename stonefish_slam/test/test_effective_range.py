@@ -15,7 +15,14 @@ recorded in P4_FLAGS.md and left to the sensor-model unification.
 
 utils/sonar.py is numpy-only (load_module). FeatureExtraction is driven end to end
 with its CFAR detector replaced by `img > 0`, so the crop is visible in the peaks.
+
+The SLAM node's own two pieces — `_apply_effective_range` (shrinks sonar.num_bins /
+sonar.range_max with set_parameters) and the crop in `slam_callback_integrated` — are
+run from slam.py's source: slam.py cannot be imported without rclpy, so the method
+and the callback's `if` block are lifted out of its AST and executed against a fake
+node, which is the real code and not a copy of it.
 """
+import ast
 import sys
 import types
 from pathlib import Path
@@ -137,3 +144,125 @@ def test_targets_in_the_cut_band_disappear(extractor):
     fe, _ = extractor(polar, effective=30.0)
     points, peak_locs = fe.extract_features_with_pixels(object())
     assert len(points) == 0 and len(peak_locs) == 0
+
+
+# --- the SLAM node's side: geometry shrink and the callback crop ---------------------
+
+class _FakeNode:
+    """What `_apply_effective_range` touches of a rclpy Node."""
+
+    def __init__(self, effective, accept=True):
+        self.params = {'sonar.effective_range_max': effective, 'sonar.range_min': RMIN,
+                       'sonar.range_max': RMAX, 'sonar.num_bins': NBINS}
+        self.accept, self.set_calls, self.warnings, self.infos = accept, [], [], []
+
+    def get_parameter(self, name):
+        return types.SimpleNamespace(value=self.params[name])
+
+    def set_parameters(self, parameters):
+        self.set_calls.append({p.name: p.value for p in parameters})
+        if self.accept:
+            self.params.update(self.set_calls[-1])
+        return [types.SimpleNamespace(successful=self.accept, reason="rejected") for _ in parameters]
+
+    def get_logger(self):
+        return types.SimpleNamespace(warn=self.warnings.append, info=self.infos.append)
+
+
+def _slam_source():
+    path = REPO_ROOT / "stonefish_slam/core/slam.py"
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def _lift(tree, function_name, namespace):
+    """Execute a function of slam.py (its real source) in `namespace`; return it."""
+    node = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == function_name)
+    module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
+    exec(compile(module, "slam.py", "exec"), namespace)
+    return namespace[function_name]
+
+
+@pytest.fixture
+def apply_effective_range(sonar):
+    parameter = lambda name, value=None: types.SimpleNamespace(name=name, value=value)  # noqa: E731
+    return _lift(_slam_source(), "_apply_effective_range", {
+        "effective_range_geometry": sonar.effective_range_geometry, "Parameter": parameter})
+
+
+def test_node_shrinks_the_declared_geometry_to_what_the_crop_will_leave(sonar, apply_effective_range):
+    node = _FakeNode(30.0)
+    kept_rows = apply_effective_range(node)
+    new_bins, new_rmax, crop = sonar.effective_range_geometry(RMIN, RMAX, NBINS, 30.0)
+    assert kept_rows == new_bins == NBINS - crop
+    assert node.set_calls == [{'sonar.num_bins': new_bins, 'sonar.range_max': new_rmax}]
+    assert node.params['sonar.num_bins'] == kept_rows, \
+        "the mappers read num_bins: it must equal the rows the callback leaves"
+    assert node.params['sonar.range_min'] == RMIN and not node.warnings
+
+
+@pytest.mark.parametrize("effective", [0.0, RMAX, RMAX + 5.0, 0.3])
+def test_node_leaves_the_geometry_alone_when_the_limit_is_off_or_out_of_range(apply_effective_range,
+                                                                           effective):
+    node = _FakeNode(effective)
+    assert apply_effective_range(node) is None
+    assert node.set_calls == [], "the parameters must stay as declared"
+    assert bool(node.warnings) == bool(effective), "a non-zero limit that was ignored must say so"
+
+
+def test_node_refuses_to_run_when_the_geometry_update_is_rejected(apply_effective_range):
+    """set_parameters reports a rejection instead of raising; going on would crop blind."""
+    with pytest.raises(RuntimeError, match="sonar geometry not updated"):
+        apply_effective_range(_FakeNode(30.0, accept=False))
+
+
+def _crop_block():
+    """The callback's own `if self.sonar_crop_num_bins is not None:` block, as a runnable module."""
+    callback = next(n for n in ast.walk(_slam_source())
+                    if isinstance(n, ast.FunctionDef) and n.name == "slam_callback_integrated")
+    block = next(n for n in callback.body if isinstance(n, ast.If)
+                 and "sonar_crop_num_bins" in ast.dump(n.test))
+    return compile(ast.fix_missing_locations(ast.Module(body=[block], type_ignores=[])),
+                   "slam.py", "exec")
+
+
+def _run_crop(sonar, crop_num_bins, sonar_image, polar_sonar):
+    ns = {"self": types.SimpleNamespace(sonar_crop_num_bins=crop_num_bins),
+          "crop_far_rows": sonar.crop_far_rows, "sonar_image": sonar_image, "polar_sonar": polar_sonar}
+    exec(_crop_block(), ns)
+    return ns["sonar_image"], ns["polar_sonar"]
+
+
+def test_callback_crops_both_images_to_the_rows_the_node_declared(sonar, apply_effective_range):
+    node = _FakeNode(30.0)
+    kept = apply_effective_range(node)
+    rows = np.repeat(np.arange(NBINS, dtype=np.uint8)[:, None], 8, axis=1)    # row r holds r % 256
+    image, polar = _run_crop(sonar, kept, rows.copy(), rows.copy())
+    for out in (image, polar):
+        assert out.shape == (node.params['sonar.num_bins'], 8)
+        assert np.array_equal(out, rows[NBINS - kept:]), "the NEAR rows are the last ones"
+
+
+def test_callback_copies_the_mapping_image(sonar):
+    """Keyframes keep `sonar_image`: a view would pin the whole decoded buffer for their life."""
+    big = np.zeros((NBINS, 8), np.uint8)
+    image, _ = _run_crop(sonar, 400, big, big)
+    assert image.shape[0] == 400 and not np.shares_memory(image, big)
+
+
+def test_callback_does_nothing_when_the_limit_is_off(sonar):
+    img = np.zeros((NBINS, 8), np.uint8)
+    image, polar = _run_crop(sonar, None, img, None)
+    assert image is img and polar is None
+
+
+def test_the_geometry_is_shrunk_before_anything_reads_it():
+    """`_apply_effective_range` runs in __init__ ahead of init_node (which builds FeatureExtraction)."""
+    init = next(n for n in ast.walk(_slam_source())
+                if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    lines = {}
+    for n in ast.walk(init):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in (
+                "_apply_effective_range", "init_node"):
+            lines[n.func.attr] = n.lineno
+    assert lines["_apply_effective_range"] < lines["init_node"]
