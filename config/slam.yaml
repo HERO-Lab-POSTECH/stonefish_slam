@@ -205,8 +205,10 @@
       camera_info_topics: ['/bluerov2/stereo/left/camera_info']
       camera_xyz: [0.30, -0.06, 0.0]      # m, body FRD, 3 per camera — bluerov2.scn camera_left
       camera_rpy: [1.0472, 0.0, 1.571]    # rad, Stonefish rpy of the optical frame, 3 per camera
-      # 배경 먼저. 학습 라벨에서 잰 소나 점의 클래스 빈도(tracks/cam-a.md §6) — 손으로 정한 값이 아니다.
-      class_prior: [0.9, 0.1]
+      # 배경 먼저. 시뮬 스테레오 bag 학습 구간에서 FLS 부채꼴 광선이 기지물에 맞은 비율
+      # (tools/camera_class_offline/sonar_prior.py, 2,350,927 hit) — 손으로 정한 값이 아니다.
+      # 다른 장면 · 실해역은 그 자료로 다시 잰다.
+      class_prior: [0.8285, 0.1715]
       elevation_samples: 21               # 호 적분 표본 수(수치 적분 해상도, 1° 간격)
       extrinsic_sigma_deg: 0.0            # 장착 보정 오차. 시뮬 = 0(장면 파일 값 그대로), 실기 = 보정 잔차
       buffer_seconds: 2.0                 # 지도 보관 길이(메모리 상한일 뿐 판정에 안 쓴다)

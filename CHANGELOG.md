@@ -6,6 +6,28 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **카메라 탐지 → 소나 점 클래스 → 클래스 ICP** (PLAN 단계 E, `feat/camera-class-icp`). 기본은 끔
+  (`camera_class.enable: false`) — 끄면 import·구독·카운터가 생기지 않고 ICP 호출도 그대로다:
+  - `nodes/camera_semantic_node` (`core/camera_semantic.py`): 카메라 영상(단안·스테레오·여러 대, 목록)
+    → YOLO-seg → 화소별 클래스 확률 지도(`8UC<C>`, 0 = 배경)를 영상 header 그대로 발행. 같은 클래스
+    인스턴스는 noisy-OR 로 합치고 신뢰도로 자르지 않는다. 구독은 영상뿐이다
+  - `core/camera_class.py`(numpy 만): 소나 점의 고각 호(수직 개구 전체)를 카메라에 투영해 지도를
+    평균한 클래스 확률. 영상 밖 비율만큼 사전 확률을 섞고, 투영 불확실도(빔 간격 · 시각 차 × 각속도 ·
+    장착 보정)로 지도를 흐린다. 여러 카메라는 보이는 비율로 가중한 선형 풀링
+  - `core/camera_class_input.py`: 지도 · CameraInfo 구독과 짧은 버퍼, 키프레임마다 `Keyframe.class_probs`
+    (N×C)를 채우고 `labels`(최빈 클래스, 0 = 배경)를 쓴다 → 라벨 점군(`XYZIL`)으로 나간다. 소나 검출
+    경로(`semantic.enable`)가 켜져 있으면 `labels` 는 그쪽 것을 둔다
+  - `pcl.ICP.compute_weighted(source, target, guess, source_prob, target_prob)`: 점마다 클래스 확률을
+    `class_prob` 기술자로 싣고 `ClassAgreementOutlierFilter` 를 체인 끝에 잠시 붙여 대응 가중치에
+    P(같은 클래스) = Σ_c p_i(c)·p_j(c) 를 곱한다(icp.yaml 의 거리 필터와 곱으로 합성). 기존 `compute` 는
+    그대로. 순수 Python 대체 구현(`cpp/pcl.py`)에도 같은 가중(가중 Kabsch)
+  - `Localization`: `class_icp` 이고 원본·대상 키프레임이 모두 확률을 가지면 SSM ICP 가
+    `compute_weighted` 를 쓴다. 대상 확률은 같은 medoid 다운샘플을 기술자로 탄다. NSSM(루프)은 그대로
+  - 오프라인 도구 `tools/camera_class_offline/`(특권: 정답 odometry · 장면 메시 — 라벨 · 평가 전용):
+    Open3D 광선으로 카메라 인스턴스 마스크 · 소나 점 정답 클래스 생성, 학습 · C1/F1 · 점 클래스 평가.
+    `test_camera_class_runtime_isolation.py` 가 실행 모듈이 이 도구 · 정답 토픽 · 장면 파일을 참조하지
+    않음을 고정한다
+
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):

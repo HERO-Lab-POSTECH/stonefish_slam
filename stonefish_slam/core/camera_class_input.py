@@ -66,7 +66,7 @@ class CameraClassInput:
         d('camera_class.camera_info_topics', ['/bluerov2/stereo/left/camera_info'])
         d('camera_class.camera_xyz', [0.30, -0.06, 0.0])    # m, body FRD, 3 per camera
         d('camera_class.camera_rpy', [1.0472, 0.0, 1.571])  # rad, Stonefish rpy, 3 per camera
-        d('camera_class.class_prior', [0.9, 0.1])           # background first
+        d('camera_class.class_prior', [0.8285, 0.1715])     # background first; slam.yaml says where from
         d('camera_class.elevation_samples', 21)
         d('camera_class.extrinsic_sigma_deg', 0.0)
         d('camera_class.buffer_seconds', 2.0)
