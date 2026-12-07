@@ -113,7 +113,8 @@ class StereoDepth:
             P1=8 * block_size ** 2, P2=32 * block_size ** 2, disp12MaxDiff=-1,
             uniquenessRatio=0, speckleWindowSize=0, speckleRange=0,
             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
-        self.sigma_d = None
+        self.sigma_d = None      # disparity noise of the depth (left-right fit, or temporal if refit)
+        self.sigma_lr = None     # width of the left-right difference model, for the mismatch posterior
         self.mismatch = None
 
     def relative_pose(self, motion=None):
@@ -166,8 +167,63 @@ class StereoDepth:
             dl, dr = self.disparities(L, R)
             d = self.lr_difference(dl, dr)
             deltas.append(d[np.isfinite(d)])
-        self.sigma_d, self.mismatch = fit_lr_noise(np.concatenate(deltas), self.num_disparities)
+        self.sigma_lr, self.mismatch = fit_lr_noise(np.concatenate(deltas), self.num_disparities)
+        self.sigma_d = self.sigma_lr
         return self.sigma_d, self.mismatch
+
+    def calibrate_temporal(self, sequences):
+        """Refit sigma_d from depth consistency between two nearby stereo frames.
+
+        The left-right difference only sees the part of the matching error that
+        the two directions do not share; a texture-driven error both directions
+        make alike goes unseen, so sigma_d from `calibrate` is too small. Here a
+        point measured in frame A is moved into frame B with the dead-reckoning
+        motion between the two left images, and its predicted disparity is
+        compared with the disparity frame B measures at that pixel. The
+        difference has variance 2 sigma_d^2 (plus the small motion error over
+        the short gap); the same Gaussian-plus-uniform EM separates it from
+        mismatches. No ground truth: the motion comes from IMU + DVL.
+
+        Args:
+            sequences: (pair_a, pair_b, T_a_b) with pair = (left, right, motion)
+                as for `measure`, and T_a_b the pose of left camera B in left
+                camera A.
+
+        Returns:
+            (sigma_d, mismatch) of the temporal fit; sigma_d replaces the
+            left-right value for the depth noise, the left-right mismatch
+            share is kept for the per-pixel mismatch probabilities.
+        """
+        f = self.K[0, 0]
+        residuals = []
+        for pair_a, pair_b, T_a_b in sequences:
+            ma, mb = self.measure(*pair_a), self.measure(*pair_b)
+            depth_b = self._depth_image(mb)
+            pts_a = ma['directions'] * ma['ranges'][:, None]
+            T_b_a = np.linalg.inv(T_a_b)
+            pts_b = pts_a @ T_b_a[:3, :3].T + T_b_a[:3, 3]
+            front = pts_b[:, 2] > 0.1
+            uv = pts_b[front] @ self.K.T
+            u, v = np.rint(uv[:, 0] / uv[:, 2]).astype(int), np.rint(uv[:, 1] / uv[:, 2]).astype(int)
+            ok = (u >= 0) & (u < self.size[0]) & (v >= 0) & (v < self.size[1])
+            z_pred = pts_b[front][ok, 2]
+            z_meas = depth_b[v[ok], u[ok]]
+            good = np.isfinite(z_meas)
+            residuals.append(f * self.baseline * (1.0 / z_meas[good] - 1.0 / z_pred[good]))
+        sigma_d, mismatch = fit_lr_noise(np.concatenate(residuals), self.num_disparities)
+        self.sigma_d = sigma_d        # fit_lr_noise returns s / sqrt(2): both frames carry sigma_d
+        return self.sigma_d, mismatch
+
+    def _depth_image(self, m):
+        """Depth (camera z, m) of the measured rays in the original left image; NaN elsewhere."""
+        pts = m['directions'] * m['ranges'][:, None]
+        uv = pts @ self.K.T
+        u, v = np.rint(uv[:, 0] / uv[:, 2]).astype(int), np.rint(uv[:, 1] / uv[:, 2]).astype(int)
+        ok = (u >= 0) & (u < self.size[0]) & (v >= 0) & (v < self.size[1]) & (pts[:, 2] > 0)
+        depth = np.full((self.size[1], self.size[0]), np.inf)
+        np.minimum.at(depth, (v[ok], u[ok]), pts[ok, 2])
+        depth[np.isinf(depth)] = np.nan
+        return depth
 
     def max_range(self):
         """Range at which the disparity equals its own noise: the support of the outlier model."""
@@ -184,7 +240,7 @@ class StereoDepth:
             raise RuntimeError("calibrate() first: the noise model comes from the data")
         L, R, R1, P1, baseline = self.rectify(left, right, motion)
         dl, dr = self.disparities(L, R)
-        eps_map = mismatch_probability(self.lr_difference(dl, dr), self.sigma_d, self.mismatch,
+        eps_map = mismatch_probability(self.lr_difference(dl, dr), self.sigma_lr, self.mismatch,
                                        self.num_disparities)
         v, u = np.nonzero(np.isfinite(dl))
         d = dl[v, u].astype(float)

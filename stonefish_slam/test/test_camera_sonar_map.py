@@ -230,6 +230,27 @@ def test_stereo_depth_of_a_fronto_parallel_plane(load_module):
     assert np.median(m["eps"][centre]) < 0.5
 
 
+def test_temporal_calibration_sees_motion_errors(load_module):
+    cv2 = pytest.importorskip("cv2")
+    st = load_module(STEREO, "stereo_temporal_under_test")
+    K = np.array([[417.0, 0, 320], [0, 417.0, 240], [0, 0, 1]])
+    T_l = st.transform((0.30, -0.06, 0.0), (1.0472, 0.0, 1.571))
+    T_r = st.transform((0.30, 0.06, 0.0), (1.0472, 0.0, 1.571))
+    depth = st.StereoDepth(K, (640, 480), T_l, T_r, min_range=2.0)
+    rng = np.random.RandomState(0)
+    texture = cv2.GaussianBlur(rng.uniform(0, 255, size=(480, 800)).astype(np.float32), (0, 0), 1.5)
+    left = np.clip(texture[:, 40:680], 0, 255).astype(np.uint8)
+    right = np.clip(texture[:, 50:690], 0, 255).astype(np.uint8)       # plane at Z = f B / 10
+    depth.calibrate([(left, right, None)])
+    pair = (left, right, None)
+    still, _ = depth.calibrate_temporal([(pair, pair, np.eye(4))])
+    moved = np.eye(4)
+    moved[2, 3] = 0.5            # claim B is 0.5 m closer although the images say otherwise
+    wrong, _ = depth.calibrate_temporal([(pair, pair, moved)])
+    assert still < 0.2
+    assert wrong > 2 * still
+
+
 # ----------------------------------------------------------------------------- map reference
 
 def test_box_on_flat_seabed_volume_and_split(mods):
