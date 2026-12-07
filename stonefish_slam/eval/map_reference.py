@@ -49,6 +49,57 @@ def place_mesh(vertices, faces, scale, T_world_mesh):
     return v[np.asarray(faces)]
 
 
+def box_mesh(dimensions):
+    """Closed box centred at the origin, outward faces (Stonefish <dimensions xyz>)."""
+    h = np.asarray(dimensions, dtype=float) / 2.0
+    v = np.array([[x, y, z] for x in (-h[0], h[0]) for y in (-h[1], h[1]) for z in (-h[2], h[2])])
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    return v, np.array([t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))], dtype=np.int64)
+
+
+def cylinder_mesh(radius, height, segments=64):
+    """Closed cylinder about the local z axis, centred at the origin (Stonefish <dimensions radius height>)."""
+    a = np.linspace(0.0, 2 * np.pi, segments, endpoint=False)
+    ring = np.stack([radius * np.cos(a), radius * np.sin(a)], axis=1)
+    v = np.vstack([np.c_[ring, np.full(segments, -height / 2)], np.c_[ring, np.full(segments, height / 2)],
+                   [[0.0, 0.0, -height / 2], [0.0, 0.0, height / 2]]])
+    i, j = np.arange(segments), (np.arange(segments) + 1) % segments
+    lo, hi = 2 * segments, 2 * segments + 1
+    faces = np.vstack([np.c_[i, j, j + segments], np.c_[i, j + segments, i + segments],
+                       np.c_[np.full(segments, lo), j, i], np.c_[np.full(segments, hi), i + segments, j + segments]])
+    return v, faces.astype(np.int64)
+
+
+def sphere_mesh(radius, rings=32, segments=64):
+    """Closed UV sphere centred at the origin."""
+    theta = np.linspace(0.0, np.pi, rings + 1)[1:-1]
+    phi = np.linspace(0.0, 2 * np.pi, segments, endpoint=False)
+    t, p = np.meshgrid(theta, phi, indexing='ij')
+    body = radius * np.stack([np.sin(t) * np.cos(p), np.sin(t) * np.sin(p), np.cos(t)], axis=-1).reshape(-1, 3)
+    v = np.vstack([[[0.0, 0.0, radius]], body, [[0.0, 0.0, -radius]]])
+    idx = lambda r, s: 1 + r * segments + s % segments
+    faces = [(0, idx(0, s), idx(0, s + 1)) for s in range(segments)]
+    for r in range(rings - 2):
+        for s in range(segments):
+            faces += [(idx(r, s), idx(r + 1, s), idx(r + 1, s + 1)), (idx(r, s), idx(r + 1, s + 1), idx(r, s + 1))]
+    last = len(v) - 1
+    faces += [(last, idx(rings - 2, s + 1), idx(rings - 2, s)) for s in range(segments)]
+    return v, np.array(faces, dtype=np.int64)
+
+
+def closed_volume(vertices, faces):
+    """(volume, closed): volume enclosed by a triangle mesh (divergence theorem) and whether every
+    edge is shared by exactly two triangles — without that the number is not a volume."""
+    tri = np.asarray(vertices, dtype=float)[np.asarray(faces)]
+    volume = abs(float(np.einsum('ij,ij->i', tri[:, 0], np.cross(tri[:, 1], tri[:, 2])).sum()) / 6.0)
+    # weld vertices that OBJ files duplicate along texture seams before counting shared edges
+    _, weld = np.unique(np.round(np.asarray(vertices, dtype=float), 6), axis=0, return_inverse=True)
+    f = weld.reshape(-1)[np.asarray(faces)]
+    edges = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return volume, bool(np.all(counts == 2))
+
+
 def sample_surface(triangles, density, seed=0):
     """Points spread uniformly over the mesh, `density` per square metre (fixed seed)."""
     a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
@@ -100,6 +151,21 @@ def structures(top, seabed, min_height, region=None):
         mask &= region
     labels, count = ndimage.label(mask)
     return labels, count, stand
+
+
+def footprint_labels(objects, key_min_xy, shape_xy, resolution, density):
+    """Column labels 1..K of listed known objects: the cells each placed mesh covers.
+
+    For a scene whose objects come as a list (kind, pose, mesh, volume) the
+    footprints are read from the meshes instead of split from the height field.
+    Where two footprints overlap, the later object keeps the cell.
+    """
+    labels = np.zeros(tuple(shape_xy), dtype=np.int64)
+    for k, triangles in enumerate(objects, 1):
+        ij = np.floor(sample_surface(triangles, density)[:, :2] / resolution).astype(np.int64) - np.asarray(key_min_xy)
+        ok = np.all((ij >= 0) & (ij < np.array(shape_xy)), axis=1)
+        labels[ij[ok, 0], ij[ok, 1]] = k
+    return labels
 
 
 def true_volumes(top, seabed, labels, count, resolution):

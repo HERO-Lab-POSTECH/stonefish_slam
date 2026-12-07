@@ -109,8 +109,11 @@ class EvidenceGrid:
         if len(flat) == 0:
             return 0
         values = np.asarray(evidence, dtype=float).ravel()[inside]
-        cells, inverse = np.unique(flat, return_inverse=True)
-        mean = np.bincount(inverse, weights=values) / np.bincount(inverse)
+        # Per-voxel sums over the whole grid: a linear pass instead of sorting the samples
+        # (np.unique), the same sums in the same order.
+        count = np.bincount(flat, minlength=self.evidence.size)
+        cells = np.flatnonzero(count)
+        mean = np.bincount(flat, weights=values, minlength=self.evidence.size)[cells] / count[cells]
         ev = self.evidence.reshape(-1)
         ev[cells] += mean.astype(np.float32)
         up = self.updates.reshape(-1)

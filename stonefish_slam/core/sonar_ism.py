@@ -158,6 +158,28 @@ class FlsGeometry:
         self.T_base_sonar[:3, :3] = rot
         self.T_base_sonar[:3, 3] = position
 
+    @classmethod
+    def from_mounting(cls, horizontal_fov, vertical_fov, num_beams, num_bins, range_min, range_max, T_base_sensor):
+        """Geometry from a Stonefish FLS mounting (the scene file's <origin>).
+
+        A Stonefish FLS looks along its +Z, fans its beams towards +X and spans
+        its vertical aperture along +Y. The sonar frame used here has x =
+        boresight, y = beam direction, z = elevation: (x, y, z) = (Z, X, Y).
+        Measured on the sim bag (tracks/cam-b.md 9.5), the rendered echoes fill
+        exactly this fan, so the mounting is read, never typed.
+        """
+        geometry = cls(horizontal_fov, vertical_fov, num_beams, num_bins, range_min, range_max, 0.0)
+        T = np.asarray(T_base_sensor, dtype=float)
+        geometry.T_base_sonar = np.eye(4)
+        geometry.T_base_sonar[:3, :3] = np.stack([T[:3, 2], T[:3, 0], T[:3, 1]], axis=1)
+        geometry.T_base_sonar[:3, 3] = T[:3, 3]
+        return geometry
+
+    @property
+    def depression_deg(self):
+        """Boresight angle below the body x-y plane (FRD, z down)."""
+        return float(np.degrees(np.arcsin(np.clip(self.T_base_sonar[2, 0], -1.0, 1.0))))
+
     def beam_stride(self, resolution, typical_range):
         """Beam subsampling that keeps neighbouring beams about one voxel apart at `typical_range`."""
         spacing = abs(self.bearings[1] - self.bearings[0]) * typical_range
@@ -235,7 +257,10 @@ def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_
     # alpha per pixel over its distinct arc voxels (samples outside the grid count as their own voxel)
     key = np.where(inside, 0, -1 - np.arange(len(points)))
     key[inside] = flat
-    _, first = np.unique(np.stack([pix, key], axis=1), axis=0, return_index=True)
+    # first sample of each distinct (pixel, voxel) pair; one int64 per pair sorts in the same
+    # (pixel, voxel) order as a row-wise unique, and much faster
+    span = prior_map.evidence.size + len(points)
+    _, first = np.unique(pix.astype(np.int64) * span + (key + len(points)), return_index=True)
     log_none = np.bincount(pix[first], weights=np.log1p(-q[first]), minlength=len(rows))
     alpha = np.clip(-np.expm1(log_none), 1e-12, 1.0)
     p_reflect = 1.0 / (1.0 + np.exp(-(logit(np.clip(alpha, 1e-12, 1 - 1e-12)) + llr)))

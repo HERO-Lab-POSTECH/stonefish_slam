@@ -7,6 +7,8 @@
     build     sensor frames at the SLAM keyframes + a pose source ->
               camera, sonar (new FLS model) and deployed-sonar (SonarMapping3D) maps
     evaluate  maps -> M1a/M1b, T1, T2 and 2D metrics against the scene mesh
+    scene     a Stonefish world file -> terrain meshes + known objects with volumes
+              (the --scene truth of evaluate; evaluation only)
 
 Inputs of `build`:
     --data      frames extracted from the bag: left/ right/ fls/ (PNG named by
@@ -60,6 +62,20 @@ def scn_sensor_origin(scn_path, name):
             origin = sensor.find('origin')
             return transform([float(v) for v in origin.get('xyz').split()],
                              [float(v) for v in origin.get('rpy').split()])
+    raise KeyError(f"sensor {name!r} not in {scn_path}")
+
+
+def scn_fls_geometry(scn_path, name='fls'):
+    """FLS beam layout and mounting from a Stonefish robot file (<specs>, <settings>, <origin>)."""
+    root = ET.parse(scn_path).getroot()
+    for sensor in root.iter('sensor'):
+        if sensor.get('name') == name:
+            specs, settings = sensor.find('specs'), sensor.find('settings')
+            return sonar_ism.FlsGeometry.from_mounting(
+                float(specs.get('horizontal_fov')), float(specs.get('vertical_fov')),
+                int(specs.get('beams')), int(specs.get('bins')),
+                float(settings.get('range_min')), float(settings.get('range_max')),
+                scn_sensor_origin(scn_path, name))
     raise KeyError(f"sensor {name!r} not in {scn_path}")
 
 
@@ -247,10 +263,11 @@ def build(args):
     # Closest range to resolve: the 1st percentile of the DVL altitude.
     stereo = StereoDepth(K, size, T_bl, T_br, min_range=float(np.percentile(altitude, 1)))
 
+    # The new sonar model takes the FLS layout and mounting from the scene file, like the cameras.
+    geom = scn_fls_geometry(args.scn)
     sonar_cfg = ros_params(args.slam_yaml)['sonar']
-    geom = sonar_ism.FlsGeometry(sonar_cfg['horizontal_fov'], sonar_cfg['vertical_fov'], sonar_cfg['num_beams'],
-                                 sonar_cfg['num_bins'], sonar_cfg['range_min'], sonar_cfg['range_max'],
-                                 sonar_cfg['sonar_tilt_deg'], sonar_cfg['sonar_position'])
+    print(f'FLS from {args.scn}: depression {geom.depression_deg:.2f} deg; the deployed mapper '
+          f'(slam.yaml) uses {sonar_cfg["sonar_tilt_deg"]} deg', flush=True)
     res = args.resolution
 
     meta_path = os.path.join(args.out, 'meta.json')
@@ -403,6 +420,61 @@ def deployed_config(slam_yaml, method_yaml):
 # ----------------------------------------------------------------------------- evaluate
 
 
+def place_entry(ref, entry):
+    """World triangles of one scene entry: an OBJ `path` or a Stonefish `primitive`, posed by `T` or xyz/rpy."""
+    T = np.asarray(entry['T']) if 'T' in entry else transform(entry.get('xyz', (0.0, 0.0, 0.0)),
+                                                              entry.get('rpy', (0.0, 0.0, 0.0)))
+    kind, d = entry.get('primitive'), entry.get('dimensions', {})
+    if kind == 'box':
+        v, f = ref.box_mesh(d['xyz'])
+    elif kind == 'cylinder':
+        v, f = ref.cylinder_mesh(d['radius'], d['height'])
+    elif kind == 'sphere':
+        v, f = ref.sphere_mesh(d['radius'])
+    else:
+        v, f = ref.load_obj(entry['path'])
+    return ref.place_mesh(v, f, entry.get('scale', 1.0), T)
+
+
+def scene(args):
+    """Evaluation spec of a Stonefish world file: the --terrain statics are scene meshes (T1 truth),
+    every other static is a known object with its volume (M1 truth) — primitives exactly, models
+    from their closed mesh."""
+    from stonefish_slam.eval import map_reference as ref
+    floats = lambda s: [float(x) for x in s.split()]
+    spec = {'source': os.path.abspath(args.world), 'meshes': [], 'objects': []}
+    for s in ET.parse(args.world).getroot().iter('static'):
+        wt = s.find('world_transform')
+        T = transform(floats(wt.get('xyz')), floats(wt.get('rpy')))
+        holder = s.find('physical') if s.find('physical') is not None else s
+        origin = holder.find('origin')
+        if origin is not None:
+            T = T @ transform(floats(origin.get('xyz')), floats(origin.get('rpy')))
+        entry = {'name': s.get('name'), 'T': T.tolist()}
+        kind = s.get('type')
+        if kind == 'model':
+            mesh = holder.find('mesh')
+            entry.update(path=os.path.join(args.data_root, mesh.get('filename')), scale=float(mesh.get('scale', 1.0)))
+            v, f = ref.load_obj(entry['path'])
+            volume, closed = ref.closed_volume(v * entry['scale'], f)
+        else:
+            d = {k: floats(val) if k == 'xyz' else float(val) for k, val in s.find('dimensions').attrib.items()}
+            entry.update(primitive=kind, dimensions=d)
+            volume = {'box': lambda: float(np.prod(d['xyz'])),
+                      'cylinder': lambda: float(np.pi * d['radius'] ** 2 * d['height']),
+                      'sphere': lambda: float(4.0 / 3.0 * np.pi * d['radius'] ** 3)}[kind]()
+            closed = True
+        if entry['name'] in args.terrain:
+            spec['meshes'].append(entry)
+        else:
+            entry.update(volume=volume, volume_closed=closed)
+            spec['objects'].append(entry)
+    with open(args.out, 'w') as fh:
+        json.dump(spec, fh, indent=1)
+    for o in spec['objects']:
+        print(f"{o['name']}: {o['volume']:.4f} m^3{'' if o['volume_closed'] else ' (mesh NOT closed - volume unreliable)'}")
+
+
 def evaluate(args):
     from stonefish_slam.eval import map_reference as ref
     from stonefish_slam.eval.mapping import compare_maps
@@ -433,21 +505,33 @@ def evaluate(args):
     res, key_min, shape = base.resolution, base.key_min, base.shape
 
     # --- reference (evaluation only)
-    verts, faces = ref.load_obj(args.mesh)
-    tris = ref.place_mesh(verts, faces, args.mesh_scale, transform(args.mesh_xyz, args.mesh_rpy))
+    if args.scene:      # terrain + listed known objects (the `scene` subcommand writes this file)
+        spec = json.load(open(args.scene))
+        object_tris = [place_entry(ref, o) for o in spec.get('objects', [])]
+        tris = np.concatenate([place_entry(ref, m) for m in spec.get('meshes', [])] + object_tris)
+    else:
+        spec, object_tris = {}, []
+        tris = place_entry(ref, {'path': args.mesh, 'scale': args.mesh_scale, 'xyz': args.mesh_xyz,
+                                 'rpy': args.mesh_rpy})
     samples = ref.sample_surface(tris, args.sample_density)
     gt_top = ref.column_top(samples, key_min[:2], shape[:2], res)
     gt_seabed = ref.seabed_from_top(gt_top, args.seabed_radius, res)
     xs, ys = base.column_centers()
     region = ((xs[:, None] >= region_lo[0]) & (xs[:, None] <= region_hi[0])
               & (ys[None, :] >= region_lo[1]) & (ys[None, :] <= region_hi[1]))
-    labels, count, _ = ref.structures(gt_top, gt_seabed, args.min_height, region)
-    truths = ref.true_volumes(gt_top, gt_seabed, labels, count, res)
+    if object_tris:     # M1 truth = the listed volumes over the listed footprints
+        labels = ref.footprint_labels(object_tris, key_min[:2], shape[:2], res, args.sample_density)
+        count = len(object_tris)
+        truths = np.array([float(o['volume']) for o in spec['objects']])
+    else:               # M1 truth = structures split from the height field (4.1)
+        labels, count, _ = ref.structures(gt_top, gt_seabed, args.min_height, region)
+        truths = ref.true_volumes(gt_top, gt_seabed, labels, count, res)
     in_region = lambda p: p[(p[:, 0] >= region_lo[0]) & (p[:, 0] <= region_hi[0])
                             & (p[:, 1] >= region_lo[1]) & (p[:, 1] <= region_hi[1])]
     ref_pts = in_region(samples)
     out = {'region': args.region, 'resolution': res, 'objects': {
         'count': int(count), 'true_volume': truths.tolist(),
+        'names': [o.get('name', str(k)) for k, o in enumerate(spec.get('objects', []), 1)],
         'area_cells': [int((labels == k).sum()) for k in range(1, count + 1)]},
         'seabed_radius': args.seabed_radius, 'min_height': args.min_height, 'maps': {}}
     taus = tuple(args.taus)
@@ -558,9 +642,11 @@ def main(argv=None):
     e = sub.add_parser('evaluate')
     e.add_argument('--maps', required=True, help='folder holding one sub-folder per pose source')
     e.add_argument('--poses-list', nargs='+', default=('slam', 'dr', 'gt'))
-    e.add_argument('--mesh', required=True)
-    e.add_argument('--mesh-scale', type=float, required=True)
-    e.add_argument('--mesh-xyz', type=float, nargs=3, required=True)
+    truth = e.add_mutually_exclusive_group(required=True)
+    truth.add_argument('--mesh', help='one scene mesh (structures split from its height field, 4.1)')
+    truth.add_argument('--scene', help="JSON written by the 'scene' subcommand: terrain meshes + known objects")
+    e.add_argument('--mesh-scale', type=float, default=1.0)
+    e.add_argument('--mesh-xyz', type=float, nargs=3, default=(0.0, 0.0, 0.0))
     e.add_argument('--mesh-rpy', type=float, nargs=3, default=(0.0, 0.0, 0.0))
     e.add_argument('--region', type=float, nargs=4, default=(-7.5, -7.5, 7.5, 7.5), help='x0 y0 x1 y1')
     e.add_argument('--seabed-radius', type=float, default=7.5)
@@ -571,10 +657,17 @@ def main(argv=None):
     e.add_argument('--ml-decision', action='store_true',
                    help='also score each evidence grid with the maximum-likelihood decision (evidence > 0)')
     e.add_argument('--out', required=True)
+    s = sub.add_parser('scene', help='evaluation truth (terrain + known objects) from a Stonefish world file')
+    s.add_argument('--world', required=True, help='world .scn with <static> terrain and objects')
+    s.add_argument('--data-root', required=True, help='folder the .scn mesh paths are relative to')
+    s.add_argument('--terrain', nargs='+', default=('infrastructure',), help='statics that are terrain, not objects')
+    s.add_argument('--out', required=True)
     args = p.parse_args(argv)
     if args.cmd == 'build':
         args.channels = set(args.channels.split(','))
         build(args)
+    elif args.cmd == 'scene':
+        scene(args)
     else:
         evaluate(args)
 

@@ -194,6 +194,21 @@ def test_sonar_frames_carve_down_to_the_floor(mods):
     assert np.mean(np.abs(z - floor) <= 0.5) > 0.8
 
 
+def test_fls_mounting_read_from_the_scene_origin(load_module):
+    sonar = load_module(SONAR, "sonar_under_test")
+    st = load_module(STEREO, "stereo_under_test")
+    # bluerov2.scn: a camera-type sensor looks along +Z; roll 60 deg from nadir, yaw 90 deg -> 30 deg below level
+    T30 = st.transform((0.1, 0.0, 0.2), (np.radians(60.0), 0.0, np.pi / 2))
+    g = sonar.FlsGeometry.from_mounting(130.0, 20.0, 512, 500, 0.5, 40.0, T30)
+    assert g.depression_deg == pytest.approx(30.0, abs=1e-9)
+    tilted = sonar.FlsGeometry(130.0, 20.0, 512, 500, 0.5, 40.0, 30.0, (0.1, 0.0, 0.2))
+    np.testing.assert_allclose(g.T_base_sonar, tilted.T_base_sonar, atol=1e-12)
+    # the v2.7 robot file's roll 80 deg puts the boresight only 10 deg below level
+    T10 = st.transform((0.0, 0.0, 0.0), (np.radians(80.0), 0.0, np.pi / 2))
+    g10 = sonar.FlsGeometry.from_mounting(130.0, 20.0, 512, 500, 0.5, 40.0, T10)
+    assert g10.depression_deg == pytest.approx(10.0, abs=1e-9)
+
+
 # ----------------------------------------------------------------------------- stereo
 
 def test_lr_noise_fit_recovers_sigma_and_mismatch(load_module):
@@ -272,6 +287,37 @@ def test_box_on_flat_seabed_volume_and_split(mods):
     occ[10:18, 20:28, 36] = True                 # only the top face, z in [9.0, 9.25)
     vox = ref.voxel_volumes(occ, np.array([0, 0, 0]), res, labels, count, seabed)
     assert vox[0] == pytest.approx(64 * res ** 3)
+
+
+def _box_triangles(lo, hi):
+    (x0, y0, z0), (x1, y1, z1) = lo, hi
+    v = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], dtype=float)
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    return v[np.array([t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))])]
+
+
+def test_known_object_footprints_label_their_columns(mods):
+    ref = mods["ref"]
+    res = 0.25
+    a = _box_triangles((0.05, 0.05, 9.0), (0.95, 0.95, 10.0))     # 1 m x 1 m -> 4 x 4 cells
+    b = _box_triangles((2.05, 1.05, 9.5), (2.45, 1.95, 10.0))     # 0.5 m x 1 m -> 2 x 4 cells
+    labels = ref.footprint_labels([a, b], np.array([0, 0]), (20, 20), res, 400.0)
+    assert (labels == 1).sum() == 16 and (labels == 2).sum() == 8
+    assert labels[0, 0] == 1 and labels[8, 4] == 2 and labels[5, 5] == 0
+
+
+def test_primitive_meshes_enclose_their_volume(mods):
+    ref = mods["ref"]
+    v, f = ref.box_mesh((2.0, 1.0, 0.5))
+    assert ref.closed_volume(v, f) == (pytest.approx(1.0), True)
+    v, f = ref.cylinder_mesh(0.5, 1.5)
+    vol, closed = ref.closed_volume(v, f)
+    assert closed and vol == pytest.approx(np.pi * 0.25 * 1.5, rel=2e-3)     # 64-gon: 0.16 % short
+    v, f = ref.sphere_mesh(0.6)
+    vol, closed = ref.closed_volume(v, f)
+    assert closed and vol == pytest.approx(4 / 3 * np.pi * 0.6 ** 3, rel=1e-2)
+    # an open surface is flagged, not trusted
+    assert ref.closed_volume(v, f[:-5])[1] is False
 
 
 def test_mask_scores(mods):
