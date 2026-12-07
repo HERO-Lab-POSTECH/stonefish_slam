@@ -23,8 +23,9 @@
     odom_type: 'odometry'      # 'odometry' = nav_msgs/Odometry | 'lignav' = nav_interfaces/LIGnav
                                # (v2.7 scenario /lig_nav: local-frame DR, pinned to world_ned by lignav_anchor_topic)
     lignav_anchor_topic: ''    # odom_type lignav only: ground-truth Odometry for the anchor ('' = /{vehicle_name}/odometry)
-    sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop
-                               # (two separately played bags drift by seconds: v2.7 profile uses 2.0)
+    sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop = worst pair offset
+    sync_queue_size: 20        # messages kept per stream; must cover (stream lead x odom rate) for exact pairs.
+                               # [INSTR] sync logs the real pair offsets. v2.7 profile: 1000 / 0.05
     altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude
 
     # ==================== Module switches ====================

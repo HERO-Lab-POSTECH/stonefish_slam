@@ -13,7 +13,11 @@ All notable changes to this project will be documented in this file.
     (nav_interfaces/LIGnav, 로컬 프레임 DR)를 첫 GT 로 world_ned 에 고정해 받는다
     (`core/lignav.py`). girona500 bag 의 `/lig_nav` 는 Odometry 라 둘 다 남는다.
     nav_interfaces 는 lignav 일 때만 지연 import, package.xml 에 exec_depend
-  - `sync_max_delay`(기본 0.5 = 옛 하드코딩), `altitude_topic`(기본 `/{vehicle}/altitude`)
+  - `sync_max_delay`·`sync_queue_size`(기본 0.5·20 = 옛 하드코딩), `altitude_topic`(기본
+    `/{vehicle}/altitude`). 동기화기는 도착 즉시 slop 안의 가장 가까운 stamp 와 짝을 지으므로, 원본의
+    slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일은 1000 · 0.05
+    (설치된 message_filters 로 시뮬레이션, `test_sync_pairing.py`). 실제 짝 시각차는 키프레임마다
+    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로)
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
     (`types.DeadReckoningPoseView`). 위치추정·발행 pose 는 그대로 SLAM. semantic 역투영도 같은 view
   - `mapping_2d.fusion_mode: ema | max` — max-hold. 원본은 한 프레임 안에서 같은 셀에 떨어진

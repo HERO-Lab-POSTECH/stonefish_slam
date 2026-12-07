@@ -94,8 +94,13 @@ class SLAMNode(Node):
         # first ground-truth pose on lignav_anchor_topic — core/lignav.py).
         self.declare_parameter('odom_type', 'odometry')
         self.declare_parameter('lignav_anchor_topic', '')  # '' = /{vehicle_name}/odometry
-        # Slop (s) of the sonar + odom ApproximateTimeSynchronizer.
+        # sonar + odom ApproximateTimeSynchronizer. It pairs greedily on arrival:
+        # a message takes the closest stamp within `slop` that is still queued.
+        # So `sync_max_delay` (slop, s) bounds the worst pair offset, and the
+        # per-stream queue must hold (stream lead x rate) messages for the exact
+        # partner to still be there. `[INSTR] sync` logs what the pairs really are.
         self.declare_parameter('sync_max_delay', 0.5)
+        self.declare_parameter('sync_queue_size', 20)
         # Altimeter (sensor_msgs/Range), the input of sonar.projection: altitude.
         self.declare_parameter('altitude_topic', '')    # '' = /{vehicle_name}/altitude
         self.declare_parameter('sonar.horizontal_fov', 130.0)
@@ -328,6 +333,10 @@ class SLAMNode(Node):
 
         # 고도계 최신값 (sonar.projection == 'altitude' 의 입력). 없으면 None.
         self.altitude_m = None
+
+        # sonar − odom header-stamp offset of every synchronized pair (s). Its own
+        # `[INSTR] sync` line: the counters line format is the A/B baseline.
+        self.sync_stats = {'pairs': 0, 'abs_sum': 0.0, 'abs_max': 0.0, 'last': 0.0}
 
         # Mapping initialization (configured in init_node)
         self.mapper = None
@@ -697,6 +706,7 @@ class SLAMNode(Node):
         """Sets up QoS profiles, subscribers, the time synchronizer, and all publishers."""
         # max delay between an incoming point cloud and dead reckoning
         self.feature_odom_sync_max_delay = self.get_parameter('sync_max_delay').value
+        self.sync_queue_size = self.get_parameter('sync_queue_size').value
 
         # QoS profile for subscriptions (matching simulator's BEST_EFFORT)
         qos_sub_profile = QoSProfile(
@@ -770,13 +780,15 @@ class SLAMNode(Node):
         # Define sync policy: sonar image + odometry (2-way synchronization)
         self.time_sync = ApproximateTimeSynchronizer(
             [self.sonar_sub, self.odom_sub],
-            20,
+            self.sync_queue_size,
             self.feature_odom_sync_max_delay
         )
         self.time_sync.registerCallback(self.slam_callback_integrated)
         self.get_logger().info("Using 2-way synchronizer (sonar + odom) with integrated feature extraction")
 
-        self.get_logger().info(f"Created time synchronizer with max delay: {self.feature_odom_sync_max_delay}")
+        self.get_logger().info(
+            f"Created time synchronizer with max delay: {self.feature_odom_sync_max_delay}, "
+            f"queue size: {self.sync_queue_size}")
 
         # pose publisher
         self.pose_pub = self.create_publisher(
@@ -1276,6 +1288,28 @@ class SLAMNode(Node):
 
         return len(info['reasons']) == 0, info
 
+    def _note_sync_offset(self, sonar_stamp, odom_stamp) -> None:
+        """Accumulates the sonar − odom header-stamp offset of one synchronized pair."""
+        dt = (_stamp_to_ns(sonar_stamp) - _stamp_to_ns(odom_stamp)) * 1e-9
+        s = self.sync_stats
+        s['pairs'] += 1
+        s['abs_sum'] += abs(dt)
+        s['abs_max'] = max(s['abs_max'], abs(dt))
+        s['last'] = dt
+
+    def _log_sync_offset(self) -> None:
+        """`[INSTR] sync` — pair offset of this keyframe and the running |offset| stats.
+
+        A line of its own, once per keyframe: `grep '\\[INSTR\\] sync'` gives the
+        series. dt > 0 means the sonar stamp is later than the odometry it was
+        paired with.
+        """
+        s = self.sync_stats
+        mean = s['abs_sum'] / s['pairs'] if s['pairs'] else float('nan')
+        self.get_logger().info(
+            f"[INSTR] sync dt={s['last']:+.4f} abs_mean={mean:.4f} abs_max={s['abs_max']:.4f} "
+            f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} queue={self.sync_queue_size}")
+
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
         """Latches the latest ground-truth pose (world_ned) for the LIGnav anchor."""
         self.lignav_anchor.latch_ground_truth(r2g(msg.pose.pose))
@@ -1324,6 +1358,8 @@ class SLAMNode(Node):
             odom_msg (Odometry | LIGnav): Dead reckoning; type follows the
                 odom_type parameter
         """
+        self._note_sync_offset(sonar_msg.header.stamp, odom_msg.header.stamp)
+
         # v2.7: LIGnav (local-frame DR) -> world_ned Odometry via the
         # ground-truth anchor. Until ground truth arrives the frame is skipped.
         if self.odom_type == 'lignav':
@@ -1419,6 +1455,7 @@ class SLAMNode(Node):
 
         # 4. Process keyframe
         if frame.status:
+            self._log_sync_offset()
             # Add points
             frame.points = points
             # Keep the label array the same length as the points it indexes;

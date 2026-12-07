@@ -14,8 +14,15 @@
     odom_type: 'lignav'
     lignav_anchor_topic: '/vehicle_synced/dynamics/odometry'  # ground truth, pins /lig_nav to world_ned
     altitude_topic: '/vehicle_synced/navigator/altitude'      # input of sonar.projection: altitude
-    # kaist and lig are played by two `ros2 bag play` processes whose header stamps drift by
-    # seconds (worst after a large kaist seek): 0.5 s never pairs sonar with odometry.
-    sync_max_delay: 2.0
+    # kaist and lig are played by two `ros2 bag play` processes, so one stream can lead the
+    # other by seconds (the 63 GB kaist bag seeks slowly; the bags' starts differ by 0.3 s).
+    # The synchronizer pairs greedily: slop bounds the worst offset, and the odometry queue
+    # must still hold the exact partner (/lig_nav is 100 Hz, FLS ~9 Hz). Simulated with the
+    # installed message_filters class (test/test_sync_pairing.py): 20 / 2.0 paired 0.79 s apart
+    # at a 1 s odometry lead and paired 6 % of frames at 3 s; 100 / 0.5 drifted to 0.39 s at
+    # 1.4 s; 1000 / 0.05 paired every frame within 5 ms (odometry ahead, leads up to 8 s) or
+    # 50 ms (sonar ahead). 1000 odometry messages = 10 s.
+    sync_queue_size: 1000
+    sync_max_delay: 0.05
     # His run script passed nssm_enable:=false; main's launch has no such argument.
     nssm.enable: false
