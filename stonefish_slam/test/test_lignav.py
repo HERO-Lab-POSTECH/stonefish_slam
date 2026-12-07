@@ -211,6 +211,22 @@ def test_no_interpolation_across_a_navigation_dropout(lignav):
     assert pairer.stats['dropped_gap'] == 1 and pairer.stats['gap_max_s'] == pytest.approx(0.01)
 
 
+def test_one_frame_per_call_so_the_executor_can_read_navigation(lignav):
+    """A backlog is drained one frame per navigation sample, never in one call.
+
+    `emit` is the SLAM step; running it for every waiting frame inside one callback
+    kept the node from reading the 100 Hz navigation and overflowed its queue.
+    """
+    frames = [10 * SEC + SEC // 2 + k * SEC // 10 for k in range(5)]
+    emitted, pairer = _run(lignav, [('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 100)]
+                           + [('sonar', t) for t in frames])
+    for i in range(2, 102):                                  # navigation catches up with all five frames
+        before = len(emitted)
+        pairer.add_nav(10 * SEC + i * SEC // 100, _nav_pose(10.0 + 0.01 * i))
+        assert len(emitted) - before <= 1
+    assert [e[0] for e in emitted] == frames
+
+
 def test_waiting_frames_are_bounded_oldest_dropped_first(lignav):
     frames = [10 * SEC + SEC // 2 + k * SEC // 10 for k in range(5)]            # 10.5 … 10.9 s
     arrivals = [('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 100)] + [('sonar', t) for t in frames]

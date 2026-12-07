@@ -29,8 +29,8 @@
     # keyframe was 40-50 ms old (real replay, 120 s: abs_mean 0.0405 s).
     # sync_max_delay (left at its default 0.5 s) is the widest spacing of the two /lig_nav
     # samples around a frame. The nominal spacing is 0.01 s, but the replayed stream is lossy:
-    # in the 120 s replays 1 % of the gaps were > 0.05 s (up to 0.21 s). A 0.05 s limit dropped
-    # 441 of ~665 sonar frames there. Linear interpolation across a gap g errs by at most
+    # in the 120 s replays 1 % of the gaps were > 0.05 s (up to 0.21 s), which a 0.05 s limit
+    # would turn into dropped frames. Linear interpolation across a gap g errs by at most
     # a*g^2/8 for an acceleration a: at 0.5 s and an (assumed) 0.5 m/s^2 that is 1.6 cm, far
     # below the 0.6 m/s * 0.05 s = 3 cm of the stale pair it replaces; longer dropouts drop the
     # frame instead of inventing a path. sync_queue_size is the most sonar frames held while

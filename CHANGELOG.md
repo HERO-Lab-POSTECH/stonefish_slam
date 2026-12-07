@@ -104,7 +104,9 @@ All notable changes to this project will be documented in this file.
   `/lig_nav` 두 표본 사이를 보간한 자세(위치 선형, 회전 slerp — GT 앵커의 보간과 같은 코드,
   `PoseBuffer`)를 받는다. `sync_max_delay` 는 감싸는 두 표본의 최대 간격(끊김 건너 보간하지 않고
   그 프레임을 버려 센다. v2.7 프로파일은 기본 0.5 s 그대로 — 재생된 `/lig_nav` 는 손실이 있어 120 s 에
-  0.05 s 넘는 간격이 1 %(최대 0.21 s)이고, 0.05 s 로 두면 소나 프레임 ~665 개 중 441 개가 버려졌다.
+  0.05 s 넘는 간격이 1 %(최대 0.21 s)라 0.05 s 로 두면 그만큼 프레임이 버려진다.
+  (첫 구현은 쌓인 프레임을 한 콜백에서 몰아 처리해 노드가 `/lig_nav` 를 읽지 못했고 그 구멍 때문에
+  482 개가 더 버려졌다 — 이제 호출당 한 프레임.)
   보간 오차는 간격 g 에서 최대 a·g²/8(a=0.5 m/s² 가정, g=0.5 s 에서 1.6 cm)),
   `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
   `[INSTR] sync` 줄은 같은 필드에 `interp=1 nearest_mean nearest_max gap_max pending dropped_*` 를

@@ -151,7 +151,11 @@ class SonarNavPairer(object):
     either can lead the other. Navigation samples are buffered; a sonar frame
     waits until a navigation sample at or after its stamp has arrived, then is
     emitted with the pose interpolated at its stamp. Frames are emitted in
-    arrival order.
+    arrival order, **at most one per `add_nav` / `add_sonar` call**: `emit` runs
+    the SLAM step (about a second), and draining a backlog of waiting frames in one
+    call kept the executor from reading the 100 Hz navigation meanwhile — its
+    queue overflowed and the holes made the next frames fail `max_gap_s` (real
+    replay: 482 of ~650 frames dropped). Dropped frames are cheap and do not count.
 
     A frame is dropped, and counted in `stats`, when its stamp is older than the
     oldest buffered sample (`dropped_old`), when the two samples around it are
@@ -218,6 +222,7 @@ class SonarNavPairer(object):
             s['nearest_abs_sum_s'] += nearest
             s['nearest_abs_max_s'] = max(s['nearest_abs_max_s'], nearest)
             self._emit(sonar_msg, pose, (before if alpha <= 0.5 else after)[2])
+            return                             # one SLAM step per call, see the class docstring
 
 
 class LIGnavAnchor(object):
