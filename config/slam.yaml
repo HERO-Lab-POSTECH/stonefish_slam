@@ -18,7 +18,11 @@
     # ==================== Data source ====================
     vehicle_name: 'bluerov2'
     sonar_topic: ''            # '' = /{vehicle_name}/fls/image      (real bag: the bag's FLS topic)
-    odom_topic: ''             # '' = /{vehicle_name}/odometry       (real bag: the nav solution topic)
+    # Navigation input. Simulator default: dead reckoning from IMU + DVL + pressure
+    # (dead_reckoning_node, started by slam.launch.py whenever this is /dead_reck/odom).
+    # '' = /{vehicle_name}/odometry = the simulator's noise-free ground truth — PRIVILEGED,
+    # comparison runs only. Real bags: their navigation solution (real_bag_overrides.yaml).
+    odom_topic: '/dead_reck/odom'
     sonar_compressed: false    # true = subscribe sensor_msgs/CompressedImage instead of Image
     odom_type: 'odometry'      # 'odometry' = nav_msgs/Odometry | 'lignav' = nav_interfaces/LIGnav
                                # (v2.7 scenario /lig_nav: dead reckoning, world_ned axes + accumulated drift)

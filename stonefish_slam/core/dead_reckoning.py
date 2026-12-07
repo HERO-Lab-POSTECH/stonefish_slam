@@ -64,6 +64,11 @@ class DeadReckoningNode(Node):
         self.declare_parameter('keyframe_duration', 1.0)
         self.declare_parameter('keyframe_translation', 1.0)
         self.declare_parameter('keyframe_rotation', 0.1)
+        # Ground-truth Odometry topic for the periodic error log. '' (default) = no
+        # ground-truth subscription at all: this node is the SLAM input on the
+        # default simulator launch, and tank / sea runs have no ground truth.
+        # Evaluation reads ground truth from the recorded bag instead.
+        self.declare_parameter('gt_compare_topic', '')
 
         # Get parameters
         self.vehicle_name = self.get_parameter('vehicle_name').get_parameter_value().string_value
@@ -86,13 +91,13 @@ class DeadReckoningNode(Node):
         dvl_topic = f'/{self.vehicle_name}/dvl'
         imu_topic = f'/{self.vehicle_name}/imu'
         pressure_topic = f'/{self.vehicle_name}/pressure'
-        odometry_gt_topic = f'/{self.vehicle_name}/odometry'
+        odometry_gt_topic = self.get_parameter('gt_compare_topic').get_parameter_value().string_value
 
         self.get_logger().info(f'Subscribing to topics for vehicle: {self.vehicle_name}')
         self.get_logger().info(f'  DVL: {dvl_topic}')
         self.get_logger().info(f'  IMU: {imu_topic}')
         self.get_logger().info(f'  Pressure: {pressure_topic}')
-        self.get_logger().info(f'  Odometry GT: {odometry_gt_topic}')
+        self.get_logger().info(f'  Ground-truth error log: {odometry_gt_topic or "off"}')
 
         # Subscribers using message_filters for synchronization
         self.dvl_sub = Subscriber(self, DVL, dvl_topic, qos_profile=qos)
@@ -106,14 +111,16 @@ class DeadReckoningNode(Node):
             qos
         )
 
-        # Ground truth odometry subscriber for comparison
-        self.odometry_gt_sub = self.create_subscription(
-            Odometry,
-            odometry_gt_topic,
-            self.odometry_gt_callback,
-            qos
-        )
+        # Ground truth odometry subscriber for comparison — opt-in, log only
         self.latest_odometry_gt = None
+        self.odometry_gt_sub = None
+        if odometry_gt_topic:
+            self.odometry_gt_sub = self.create_subscription(
+                Odometry,
+                odometry_gt_topic,
+                self.odometry_gt_callback,
+                qos
+            )
 
         # Approximate time synchronizer for IMU and DVL
         self.ts = ApproximateTimeSynchronizer(
