@@ -66,6 +66,10 @@ def replay(npz_path, overrides=None, max_frames=None):
     from sensor_msgs.msg import Image, Range
 
     data = np.load(npz_path)
+    # scipy.optimize.shgo (SSM/NSSM global initialisation) draws from numpy's global
+    # generator, so an unseeded process is not repeatable.  Seeding here changes the
+    # test driver only; the production node is untouched.
+    np.random.seed(0)
     node = _make_node(overrides)
     n = len(data['sonar']) if max_frames is None else min(max_frames, len(data['sonar']))
     for i in range(n):
