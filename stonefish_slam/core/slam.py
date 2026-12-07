@@ -24,7 +24,8 @@ from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_con
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
-from stonefish_slam.core.nav_covariance import increment_position_covariance
+from scipy.stats import chi2
+from stonefish_slam.core.nav_covariance import agreement_d2, increment_position_covariance
 from stonefish_slam.core.scan_match_covariance import (
     icp_hessian_covariance, icp_point_to_line_covariance, outlier_params_from_icp_yaml,
     random_walk_covariance, position_only_precisions)
@@ -283,7 +284,12 @@ class SLAMNode(Node):
 
         # FFT validation parameters
         self.declare_parameter('fft_localization.validate_with_odom', True)
-        self.declare_parameter('fft_localization.max_position_error', 2.0)  # meters
+        # The FFT position is checked against the navigation increment with a chi-square test on
+        # both covariances (validate_fft_with_odom), at the one confidence of the pipeline's
+        # chi-square tests. The loop module (feat/loop-closure) declares the same name; whichever
+        # code runs first declares it, so a merge keeps one parameter.
+        if not self.has_parameter('loop.confidence'):
+            self.declare_parameter('loop.confidence', 0.99)
         # 게이트가 기각한 쌍에만 역워프 1패스를 주고 재검증한다(finding/023).
         # 기본 false — 켜면 기각쌍 한정으로 쌍당 비용이 약 5% 늘고 DR 폴백이 줄어든다.
         self.declare_parameter('fft_localization.warp_retry', False)
@@ -750,7 +756,8 @@ class SLAMNode(Node):
 
                 # FFT validation parameters
                 self.fft_validate = self.get_parameter('fft_localization.validate_with_odom').value
-                self.fft_max_pos_error = self.get_parameter('fft_localization.max_position_error').value
+                # chi-square quantile of the FFT position gate (2 dof: x, y)
+                self.fft_pos_chi2 = float(chi2.ppf(self.get_parameter('loop.confidence').value, 2))
                 self.fft_warp_retry = self.get_parameter('fft_localization.warp_retry').value
                 self.fft_max_rot_error = self.get_parameter('fft_localization.max_rotation_error').value
                 self.fft_use_dr_rotation = self.get_parameter('fft_localization.use_dr_rotation').value
@@ -1295,13 +1302,19 @@ class SLAMNode(Node):
                                    throttle_duration_sec=2.0)
             return None
 
-    def validate_fft_with_odom(self, fft_result: dict, dr_transform, count: bool = True):
+    def validate_fft_with_odom(self, fft_result: dict, dr_transform, dr_cov, count: bool = True):
         """
         Validate FFT result against dead reckoning odometry.
+
+        Position: chi-square test (2 dof, loop.confidence) of FFT - navigation against the sum of
+        the FFT covariance and the navigation increment's covariance — no fixed distance. While the
+        DVL is lost the navigation covariance grows and the FFT is kept; with a good navigation the
+        test is as tight as the two uncertainties. Rotation: still the fixed max_rotation_error.
 
         Args:
             fft_result: FFT estimate_transform result with covariance
             dr_transform: Dead reckoning transform (gtsam.Pose2)
+            dr_cov: 2x2 position covariance of that increment (_navigation_increment_cov)
 
         Returns:
             (is_valid, validation_info dict)
@@ -1316,8 +1329,12 @@ class SLAMNode(Node):
         dr_ty = dr_transform.y()
         dr_theta = dr_transform.theta()
 
-        # Position error
+        # Position error (m, for the log) and its chi-square distance (the test)
         pos_error = np.sqrt((fft_tx - dr_tx)**2 + (fft_ty - dr_ty)**2)
+        fft_cov = fft_result.get('covariance')
+        fft_cov_xy = (np.asarray(fft_cov, dtype=float)[:2, :2] if fft_cov is not None
+                      else np.full((2, 2), np.nan))
+        pos_d2 = agreement_d2((fft_tx, fft_ty), fft_cov_xy, (dr_tx, dr_ty), dr_cov)
 
         # Rotation error (wrap to [-pi, pi])
         rot_error = abs(fft_theta - dr_theta)
@@ -1328,14 +1345,15 @@ class SLAMNode(Node):
             'fft': (fft_tx, fft_ty, np.degrees(fft_theta)),
             'dr': (dr_tx, dr_ty, np.degrees(dr_theta)),
             'pos_err': pos_error,
+            'pos_d2': pos_d2,
             'rot_err_deg': np.degrees(rot_error),
-            'pos_threshold': self.fft_max_pos_error,
+            'pos_threshold': self.fft_pos_chi2,
             'rot_threshold_deg': np.degrees(self.fft_max_rot_error),
             'reasons': []
         }
 
         # Validation checks
-        if pos_error > self.fft_max_pos_error:
+        if not pos_d2 <= self.fft_pos_chi2:
             info['reasons'].append('pos')
         if rot_error > self.fft_max_rot_error:
             info['reasons'].append('rot')
@@ -1366,7 +1384,7 @@ class SLAMNode(Node):
         cov_diag = tuple(np.ravel(np.diag(np.atleast_2d(cov)))) if cov is not None else ()
         cov_diag = cov_diag + (np.nan,) * 3
         self.get_logger().info(
-            f"[INSTR] gate pos_err={pos_error:.3f} rot_err_deg={np.degrees(rot_error):.2f} "
+            f"[INSTR] gate pos_err={pos_error:.3f} pos_d2={pos_d2:.2f} rot_err_deg={np.degrees(rot_error):.2f} "
             f"dr_ty={dr_ty:.3f} "
             f"rot_peak={fft_result.get('rot_peak', float('nan')):.4f} "
             f"trans_peak={fft_result.get('trans_peak', float('nan')):.4f} "
@@ -1647,7 +1665,11 @@ class SLAMNode(Node):
                         if self.fft_validate and self.fg.keyframes:
                             # Get DR transform between keyframes
                             dr_transform = self.fg.current_keyframe.dr_pose.between(frame.dr_pose)
-                            fft_valid, val_info = self.validate_fft_with_odom(fft_result, dr_transform)
+                            dr_cov = self._navigation_increment_cov(frame)
+                            dr_cov = (np.diag(np.square(self.odom_sigmas[:2])) if dr_cov is None
+                                      else dr_cov[:2, :2])
+                            fft_valid, val_info = self.validate_fft_with_odom(
+                                fft_result, dr_transform, dr_cov)
 
                             # 게이트가 기각했다. DR 로 버리기 전에 역워프 1 패스를 준다 —
                             # 1 패스 추정을 되감아 두 영상을 겹친 뒤 남은 회전을 다시 풀고,
@@ -1658,7 +1680,7 @@ class SLAMNode(Node):
                                     polar_prev, polar_curr, fft_result)
                                 if retried is not None:
                                     ok2, info2 = self.validate_fft_with_odom(
-                                        retried, dr_transform, count=False)
+                                        retried, dr_transform, dr_cov, count=False)
                                     if ok2:
                                         fft_result, fft_valid, val_info = retried, True, info2
                                         self.instr['warp_rescued'] += 1
@@ -1691,7 +1713,8 @@ class SLAMNode(Node):
                             dr = val_info['dr']
                             reasons = []
                             if 'pos' in val_info['reasons']:
-                                reasons.append(f"pos {val_info['pos_err']:.2f}>{val_info['pos_threshold']:.2f}m")
+                                reasons.append(f"pos {val_info['pos_err']:.2f}m d2 {val_info['pos_d2']:.1f}"
+                                               f">{val_info['pos_threshold']:.1f}")
                             if 'rot' in val_info['reasons']:
                                 reasons.append(f"rot {val_info['rot_err_deg']:.1f}>{val_info['rot_threshold_deg']:.1f}°")
                             self.get_logger().warn(
@@ -2253,20 +2276,15 @@ class SLAMNode(Node):
         if self.localization is not None:
             self.localization.oculus.altitude_m = self.altitude_m
 
-    def _odometry_noise_model(self, keyframe: Keyframe):
-        """Noise model of the navigation increment previous keyframe -> `keyframe`.
-
-        Returns:
-            None for odom_covariance: fixed (the slam_odom_noise model is used),
-            otherwise a Gaussian with the random-walk covariance over the
-            keyframe interval (core/scan_match_covariance.py).
-        """
+    def _navigation_increment_cov(self, keyframe: Keyframe):
+        """Covariance (x, y, theta) of the navigation increment previous keyframe -> `keyframe`,
+        or None for odom_covariance: fixed (or an empty interval). Used by the graph's navigation
+        factor and by the FFT gate, so both see the same uncertainty."""
         if self.odom_covariance != 'random_walk' or not self.fg.keyframes:
             return None
         dt = (_stamp_to_ns(keyframe.time) - _stamp_to_ns(self.fg.current_keyframe.time)) * 1e-9
         if dt <= 0.0:
             return None
-        import gtsam
         cov = random_walk_covariance(self.odom_noise_density, dt)
         # A navigation that reports its covariance gives the increment's position covariance
         # directly: P(t_j) - P(t_i) in the previous keyframe's frame. It grows over a DVL
@@ -2276,6 +2294,20 @@ class SLAMNode(Node):
             self.fg.current_keyframe.dr_cov, keyframe.dr_cov, self.fg.current_keyframe.dr_pose.theta())
         if reported is not None:
             cov[:2, :2] = reported
+        return cov
+
+    def _odometry_noise_model(self, keyframe: Keyframe):
+        """Noise model of the navigation increment previous keyframe -> `keyframe`.
+
+        Returns:
+            None for odom_covariance: fixed (the slam_odom_noise model is used),
+            otherwise a Gaussian with the random-walk covariance over the
+            keyframe interval (core/scan_match_covariance.py).
+        """
+        cov = self._navigation_increment_cov(keyframe)
+        if cov is None:
+            return None
+        import gtsam
         if self.odom_heading_sigma > 0.0:
             # The heading of an absolute-heading navigation (AHRS, INS) enters once per
             # keyframe as a unary factor (_add_heading_factor); the increment's heading is

@@ -205,6 +205,18 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **FFT 시드 게이트를 χ² 검정으로 (동작 변경)** (`fix/fft-gate-chi2`, 카메라 가 갈래, 12-08). FFT 위치를
+  추측항법 증분과 고정 거리(`fft_localization.max_position_error` 0.25 m, real bag 1.0 m)로 견주던 것을
+  d² = (FFT − 추측항법)ᵀ (Σ_FFT + Σ_추측항법 증분)⁻¹ (FFT − 추측항법) ≤ χ²₂(`loop.confidence`, 0.99) 로 바꿨다.
+  Σ_추측항법 증분은 항법 인자와 같은 `_navigation_increment_cov`(추측항법이 낸 P(t_j) − P(t_i), 없으면 랜덤워크
+  q), Σ_FFT 는 FFT 가 이미 내던 공분산이다. 유의수준은 루프 모듈과 같은 이름 하나(선언되지 않았을 때만 선언).
+  `max_position_error` 파라미터는 없앴다. 회전 판정(`max_rotation_error`)과 ICP 뒤 검사는 그대로다(손 문턱).
+  까닭: DVL 끊김(B-r1 60 s 라이브)에서 추측항법이 틀린데 기준이 그 추측항법이라, 맞는 FFT 17 개 중 15 개가
+  기각되고 ICP 가 추측항법 시드 근처의 틀린 값으로 수렴했다(시드 오차 중앙 0.49 m). 기록을 새 게이트로 다시
+  판정하면 끊김 안 13 개를 새로 받아 시드 오차 0.19 m, 정상 구간 받아들임은 4–6 % 줄고(새로 기각된 것은 FFT 0.22 m
+  · 추측항법 0.006 m) 시드는 조금 나아진다. 근거 krit `tracks/cam-a.md` B4.12 · B4.13.
+  시험 `test_fft_gate_chi2.py`(χ² 경계 · 정상/끊김 공분산 · confidence 한 곳 · 배선 AST).
+
 - **`odom_type: lignav` 의 소나–항법 짝은 소나 stamp 시각의 자세를 보간해 짓는다**
   (`core/lignav.py` `SonarNavPairer`, 독립 검토 #2). 동기화기는 slop 안에 처음 들어온 odom 과 짝을
   지어, 소나가 먼저 오면 짝이 slop 끝(50 ms)에 붙었다 — 키프레임마다 DR 이 40–50 ms 늦었다(실 재생

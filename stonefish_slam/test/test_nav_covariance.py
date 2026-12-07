@@ -97,4 +97,7 @@ def test_dead_reckoning_publishes_and_slam_uses_the_propagated_covariance():
     assert '=covariance' in _calls_in(dr, 'publish_pose')
     slam = CORE / 'slam.py'
     assert '=dr_cov' in _calls_in(slam, 'slam_callback_integrated')
-    assert 'increment_position_covariance' in _calls_in(slam, '_odometry_noise_model')
+    # the increment covariance is built once (_navigation_increment_cov) for the navigation factor
+    # and the FFT seed gate (fix/fft-gate-chi2)
+    assert '_navigation_increment_cov' in _calls_in(slam, '_odometry_noise_model')
+    assert 'increment_position_covariance' in _calls_in(slam, '_navigation_increment_cov')
