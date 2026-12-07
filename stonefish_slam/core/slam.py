@@ -166,6 +166,8 @@ class SLAMNode(Node):
         self.declare_parameter('mapping_2d.map_size', [4000, 4000])
         self.declare_parameter('mapping_2d.map_update_interval', 1)
         self.declare_parameter('mapping_2d.intensity_threshold', 10)
+        # Cell fusion: 'ema' (default, smooth) or 'max' (max-hold, keeps strong targets)
+        self.declare_parameter('mapping_2d.fusion_mode', 'ema')
         # Pose the maps are built on: 'slam' (factor graph) or 'odom' (raw DR).
         # 'odom' only changes the maps -- localization keeps running as usual.
         self.declare_parameter('mapping.pose_source', MAPPING_POSE_SOURCE_SLAM)
@@ -492,7 +494,8 @@ class SLAMNode(Node):
                 sonar_range=sonar_config['range_max'],
                 sonar_fov=sonar_config['horizontal_fov'],
                 sonar_tilt_deg=sonar_config['sonar_tilt_deg'],
-                intensity_threshold=intensity_threshold
+                intensity_threshold=intensity_threshold,
+                fusion_mode=self.get_parameter('mapping_2d.fusion_mode').value
             )
             self.get_logger().info(
                 f"2D Mapping enabled: resolution={map_resolution}m/px, "

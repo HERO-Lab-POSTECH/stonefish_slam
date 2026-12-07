@@ -343,3 +343,17 @@ accumulator` 의 기존 `mean_err`)이 수정 전후 비교로 답한다 — 신
   (`cpp/octree_mapping.cpp`). 지우면 `voxel_labels` 도 같이 지워야 한다 —
   파이썬 경로에는 이미 그렇게 걸려 있다.
 
+
+## `mapping_2d.fusion_mode: max` 의 프레임 내부 중복 셀 — **원본 그대로 이식, 미수정 (2026-12-07)**
+
+- **파일**: `stonefish_slam/core/mapping_2d.py::_accumulate_keyframe_into_map` 의 `fusion_mode == 'max'` 분기.
+- **출처**: 김민종 colcon_ws2 (08-26~27 작업, 2026-12-07 수령) 이식 `feat/v27-scenario-port`.
+- **증상**: docstring 은 "셀이 지금까지의 가장 강한 관측을 유지한다" 인데, 그건 **프레임 사이**에서만
+  성립한다. 한 프레임 안에서 같은 셀에 샘플이 여럿 떨어지면 `map_flat[linear_indices] = new_intensities`
+  의 fancy-index 대입이 **마지막 것만** 남긴다(배열 순서 = fan 위→아래 = 먼 쪽→가까운 쪽). 실 설정에서
+  샘플 간격은 0.079 m × `sample_step` 2 × cos 30° ≈ 0.14 m 로 셀 0.2 m 보다 작아 흔히 일어난다.
+- **고정**: `test_mapping_2d_accumulation.py::test_max_fusion_keeps_the_strongest_sample_within_one_frame`
+  (strict xfail). 255 다음 120 을 한 셀에 넣으면 셀은 255 가 아니라 120 의 정규화값 32.9 를 갖는다.
+- **수정안**: `np.maximum.at(map_flat, linear_indices, intensities_valid)`. 이식 범위에서 동작을 바꾸지
+  않으려고 미수정 — 고치면 그 xfail 이 XPASS 로 실패하므로 함께 걷는다. 같은 last-write-wins 는 `ema`
+  분기에도 있으나(기존 동작) 거기는 "가장 강한 관측" 같은 약속이 없다.

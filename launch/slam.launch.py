@@ -59,6 +59,7 @@ MODE_PRESETS = {
 # The node validates the value and raises on an unknown one.
 PARAM_ARGS = {
     'mapping_pose_source': ('mapping.pose_source', str),
+    'map_fusion_2d': ('mapping_2d.fusion_mode', str),
 }
 
 
@@ -215,6 +216,10 @@ def generate_launch_description():
             'mapping_pose_source', default_value='',
             description="Pose the 2D/3D maps are built on: slam (factor graph) | odom (raw "
                         "dead reckoning; maps only, localization keeps running). "
+                        "Empty = config/slam.yaml"),
+        DeclareLaunchArgument(
+            'map_fusion_2d', default_value='',
+            description="2D map cell fusion: ema (moving average) | max (max-hold). "
                         "Empty = config/slam.yaml"),
         DeclareLaunchArgument(
             'update_method', default_value=_yaml_default_update_method(),

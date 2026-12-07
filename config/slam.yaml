@@ -195,6 +195,7 @@
       map_size: [4000, 4000]    # [width, height] pixels
       map_update_interval: 1    # update every N keyframes
       intensity_threshold: 10   # min intensity (0-255) for a pixel to count
+      fusion_mode: 'ema'        # 'ema' = moving average (alpha 0.3) | 'max' = max-hold (keeps sparse strong targets)
 
     # ==================== 3D mapping (OctoMap; method_*.yaml adds the per-method values) ====================
     mapping_3d:
