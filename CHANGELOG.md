@@ -95,6 +95,18 @@ All notable changes to this project will be documented in this file.
   `rotation_candidates: 1` 은 옛 동작과 정확히 같고, `use_dr_rotation`(회전 override)은
   탐색을 건너뛴다. 근거·측정 전문은 `.hq/community/posts/finding/019`.
 
+### Known issues
+
+- **소나–항법 짝 시각 (독립 검토 #2, 근본 고침은 다음 PR)** — `odom_type: odometry`(기본 · sim)의
+  동기화기 짝은 오래된 자세를 붙인다(sim 재생 측정: 평균 0.16–0.20 s, 최대 0.49 s; 정답 odometry 입력에서
+  키프레임 증분 오차 x 0.07 m · yaw 2–3°). 같은 보간(`SonarNavPairer`)을 sim 에 적용해 보았으나 노드가
+  실시간보다 느릴 때 입력 큐에서 항법 메시지를 잃어 퇴행했다(프레임 ~2100 개 중 1528 개 버림, 키프레임
+  152 → 94; 유지하면 평균 0.29 s 낡은 표본). 그래서 보간은 `odom_type: lignav` 에만 있다. 근본 고침은
+  항법 메시지를 잃지 않게 하는 것 — 항법 구독을 별도 콜백 그룹 · 다중 스레드 실행기로 분리하거나, 큐
+  깊이를 항법 속도 × 최대 처리 시간에서 유도한다(평가·위치 갈래).
+- lignav 보간의 효과(첫 pose 정렬 뒤 오차 개선)는 입증하지 못했다 — 같은 조건 번갈아 재생을 마치지
+  못했고, 재생에서 `dropped_gap`/`held` 가 남는다(위와 같은 원인으로 추정, 확인 안 함).
+
 ### Changed
 
 - **`odom_type: lignav` 의 소나–항법 짝은 소나 stamp 시각의 자세를 보간해 짓는다**
