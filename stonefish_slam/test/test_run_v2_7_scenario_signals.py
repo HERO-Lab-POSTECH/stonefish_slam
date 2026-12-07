@@ -50,6 +50,14 @@ def _alive(pid: int) -> bool:
         return False
 
 
+def _wait(condition, seconds, proc, out, what):
+    """Poll until `condition()`; fail with the script output when it does not come."""
+    deadline = time.time() + seconds
+    while not condition():
+        assert time.time() < deadline, f"timed out waiting for {what}:\n{out.read_text()}"
+        time.sleep(0.05)
+
+
 def test_second_and_third_signal_during_cleanup_do_not_skip_the_escalation(tmp_path):
     for bag in ("kaist", "lig"):
         (tmp_path / bag).mkdir()
@@ -67,24 +75,30 @@ def test_second_and_third_signal_during_cleanup_do_not_skip_the_escalation(tmp_p
                WS_SETUP=str(tmp_path / "setup.bash"), KAIST_BAG=str(tmp_path / "kaist"),
                LIG_BAG=str(tmp_path / "lig"), LOG_DIR=str(tmp_path / "log"),
                FAKE_SHARE=str(tmp_path / "share"), FAKE_PIDS=str(pids),
-               STOP_TIMEOUT="1", READY_TIMEOUT="20", OVERRIDE_CONFIG="x.yaml")
+               STOP_TIMEOUT="1", READY_TIMEOUT="60", OVERRIDE_CONFIG="x.yaml")
     with open(out, "w") as log:
         proc = subprocess.Popen(["bash", str(SCRIPT)], env=env, stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True)
         try:
-            deadline = time.time() + 20
-            while "[run] play LIG" not in out.read_text():
-                assert proc.poll() is None and time.time() < deadline, out.read_text()
-                time.sleep(0.1)
+            # Every wait is on an event, never a fixed delay: under load the script and the
+            # fakes start late, and a sleep-spaced signal can land before the cleanup began.
+            _wait(lambda: "[run] play LIG" in out.read_text() or proc.poll() is not None, 60,
+                  proc, out, "the script to start the players")
+            _wait(lambda: len(pids.read_text().split()) >= 4 if pids.exists() else False, 30,
+                  proc, out, "the four fake nodes to register")
             victims = [int(p) for p in pids.read_text().split()]
-            assert len(victims) >= 4, victims                  # launch, accumulator, two players
             assert all(_alive(p) for p in victims)
+            stoppable = [p for p in victims if Path(f"/proc/{p}/cmdline").read_bytes().startswith(b"sleep")]
+            assert stoppable, "the fake players and accumulator exec into sleep"
 
             proc.send_signal(signal.SIGINT)                    # starts the cleanup ...
-            for sig in (signal.SIGINT, signal.SIGTERM):        # ... and these arrive during it
-                time.sleep(0.6)
-                proc.send_signal(sig)
-            rc = proc.wait(timeout=30)
+            _wait(lambda: not all(_alive(p) for p in stoppable), 30, proc, out,
+                  "the cleanup to stop its first group")       # ... which has now installed its guard
+            proc.send_signal(signal.SIGINT)                    # second signal, mid-cleanup
+            _wait(lambda: "SIGTERM" in out.read_text(), 30, proc, out,
+                  "the escalation to reach SIGTERM")           # launch ignored SIGINT
+            proc.send_signal(signal.SIGTERM)                   # third, while waiting after SIGTERM
+            rc = proc.wait(timeout=60)
         finally:
             if proc.poll() is None:
                 proc.kill()
