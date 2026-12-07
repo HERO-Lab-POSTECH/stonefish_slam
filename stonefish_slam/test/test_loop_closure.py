@@ -203,9 +203,11 @@ def test_eligibility_needs_the_footprint_to_leave_and_candidates_come_back(lc, l
     assert 28 not in mod.left
     # lane 2 at x = 20 (heading -x, y = 3) looks back over the start of lane 1:
     # opposite heading, same floor patch
-    j, eov, cov = mod.select_candidate(20)
+    j, eov, cov, unseen = mod.select_candidate(20)
     assert eov > 0.0
     assert j <= 14 and poses[j].x() < 20.0
+    # the null pool's targets are the eligible keys with no expected overlap at all
+    assert j not in unseen and unseen and set(unseen) <= set(mod.left)
 
 
 def test_no_ground_truth_on_the_run_path():
@@ -213,6 +215,62 @@ def test_no_ground_truth_on_the_run_path():
     code = re.sub(r'(""".*?"""|#[^\n]*)', '', src, flags=re.S)
     for pat in (r'odometry', r'vehicle_synced', r'create_subscription', r'ground_truth', r'\bgt_', r'\bgt\b'):
         assert not re.search(pat, code), pat
+
+
+# ----------------------------------------------------------------------------- registration
+def _blobs(rng, n=250, lo=(-15, -18), hi=(50, 22), per=25, scale=0.4):
+    """Floor scene of rock-like blobs: n centres, `per` returns each (sonar sees extended objects)."""
+    c = rng.uniform(lo, hi, size=(n, 2))
+    return (np.repeat(c, per, axis=0) + rng.normal(scale=scale, size=(n * per, 2))).astype(np.float64)
+
+
+def _in_frame(points, pose):
+    c, s = np.cos(pose.theta()), np.sin(pose.theta())
+    d = points - [pose.x(), pose.y()]
+    return np.c_[c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]]
+
+
+def _mod(lc, rho_voxel=0.5):
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    return lc.LoopClosure(SimpleNamespace(keyframes=[]), SimpleNamespace(point_resolution=rho_voxel), sonar)
+
+
+def test_overlap_and_thinning(lc):
+    pts = np.array([[0.0, 0.0], [0.1, 0.1], [3.0, 0.0]])
+    assert len(lc.thin(pts, 0.25)) == 2
+    f = lc.overlap_fn(pts, pts, 0.25)
+    assert f([0.0, 0.0, 0.0]) == pytest.approx(1.0)
+    assert f([10.0, 0.0, 0.0]) == 0.0
+
+
+def test_local_max_from_the_prior_mean_finds_the_true_pose(lc):
+    rng = np.random.default_rng(21)
+    world = _blobs(rng, n=60, lo=(5, -12), hi=(30, 12))
+    truth = gtsam.Pose2(1.2, -0.6, 0.08)  # source keyframe in the target frame
+    src = _in_frame(world, truth) + rng.normal(scale=0.05, size=world.shape)
+    tgt = world + rng.normal(scale=0.05, size=world.shape)
+    mod = _mod(lc)
+    f = lc.overlap_fn(lc.thin(src, mod.rho), lc.thin(tgt, mod.rho), mod.rho)
+    mu = np.array([truth.x() + 0.9, truth.y() - 0.7, truth.theta() + 0.04])  # prediction 1.1 m off
+    x, ov = mod.local_max(f, mu, np.diag([1.0, 1.0, 0.01]))
+    assert np.hypot(x[0] - truth.x(), x[1] - truth.y()) < mod.rho
+    assert abs(x[2] - truth.theta()) < 0.02
+    assert ov > 0.8
+
+
+def test_peak_cov_is_long_along_a_sliding_floor_and_short_across(lc):
+    """Parallel stripes along x: sliding along them keeps the overlap, a step across loses it.
+    Along x the half-width runs to the prior's own box, so sigma_x returns the prior sigma."""
+    xs = np.arange(0.0, 30.0, 0.05)
+    pts = np.vstack([np.c_[xs, np.full_like(xs, y)] for y in (8.0, 10.0, 12.0, 14.0)])
+    mod = _mod(lc)
+    f = lc.overlap_fn(pts, pts, mod.rho)
+    prior = np.diag([4.0, 4.0, 0.01])
+    cov = mod.peak_cov(f, np.zeros(3), 0.5, pts, prior)
+    assert np.sqrt(cov[0, 0]) == pytest.approx(2.0, rel=0.05)
+    assert np.sqrt(cov[1, 1]) < 0.1
+    assert np.sqrt(cov[2, 2]) < 0.1
 
 
 # ----------------------------------------------------------------------------- end to end
@@ -232,17 +290,13 @@ class _KF:
             self.cov = new_cov
 
 
-def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
-    """Synthetic floor features, a two-lane lawnmower with drifting odometry: every loop the
-    module inserts must be within 1 m / 5 deg of the true relative pose (the replay
-    evaluation's definition of a correct loop)."""
+def _run_lawnmower(lc, load_localization, scan):
+    """Two-lane lawnmower with heading-biased odometry; scan(k, pose, band) -> points (sensor frame)."""
     loc_mod = load_localization
     types_mod = sys.modules['stonefish_slam.core.types']
     fg_mod = sys.modules['stonefish_slam.core.factor_graph']
-    rng = np.random.default_rng(7)
     h, tilt, vfov, hfov = 5.0, np.radians(30), np.radians(20), np.radians(130)
     band = lc.footprint_band(h, tilt, vfov, 0.5, 40.0)
-    landmarks = rng.uniform([-15, -18], [50, 22], size=(1800, 2))
     truth = _lawnmower()
     fg = fg_mod.FactorGraph()
     odom_sig = np.array([0.1, 0.1, 0.01])
@@ -251,22 +305,15 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
                         odom_model=m, icp_odom_model=m)
     loc = loc_mod.Localization(fg)
     loc.icp_odom_sigmas = list(odom_sig)
-    # as SLAMNode does; the C++ ICP refuses to run without a matcher chain
-    loc.icp.loadFromYaml(str(MOD_PATH.parents[2] / 'config' / 'icp.yaml'))
     sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
     logs = []
-    mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, cov_samples=20,
-                         log=logs.append)
+    mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, log=logs.append)
     dr = dr_prev = truth[0]
     for k, p in enumerate(truth):
         if k:  # odometry with a heading bias: the drift a loop must undo
             inc = truth[k - 1].between(p)
             dr = dr.compose(gtsam.Pose2(inc.x(), inc.y(), inc.theta() + 0.004))
-        c, s = np.cos(p.theta()), np.sin(p.theta())
-        d = landmarks - [p.x(), p.y()]
-        local = np.c_[c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]]
-        keep = lc.in_footprint(local, band, hfov / 2)
-        pts = (local[keep] + rng.normal(scale=0.05, size=(keep.sum(), 2))).astype(np.float32)
+        pts = scan(k, p, band, hfov).astype(np.float32)
         if not fg.keyframes:
             kf = _KF(types_mod.Keyframe, k, dr, pts)
             fg.add_prior_factor(kf)
@@ -277,7 +324,23 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
         fg.update_graph(kf)
         mod.on_keyframe(attempt=k >= 18, altitude=h)
     assert mod.counters['error'] == 0, [s for s in logs if 'error' in s][:3]
-    assert mod.counters['inserted'] >= 2, logs[-5:]
+    return mod, fg, truth, logs
+
+
+def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
+    """Synthetic rock-like blobs re-observed with dropout: every loop the module inserts must be
+    within 1 m / 5 deg of the true relative pose (the replay evaluation's definition of a
+    correct loop), and some must go in."""
+    rng = np.random.default_rng(7)
+    world = _blobs(rng)
+
+    def scan(k, p, band, hfov):
+        local = _in_frame(world, p)
+        keep = lc.in_footprint(local, band, hfov / 2) & (rng.random(len(local)) < 0.7)
+        return local[keep] + rng.normal(scale=0.05, size=(keep.sum(), 2))
+
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, scan)
+    assert mod.counters['inserted'] >= 2, (mod.counters, logs[-5:])
     errs = []
     for s_key, cons in enumerate(fg.keyframes):
         for t_key, z in cons.constraints:
@@ -286,6 +349,22 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
     # "correct loop" as in the replay evaluation (tracks/loop.md T1, PLAN §2.1 tau): 1 m, 5 deg
     bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
     assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
+
+
+def test_end_to_end_independent_speckle_closes_nothing(lc, load_localization):
+    """Every keyframe fills its fan with fresh speckle (the v2.7 picture without structure):
+    the observed overlap is drawn from the null itself, so nothing may go in."""
+    rng = np.random.default_rng(8)
+
+    def scan(k, p, band, hfov):
+        n = 1500
+        r = np.sqrt(rng.uniform(band[0] ** 2, band[1] ** 2, n))
+        b = rng.uniform(-hfov / 2, hfov / 2, n)
+        return np.c_[r * np.cos(b), r * np.sin(b)]
+
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, scan)
+    assert mod.counters['attempted'] > 0 and mod.counters['no_candidate'] < mod.counters['attempted']
+    assert mod.counters['inserted'] == 0, (mod.counters, [s for s in logs if 'insert' in s])
 
 
 def test_dump_records_every_keyframe_and_pose_factor(lc, load_localization, tmp_path):
@@ -315,73 +394,3 @@ def test_dump_records_every_keyframe_and_pose_factor(lc, load_localization, tmp_
     assert sorted(r[1] for r in facs) == ['BetweenFactorPose2'] * 5 + ['PriorFactorPose2']
     between = [r for r in facs if r[1] == 'BetweenFactorPose2']
     assert all(np.allclose(r[4], np.diag([0.05, 0.05, 0.005]) ** 2) for r in between)
-
-
-def test_icp_sample_cov_does_not_wrap_at_pi(lc):
-    """Opposite-heading loop: ICP results straddle +-pi. The legacy raw-angle MinCovDet mean
-    lands between them (the end-to-end test measured 112 deg off); the tangent fit must not."""
-    rng = np.random.default_rng(5)
-    truth = gtsam.Pose2(2.0, -1.0, np.pi - 0.002)
-    results = [truth.compose(gtsam.Pose2.Expmap(rng.normal(scale=[0.05, 0.05, 0.01]))) for _ in range(20)]
-    assert min(r.theta() for r in results) < 0 < max(r.theta() for r in results)  # straddles the wrap
-
-    class _ICP:
-        def __init__(self):
-            self.k = 0
-
-        def compute(self, src, tgt, guess):
-            r = results[self.k]
-            self.k += 1
-            return 'success', r.matrix()
-
-    loc = SimpleNamespace(icp=_ICP(), icp_odom_sigmas=[1e-3, 1e-3, 1e-4])
-    mod = lc.LoopClosure(SimpleNamespace(keyframes=[]), loc, dict(horizontal_fov=2.0, vertical_fov=0.3,
-                                                                    tilt=0.5, range_min=0.5, range_max=40.0))
-    msg, z, cov = mod.icp_sample_cov(np.zeros((3, 2)), np.zeros((3, 2)), [gtsam.Pose2()] * len(results))
-    assert msg == 'success'
-    e = truth.between(z)
-    assert abs(e.theta()) < 0.02 and np.hypot(e.x(), e.y()) < 0.1
-    assert np.sqrt(cov[2, 2]) < 0.05
-
-
-def _loc_with_icp(load_localization):
-    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
-    fg = fg_mod.FactorGraph()
-    loc = load_localization.Localization(fg)
-    loc.icp.loadFromYaml(str(MOD_PATH.parents[2] / 'config' / 'icp.yaml'))
-    return fg, loc
-
-
-def _fan(rng, n, r0=12.0, r1=36.0, half=np.radians(58)):
-    r = np.sqrt(rng.uniform(r0 ** 2, r1 ** 2, n))
-    b = rng.uniform(-half, half, n)
-    return np.c_[r * np.cos(b), r * np.sin(b)].astype(np.float32)
-
-
-def test_structure_test_rejects_two_filled_fans(lc, load_localization):
-    """Independent speckle filling the same fan (the v2.7 picture): no shared structure."""
-    fg, loc = _loc_with_icp(load_localization)
-    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
-                 range_min=0.5, range_max=40.0)
-    mod = lc.LoopClosure(fg, loc, sonar)
-    rng = np.random.default_rng(11)
-    src, tgt = _fan(rng, 4000), _fan(rng, 4000)
-    p, ov, ov_null = mod.structure_test(src, tgt, gtsam.Pose2(), seed=1)
-    assert p > 1 - mod.confidence, (p, ov, ov_null)
-
-
-def test_structure_test_accepts_shared_landmarks(lc, load_localization):
-    """The same sparse landmarks seen twice (5 cm noise), aligned: structure, not shape."""
-    fg, loc = _loc_with_icp(load_localization)
-    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
-                 range_min=0.5, range_max=40.0)
-    mod = lc.LoopClosure(fg, loc, sonar)
-    rng = np.random.default_rng(12)
-    world = _fan(rng, 150)
-    rel = gtsam.Pose2(1.5, -0.8, 0.1)  # pose of the source in the target frame
-    c, s = np.cos(rel.theta()), np.sin(rel.theta())
-    d = world - [rel.x(), rel.y()]
-    src = np.c_[c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]] + rng.normal(scale=0.05, size=d.shape)
-    tgt = world + rng.normal(scale=0.05, size=world.shape)
-    p, ov, ov_null = mod.structure_test(src.astype(np.float32), tgt.astype(np.float32), rel, seed=2)
-    assert p <= 1 - mod.confidence, (p, ov, ov_null)

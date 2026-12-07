@@ -8,7 +8,7 @@ dropped frames) does not enter an on/off comparison — at a fraction of a bag r
 
 usage:
   loop_closure_offline.py DUMP OUT.npz [--method off|probabilistic] [--try-interval N]
-      [--confidence 0.99] [--min-pcm 4] [--pcm-window 10] [--source-frames 3] [--cov-samples 30]
+      [--confidence 0.99] [--min-pcm 4] [--pcm-window 10] [--source-frames 3] [--null-per-attempt 5]
       [--icp-config FILE] [--sonar TILT_DEG,VFOV_DEG,HFOV_DEG,RMIN,RMAX] [--noise ICP|ODOM|PRIOR sigmas]
       [--log OUT.log]
 
@@ -74,7 +74,7 @@ def main():
     ap.add_argument('--min-pcm', type=int, default=4)
     ap.add_argument('--pcm-window', type=int, default=10)
     ap.add_argument('--source-frames', type=int, default=3)
-    ap.add_argument('--cov-samples', type=int, default=30)
+    ap.add_argument('--null-per-attempt', type=int, default=5)
     ap.add_argument('--icp-config', default='')
     ap.add_argument('--sonar', default='30,20,130,0.5,40')
     ap.add_argument('--prior', default='0.1,0.1,0.01')
@@ -114,7 +114,7 @@ def main():
         lc = LoopClosure(fg, loc, dict(horizontal_fov=np.radians(hfov), vertical_fov=np.radians(vfov),
                                        tilt=np.radians(tilt), range_min=rmin, range_max=rmax),
                          confidence=a.confidence, min_pcm=a.min_pcm, pcm_window=a.pcm_window,
-                         source_frames=a.source_frames, cov_samples=a.cov_samples,
+                         source_frames=a.source_frames, null_per_attempt=a.null_per_attempt,
                          log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
 
     online = []

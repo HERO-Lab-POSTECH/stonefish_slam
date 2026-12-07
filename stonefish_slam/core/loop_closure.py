@@ -1,7 +1,8 @@
 """Probabilistic loop closure for the forward-looking-sonar pose graph.
 
 Replaces the hand gates of the legacy NSSM path (``SLAMNode.add_nonsequential_scan_matching``)
-with tests derived from the pose uncertainty, at one confidence level shared with PCM:
+with tests derived from the pose uncertainty and from the run's own data, at one confidence
+level shared with PCM:
 
 1. **Eligibility** — a past keyframe j can close a loop only after the vehicle's sonar
    footprint has left j's footprint entirely once (estimated poses). This replaces the
@@ -10,17 +11,25 @@ with tests derived from the pose uncertainty, at one confidence level shared wit
 2. **Candidate** — for every eligible j, the expected footprint overlap E[ov] between the
    newest keyframe i and j under the relative-pose distribution N(mu, Sigma) (unscented
    sigma points). The j with the largest E[ov] is tried; E[ov] == 0 means no attempt.
-3. **Initialisation** — the existing SHGO global search, inside the chi-square box of
-   Sigma instead of +-5 sigma.
-4. **Registration and covariance** — multi-start ICP + MinCovDet sample covariance, fitted
-   in the SE(2) tangent space so opposite-heading loops (theta near +-pi) do not wrap
-   (``LoopClosure.icp_sample_cov``; ``Localization.compute_icp_with_cov`` fits raw angles).
-5. **Verification** — Mahalanobis test of the ICP result against the graph prediction,
-   d^2 = e^T (Sigma_prior + Sigma_icp)^-1 e <= chi2_3(confidence); replaces the 5 m / 30 deg
-   and overlap-count gates. Then a permutation test that the overlap at the result comes
-   from shared world structure and not from the sonar fan's shape (``structure_test``),
-   at the same confidence.
-6. **Consistency** — PCM (Mangelson et al., ICRA 2018) with the paper's error covariance:
+3. **Registration** — the local maximum, nearest the graph's prediction mu, of the overlap
+   f(x) = fraction of source points with a target point within rho (Nelder-Mead from mu).
+   rho is half the configured voxel size (``point_downsample_resolution``): a point and its
+   re-observation fall within half a voxel. Measured on v2.7 (tracks/loop.md §6.3): the
+   previous global search (SHGO grid + ICP) locked onto the sonar fan's shape 6 m off; the
+   local maximum from mu is within 1 m of the true relative pose for 77 % of candidates.
+4. **Significance** — f at the result against an empirical null: the same local search from
+   the same mu against keyframes that cannot share the view (E[ov] = 0). p = (1 + #{null >=
+   observed}) / (N + 1) <= 1 - confidence, with at least 1/(1 - confidence) - 1 null draws.
+   The pool grows with every attempt, so candidates still waiting for PCM are re-tested
+   against it before each PCM run (on v2.7 the three candidates verified against the first
+   ~100 draws were the three wrong ones).
+5. **Covariance** — along each axis, the half-width of the region where f stays above the
+   null's critical value (the same quantile as the test), as the chi-square half-width;
+   capped by the prior's own box. A floor band that slides along-track gives a long
+   along-track axis by itself.
+6. **Verification** — Mahalanobis test against the graph prediction,
+   d^2 = e^T (Sigma_prior + Sigma_z)^-1 e <= chi2_3(confidence).
+7. **Consistency** — PCM (Mangelson et al., ICRA 2018) with the paper's error covariance:
    both measurements plus the two path covariances (target-target and source-source),
    taken from the joint marginals of the iSAM2 graph. The window counts candidates, so
    it no longer collapses when ``nssm.try_interval`` > 1.
@@ -32,17 +41,16 @@ covariances, the sonar points and the altimeter.
 from __future__ import annotations
 
 import logging
-import time
 from collections import defaultdict, deque
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import gtsam
 import numpy as np
-from scipy.optimize import shgo
+from scipy.optimize import minimize
+from scipy.spatial import cKDTree
 from scipy.stats import chi2
-from sklearn.covariance import MinCovDet
 
-from stonefish_slam.core.types import STATUS, ICPResult, InitializationResult
 from stonefish_slam.utils.conversions import X
 
 _log = logging.getLogger('LoopClosure')
@@ -204,42 +212,68 @@ def _stamp(t) -> float:
 
 
 # --------------------------------------------------------------------------- the module
+
+
+def overlap_fn(source: np.ndarray, target: np.ndarray, rho: float):
+    """f(x) = fraction of source points, placed at pose x in the target frame, with a target
+    point within rho."""
+    tree = cKDTree(target)
+
+    def f(x) -> float:
+        c, s = np.cos(x[2]), np.sin(x[2])
+        q = np.c_[x[0] + c * source[:, 0] - s * source[:, 1], x[1] + s * source[:, 0] + c * source[:, 1]]
+        d, _ = tree.query(q, distance_upper_bound=rho)
+        return float(np.mean(np.isfinite(d)))
+    return f
+
+
+def thin(points: np.ndarray, rho: float) -> np.ndarray:
+    """One point per rho x rho cell."""
+    if len(points) == 0:
+        return points
+    _, idx = np.unique(np.floor(points / rho).astype(np.int64), axis=0, return_index=True)
+    return points[idx]
+
+
 class LoopClosure:
     """Uncertainty-gated loop closure with PCM. One instance per SLAM node.
 
     Args:
         fg: FactorGraph (keyframes, ISAM2, factor insertion, Bron-Kerbosch).
-        localization: Localization (point aggregation, SHGO cost, multi-start ICP).
+        localization: Localization — only its ``point_resolution`` is read (rho = half of it).
         sonar: dict with horizontal_fov, vertical_fov, tilt (rad), range_min, range_max (m).
-        confidence: one level for every chi-square test here (search box, verification, PCM).
+        confidence: one level for every test here (significance, verification, PCM).
         min_pcm: minimum clique size to accept (kept from the legacy path, finding/048).
         pcm_window: number of verified candidates kept for PCM (a compute bound for the
             max-clique search, not a decision threshold).
         source_frames: keyframes aggregated into each side's cloud.
-        cov_samples: multi-start ICP runs for the sample covariance.
+        null_per_attempt: null draws added per attempt once the pool holds the minimum
+            (a compute bound; the first attempt draws the whole minimum).
         log: callable for one-line instrumentation (the node passes get_logger().info).
         dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
-            and every
-            factor pushed to ISAM2 is appended to this file (pickle records), so the graph can
-            be rebuilt offline and loop-closure variants compared on identical input
+            and every factor pushed to ISAM2 is appended to this file (pickle records), so the
+            graph can be rebuilt offline and loop-closure variants compared on identical input
             (scripts/loop_closure_offline.py).
     """
 
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
                  min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
-                 cov_samples: int = 30, log: Optional[Callable[[str], None]] = None,
+                 null_per_attempt: int = 5, log: Optional[Callable[[str], None]] = None,
                  dump_path: str = ''):
         self.fg = fg
         self.loc = localization
+        self.rho = 0.5 * float(getattr(localization, 'point_resolution', 0.5) or 0.5)
         self.half_fov = 0.5 * sonar['horizontal_fov']
         self.sonar = sonar
         self.confidence = confidence
         self.chi2_3 = float(chi2.ppf(confidence, 3))
         self.box_k = float(np.sqrt(self.chi2_3))
+        self.null_min = int(np.ceil(1.0 / (1.0 - confidence))) - 1   # 99 at 0.99
+        self.null = deque(maxlen=10 * self.null_min)
+        self.null_per_attempt = max(1, int(null_per_attempt))
         self.min_pcm = int(min_pcm)
         self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm)))
         self.source_frames = max(1, int(source_frames))
-        self.cov_samples = int(cov_samples)
         self.log = log or _log.info
         self.band = {}        # key -> footprint band (g_min, g_max)
         self.samples = {}     # key -> footprint samples in its own frame
@@ -250,8 +284,8 @@ class LoopClosure:
         self.dumped_keys = 0
         self.dumped_factors = 0
         self.counters = {k: 0 for k in (
-            'attempted', 'no_candidate', 'init_fail', 'icp_fail', 'gate_reject', 'no_structure',
-            'verified', 'inserted', 'pcm_runs', 'marginals_fallback', 'error')}
+            'attempted', 'no_candidate', 'few_points', 'null_warmup', 'no_structure', 'gate_reject',
+            'verified', 'retest_drop', 'inserted', 'pcm_runs', 'marginals_fallback', 'error')}
 
     # ----------------------------------------------------------------- eligibility
     def _register(self, key: int, altitude) -> None:
@@ -299,7 +333,11 @@ class LoopClosure:
         return np.asarray(cov) if cov is not None else self.fg._default_covariance()
 
     def select_candidate(self, i: int):
-        """Eligible j with the largest expected footprint overlap, or None."""
+        """Eligible j with the largest expected footprint overlap, or None.
+
+        Returns (j, E[ov], Sigma_rel, keys with E[ov] = 0) — the last are the null pool's
+        source: places the newest keyframe cannot be seeing.
+        """
         first_source = i - self.source_frames + 1
         half = self.source_frames // 2
         eligible = [j for j in self.left if j + half < first_source]
@@ -318,112 +356,78 @@ class LoopClosure:
         k = int(np.argmax(eov))
         if eov[k] <= 0.0:
             return None
-        return eligible[k], float(eov[k]), covs[k]
+        unseen = [j for j, e in zip(eligible, eov) if e == 0.0]
+        return eligible[k], float(eov[k]), covs[k], unseen
 
     # ----------------------------------------------------------------- registration
-    def _initialize(self, i: int, j: int, cov_rel: np.ndarray) -> InitializationResult:
-        loc, kfs = self.loc, self.fg.keyframes
-        ret = InitializationResult()
-        ret.status = STATUS.SUCCESS
-        ret.source_key, ret.target_key = i, j
-        ret.source_pose, ret.target_pose = kfs[i].pose, kfs[j].pose
-        ret.estimated_source_pose = ret.source_pose
-        ret.cov = cov_rel
-        ret.source_points = loc.get_points(range(i, max(i - self.source_frames, -1), -1), i)
-        # Same aggregation size on both sides. select_candidate keeps j + half before the
-        # first source frame, so the two clouds never share a keyframe.
+    def cloud(self, ref: int, keys) -> np.ndarray:
+        """Points of ``keys`` in keyframe ``ref``'s frame (current estimates), thinned at rho."""
+        kfs = self.fg.keyframes
+        out = []
+        for k in keys:
+            if 0 <= k < len(kfs):
+                rel = kfs[ref].pose.between(kfs[k].pose)
+                c, s = np.cos(rel.theta()), np.sin(rel.theta())
+                p = np.asarray(kfs[k].points, np.float64)
+                if len(p):
+                    out.append(np.c_[rel.x() + c * p[:, 0] - s * p[:, 1], rel.y() + s * p[:, 0] + c * p[:, 1]])
+        return thin(np.vstack(out), self.rho) if out else np.zeros((0, 2))
+
+    def target_keys(self, j: int):
         half = self.source_frames // 2
-        ret.target_points = loc.get_points(range(max(0, j - half), j + half + 1), j)
-        if len(ret.source_points) < 3 or len(ret.target_points) < 3:
-            ret.status = STATUS.NOT_ENOUGH_POINTS
-            ret.status.description = f"source {len(ret.source_points)} target {len(ret.target_points)}"
-            return ret
-        t_std = np.sqrt(np.max(np.linalg.eigvalsh(cov_rel[:2, :2])))
-        r_std = np.sqrt(cov_rel[2, 2])
-        stds = np.array([t_std, t_std, r_std])
-        bounds = np.c_[-self.box_k * stds, self.box_k * stds]
-        subroutine, samples = loc.get_matching_cost_subroutine1(
-            ret.source_points, ret.source_pose, ret.target_points, ret.target_pose, cov_rel)
-        n, iters, ftol = loc.nssm_params.initialization_params
-        result = shgo(func=subroutine, bounds=bounds, n=n, iters=iters, sampling_method='sobol',
-                      minimizer_kwargs={'options': {'ftol': ftol}})
-        if not result.success:
-            ret.status = STATUS.INITIALIZATION_FAILURE
-            ret.status.description = str(result.message)
-            return ret
-        ret.estimated_source_pose = ret.source_pose.compose(gtsam.Pose2(*result.x))
-        ret.source_pose_samples = np.array(samples)
-        return ret
+        return range(j - half, j + half + 1)
 
-    def icp_sample_cov(self, source: np.ndarray, target: np.ndarray, guesses):
-        """Multi-start ICP; mean and covariance of the converged results on SE(2).
+    def local_max(self, f, mu: np.ndarray, cov: np.ndarray):
+        """Nelder-Mead on -f from the prior mean, initial simplex = the prior's 1-sigma steps.
 
-        ``Localization.compute_icp_with_cov`` fits MinCovDet to raw (x, y, theta): for a loop
-        seen with opposite headings theta sits near +-pi, the samples straddle the wrap and
-        the fitted mean angle lands anywhere in between (measured: 112 deg off on the
-        end-to-end test, translation still right) with a variance that lets it through
-        every chi-square test. Here every sample is a tangent vector Log(ref^-1 T) at the
-        best-cost start ref, so nothing wraps; the mean is ref Exp(m) and the covariance is
-        moved to the mean's tangent space. Same 2 s budget and the same floor
-        (``slam_icp_noise``) as the legacy function.
-
-        Returns (message, Pose2 or None, 3x3 covariance or None).
+        xatol rho/4 and maxfev 400 are numerical settings (resolution, compute bound).
         """
-        src, tgt = np.asarray(source, np.float32), np.asarray(target, np.float32)
-        samples, start = [], time.time()
-        for g in guesses:
-            msg, T = self.loc.icp.compute(src, tgt, g.matrix())
-            if msg == 'success':
-                samples.append(gtsam.Pose2(float(T[0, 2]), float(T[1, 2]), float(np.arctan2(T[1, 0], T[0, 0]))))
-            if time.time() - start >= 2.0:
-                break
-        if len(samples) < 5:
-            return 'Too few samples for covariance computation', None, None
-        ref = samples[0]
-        xi = np.array([gtsam.Pose2.Logmap(ref.between(s)) for s in samples])
-        try:
-            fit = MinCovDet(store_precision=False, support_fraction=0.8).fit(xi)
-        except (ValueError, np.linalg.LinAlgError):
-            return 'Failed to calculate covariance', None, None
-        step = gtsam.Pose2.Expmap(fit.location_)
-        A = se2_adjoint(step.inverse())
-        cov = A @ fit.covariance_ @ A.T
-        floor = np.diag(self.loc.icp_odom_sigmas) ** 2
-        if np.linalg.det(cov) < np.linalg.det(floor):
-            cov = floor
-        return 'success', ref.compose(step), 0.5 * (cov + cov.T)
+        sx = float(np.sqrt(max(cov[0, 0], cov[1, 1])))
+        st = float(np.sqrt(cov[2, 2]))
+        simplex = np.array([mu, mu + [sx, 0, 0], mu + [0, sx, 0], mu + [0, 0, st]])
+        res = minimize(lambda x: -f(x), mu, method='Nelder-Mead',
+                       options={'xatol': self.rho / 4, 'fatol': 1e-4, 'initial_simplex': simplex,
+                                'maxfev': 400})
+        return np.asarray(res.x, float), -float(res.fun)
 
-    def structure_test(self, source: np.ndarray, target: np.ndarray, z: gtsam.Pose2, seed: int):
-        """Is the alignment driven by shared world structure, or by the footprint shape alone?
-
-        Two dense clouds that each fill the sonar fan overlap well wherever the fans overlap,
-        so ICP can lock onto the fan shape (measured on v2.7: ~13,000 points per keyframe,
-        88 % of them in body-frame cells occupied in over a quarter of all keyframes; every
-        loop PCM accepted was 2-10 m off). Permutation test: keep each target point's range
-        and redraw its bearing uniformly over the target's bearing span — the fan shape and
-        the point density stay, the world structure goes. ICP from the same pose z on each
-        permuted target gives the null overlaps. p = (1 + #{null >= observed}) / (K + 1)
-        with K = 1/(1 - confidence) - 1, the fewest draws that can reach p = 1 - confidence.
-
-        Returns (p, observed overlap fraction, median null overlap fraction).
-        """
-        src, tgt = np.asarray(source, np.float32), np.asarray(target, np.float32)
-        n = max(len(src), 1)
-        m_obs = self.loc.get_overlap(src, tgt, source_pose=z) / n
-        r = np.hypot(tgt[:, 0], tgt[:, 1])
-        b = np.arctan2(tgt[:, 1], tgt[:, 0])
+    def add_null(self, source: np.ndarray, mu: np.ndarray, cov: np.ndarray, unseen, seed: int) -> None:
+        """Null draws: the same local search from the same mu against places not in view."""
+        if not unseen:
+            return
+        need = max(self.null_per_attempt, self.null_min - len(self.null))
         rng = np.random.default_rng(seed)
-        k_draws = int(np.ceil(1.0 / (1.0 - self.confidence))) - 1
-        null = []
-        for _ in range(k_draws):
-            bp = rng.uniform(b.min(), b.max(), size=len(b))
-            perm = np.c_[r * np.cos(bp), r * np.sin(bp)].astype(np.float32)
-            msg, T = self.loc.icp.compute(src, perm, z.matrix())
-            pose = gtsam.Pose2(float(T[0, 2]), float(T[1, 2]), float(np.arctan2(T[1, 0], T[0, 0]))) \
-                if msg == 'success' else z
-            null.append(self.loc.get_overlap(src, perm, source_pose=pose) / n)
-        null = np.asarray(null)
-        return (1.0 + np.sum(null >= m_obs)) / (k_draws + 1.0), float(m_obs), float(np.median(null))
+        for k in rng.choice(unseen, size=need, replace=len(unseen) < need):
+            target = self.cloud(int(k), self.target_keys(int(k)))
+            if len(target) >= 3:
+                self.null.append(self.local_max(overlap_fn(source, target, self.rho), mu, cov)[1])
+
+    def peak_cov(self, f, z: np.ndarray, crit: float, source: np.ndarray, cov_prior: np.ndarray) -> np.ndarray:
+        """Diagonal covariance from where f stays significant around z.
+
+        Along each tangent axis (both ways, step rho; theta step rho / median source range)
+        walk until f drops below the null's critical value or the prior's chi-square box ends.
+        The half-width is taken as box_k sigma — the same chi-square half-width every other
+        test here uses. A floor sliding along-track gives a long along-track axis by itself.
+        """
+        r_typ = float(np.median(np.hypot(source[:, 0], source[:, 1]))) if len(source) else 1.0
+        steps = np.array([self.rho, self.rho, self.rho / max(r_typ, self.rho)])
+        limits = self.box_k * np.sqrt(np.clip(np.diag(cov_prior), 1e-12, None))
+        zp = gtsam.Pose2(*z)
+        sig = np.zeros(3)
+        for a in range(3):
+            half = []
+            for sign in (1.0, -1.0):
+                t = steps[a]
+                while t < limits[a]:
+                    d = np.zeros(3)
+                    d[a] = sign * t
+                    p = zp.compose(gtsam.Pose2.Expmap(d))
+                    if f([p.x(), p.y(), p.theta()]) < crit:
+                        break
+                    t += steps[a]
+                half.append(min(t, limits[a]))
+            sig[a] = max(np.mean(half), steps[a]) / self.box_k
+        return np.diag(sig ** 2)
 
     # ----------------------------------------------------------------- PCM
     def _path_cov_fn(self):
@@ -527,6 +531,15 @@ class LoopClosure:
             for r in recs:
                 pickle.dump(r, fh)
 
+
+    def p_value(self, ov: float) -> float:
+        """(1 + #{null >= ov}) / (N + 1): the permutation-style p of an observed overlap."""
+        null = np.asarray(self.null)
+        return float((1.0 + np.sum(null >= ov)) / (len(null) + 1.0))
+
+    def significant(self, ov: float) -> bool:
+        return len(self.null) >= self.null_min and self.p_value(ov) <= 1.0 - self.confidence
+
     def _on_keyframe(self, attempt: bool, altitude) -> bool:
         self.dump(altitude)
         self.observe(altitude)
@@ -541,43 +554,55 @@ class LoopClosure:
             self.counters['no_candidate'] += 1
             self.log(f"[LOOP] key={i} src_t={src_t:.3f} stage=no_candidate eligible={len(self.left)}")
             return False
-        j, eov, cov_rel = cand
+        j, eov, cov_rel, unseen = cand
         tgt_t = _stamp(kfs[j].time)
         head = f"[LOOP] key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
         prior = kfs[j].pose.between(kfs[i].pose)
+        mu = np.array([prior.x(), prior.y(), prior.theta()])
         pr = f"pred={prior.x():.3f},{prior.y():.3f},{prior.theta():.4f} " \
              f"sp={np.sqrt(cov_rel[0, 0]):.3f},{np.sqrt(cov_rel[1, 1]):.3f},{np.sqrt(cov_rel[2, 2]):.4f}"
-        init = self._initialize(i, j, cov_rel)
-        if not init.status:
-            self.counters['init_fail'] += 1
-            self.log(f"{head} stage=init_fail why={init.status.description} {pr}")
+        source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
+        target = self.cloud(j, self.target_keys(j))
+        if len(source) < 3 or len(target) < 3:
+            self.counters['few_points'] += 1
+            self.log(f"{head} stage=few_points src={len(source)} tgt={len(target)} {pr}")
             return False
-        ret = ICPResult(init, use_samples=True)
-        guesses = (ret.initial_transforms or [])[: self.cov_samples]
-        msg, z, cov = self.icp_sample_cov(ret.source_points, ret.target_points, guesses)
-        if msg != 'success':
-            self.counters['icp_fail'] += 1
-            self.log(f"{head} stage=icp_fail why={msg} {pr}")
+        f = overlap_fn(source, target, self.rho)
+        x, ov = self.local_max(f, mu, cov_rel)
+        z = gtsam.Pose2(*x)
+        self.add_null(source, mu, cov_rel, unseen, seed=i * 100003 + j)
+        null = np.asarray(self.null)
+        zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} ov={ov:.3f}"
+        if len(null) < self.null_min:
+            self.counters['null_warmup'] += 1
+            self.log(f"{head} stage=null_warmup null={len(null)} {zs} {pr}")
             return False
-        ret.estimated_transform, ret.cov = z, np.asarray(cov)
+        p = self.p_value(ov)
+        crit = float(np.quantile(null, self.confidence))
+        st = f"p={p:.4f} crit={crit:.3f} null_med={np.median(null):.3f}"
+        if not self.significant(ov):
+            self.counters['no_structure'] += 1
+            self.log(f"{head} stage=no_structure {st} {zs} {pr}")
+            return False
+        cov = self.peak_cov(f, x, crit, source, cov_rel)
         e = gtsam.Pose2.Logmap(prior.between(z))
-        d2 = mahalanobis2(e, cov_rel + ret.cov)
-        zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} " \
-             f"sz={np.sqrt(ret.cov[0, 0]):.3f},{np.sqrt(ret.cov[1, 1]):.3f},{np.sqrt(ret.cov[2, 2]):.4f}"
+        d2 = mahalanobis2(e, cov_rel + cov)
+        zs += f" sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
         if d2 > self.chi2_3:
             self.counters['gate_reject'] += 1
-            self.log(f"{head} stage=gate_reject d2={d2:.2f} {zs} {pr}")
-            return False
-        p, m_obs, m_null = self.structure_test(ret.source_points, ret.target_points, z, seed=i * 100003 + j)
-        st = f"p={p:.3f} ov={m_obs:.3f} ov_null={m_null:.3f}"
-        if p > 1.0 - self.confidence:
-            self.counters['no_structure'] += 1
-            self.log(f"{head} stage=no_structure d2={d2:.2f} {st} {zs} {pr}")
+            self.log(f"{head} stage=gate_reject d2={d2:.2f} {st} {zs} {pr}")
             return False
         self.counters['verified'] += 1
         self.log(f"{head} stage=verified d2={d2:.2f} {st} {zs} {pr}")
-        ret.src_t, ret.tgt_t = src_t, tgt_t
-        self.queue.append(ret)
+        self.queue.append(SimpleNamespace(source_key=i, target_key=j, estimated_transform=z, cov=cov,
+                                          inserted=False, src_t=src_t, tgt_t=tgt_t, ov=ov))
+        # Re-test the waiting candidates against the pool as it is now: one verified early was
+        # tested against the first ~100 null draws only.
+        kept = [r for r in self.queue if r.inserted or self.significant(r.ov)]
+        if len(kept) < len(self.queue):
+            self.counters['retest_drop'] += len(self.queue) - len(kept)
+            self.log(f"[LOOP] retest dropped={[(r.source_key, r.target_key) for r in self.queue if r not in kept]}")
+            self.queue = deque(kept, maxlen=self.queue.maxlen)
         clique, size = self.run_pcm()
         inserted = 0
         for idx in clique:
