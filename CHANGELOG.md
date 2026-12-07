@@ -22,6 +22,12 @@ All notable changes to this project will be documented in this file.
     (`imu_pose`, 시뮬 0), 압력 기준을 센서 속성으로(`pressure_reference`, Stonefish 는 게이지 — 깊이가
     10 m 얕았다). 장착값은 시험이 `bluerov2.scn` 에 묶는다. tilt30-shallow 추측항법 단독 ATE 0.350 →
     0.049 m, 깊이 오차 −10.07 → +0.016 m, roll 오차 90° → 0°
+  - **추측항법 IMU 짝 (동작 변경)**: DVL 표본마다 IMU 자세를 그 stamp 에서 보간한다(SLAM 의 소나–항법 짝과
+    같은 `core/lignav.py` `SonarNavPairer`, 회전 slerp). 근사 동기화기(slop 0.1 s)는 추측항법 노드에서 사라진다.
+    그 동기화기 아래에서 추측항법 방위는 회전 중 늦었다 — 2026-12-08 평가 녹화 셋에서 방위 오차를 요 각속도에
+    맞추면 지연 36 · 44 · 50 ms(상관 −0.76 · −0.88 · −0.92), 회전 중 방위 오차 1.0 · 1.5 · 1.2° 대 직진 0.26°.
+    IMU 구독은 KEEP_ALL. IMU 끊김은 DVL 표본을 버리지 않고(끊김을 건너 slerp), 버퍼보다 오래된 DVL 표본은
+    버린다. 시험 `test_dead_reckoning_imu_pairing.py`(일정 요 각속도에서 지연 0, ±π 감김 포함)
   - `ssm.fuse_odometry`(기본 false) — ICP 가 성공해도 항법 증분 인자를 같은 키프레임 쌍에 함께 넣는다.
     false(기존)는 ICP 가 항법을 **대체**하고, 루프가 없으면 그래프가 사슬이라 공분산과 무관하게 ICP
     증분의 합성이 해가 된다(v2.7 에서 SLAM 방위 RMSE 20° 대 항법 0.08° 의 원인)
