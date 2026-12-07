@@ -23,7 +23,8 @@
 #
 # Env: SCENARIO_DIR (holds kaist_v2.7/ and lig_v2.7/) or KAIST_BAG + LIG_BAG (bag directories),
 #      WS_SETUP (default: <workspace>/install/setup.bash, found from this script's place),
-#      START_OFFSET, PLAY_SECONDS, RATE, RVIZ, RECORD,
+#      START_OFFSET, END_OFFSET (bag time in s, like START_OFFSET; empty = to the bag's end),
+#      RATE, RVIZ, RECORD,
 #      RECORD_STORAGE (sqlite3 | mcap, default sqlite3),
 #      EFFECTIVE_RANGE (m, 0 = full range), MAP_FUSION_2D (ema|max),
 #      MAPPING_POSE_SOURCE (slam|odom),
@@ -54,7 +55,7 @@ source /opt/ros/humble/setup.bash
 source "$WS_SETUP"
 
 START_OFFSET="${START_OFFSET:-59200}"
-PLAY_SECONDS="${PLAY_SECONDS:-650}"   # 59200 -> end (~525 s) + margin
+END_OFFSET="${END_OFFSET:-}"
 RATE="${RATE:-1.0}"
 RVIZ="${RVIZ:-false}"
 RECORD="${RECORD:-}"                  # non-empty = record results to this NEW bag dir
@@ -64,6 +65,19 @@ SHARE="$(ros2 pkg prefix --share stonefish_slam)" || exit 1
 OVERRIDE_CONFIG="${OVERRIDE_CONFIG:-$SHARE/config/real_bag_overrides.yaml,$SHARE/config/v2_7_scenario_overrides.yaml}"
 ros2 pkg prefix nav_interfaces >/dev/null 2>&1 \
     || die "nav_interfaces is not in the sourced workspace — /lig_nav can be neither played nor read"
+
+# The play window is bag time. Humble's `ros2 bag play` has no end option, so the
+# kaist player gets a wall-clock limit of (END_OFFSET - START_OFFSET) / RATE; the
+# player's own start-up (a few seconds of wall time) comes off the end of the window.
+PLAY_LIMIT=()
+if [ -n "$END_OFFSET" ]; then
+    play_wall=$(awk -v s="$START_OFFSET" -v e="$END_OFFSET" -v r="$RATE" 'BEGIN {
+        if (r + 0 <= 0 || e + 0 <= s + 0) exit 1
+        w = (e - s) / r; printf "%d", (w == int(w)) ? w : int(w) + 1 }') \
+        || { echo "[run] need END_OFFSET > START_OFFSET and RATE > 0" \
+                  "(got $START_OFFSET, $END_OFFSET, $RATE)" >&2; exit 2; }
+    PLAY_LIMIT=(timeout -s INT -k 10 "$play_wall")
+fi
 
 if [ -n "$RECORD" ]; then
     if [ -e "$RECORD" ]; then
@@ -191,13 +205,15 @@ if [ -n "$RECORD" ]; then
     done
 fi
 
-echo "[run] play LIG(--clock) + kaist sensors from offset $START_OFFSET (rate $RATE)"
-# --disable-keyboard-controls 필수: 재생기가 터미널을 잡으려다 (timeout 이 만드는
-# 별도 프로세스 그룹에서) SIGTTIN 으로 정지(T state)되는 것을 막는다.
+echo "[run] play LIG(--clock) + kaist sensors, bag time $START_OFFSET..${END_OFFSET:-end} (rate $RATE)"
+# --disable-keyboard-controls: the players take no keyboard input. As background
+# jobs of a script their stdin is /dev/null, where rosbag2 turns the controls off
+# anyway ("stdin is not a terminal device"); when stdin is a terminal, each
+# player would switch it to raw mode and read the keys typed into it.
 start_group ros2 bag play "$LIG_BAG" --storage sqlite3 --disable-keyboard-controls \
     --start-offset "$START_OFFSET" --rate "$RATE" --clock 100
 LIG_PID=$LAST_PGID
-start_group timeout --foreground "$PLAY_SECONDS" \
+start_group "${PLAY_LIMIT[@]}" \
     ros2 bag play "$KAIST_BAG" --storage sqlite3 --disable-keyboard-controls \
     --start-offset "$START_OFFSET" --rate "$RATE"
 KAIST_PID=$LAST_PGID
@@ -213,7 +229,7 @@ while :; do
     fi
     case $rc in
         0) ;;        # the bag ended
-        124) ;;      # PLAY_SECONDS reached (timeout)
+        124) ;;      # END_OFFSET reached (timeout)
         *) die "the kaist player failed (rc $rc)" ;;
     esac
     break
