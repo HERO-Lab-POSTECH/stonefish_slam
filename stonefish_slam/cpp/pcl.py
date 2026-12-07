@@ -279,3 +279,73 @@ class ICP:
 
         return "success", T
 
+    def compute_weighted(self, source_points, target_points, initial_guess,
+                         source_prob, target_prob):
+        """
+        ICP with every correspondence weighted by the probability that its two
+        points share a class, w = sum_c p_source(c) * p_target(c) — the
+        pure-Python counterpart of the C++ ClassAgreementOutlierFilter.
+        `compute` is left untouched so the unweighted path stays bit-identical.
+
+        Args:
+            source_points: (N, 2) source point cloud
+            target_points: (M, 2) target point cloud
+            initial_guess: (3, 3) initial transformation matrix
+            source_prob: (N, C) class probabilities of the source points
+            target_prob: (M, C) class probabilities of the target points
+
+        Returns:
+            ("success" or error message, transformation matrix)
+        """
+        source_prob = np.asarray(source_prob, np.float64)
+        target_prob = np.asarray(target_prob, np.float64)
+        if len(source_points) == 0 or len(target_points) == 0:
+            return "Empty point cloud", initial_guess
+        if len(source_prob) != len(source_points) or len(target_prob) != len(target_points) \
+                or source_prob.shape[1] != target_prob.shape[1]:
+            raise ValueError("class probabilities must have one row per point and equal class counts")
+
+        T = initial_guess.copy()
+        prev_error = float('inf')
+        for iteration in range(self.max_iterations):
+            ones = np.ones((len(source_points), 1))
+            transformed_source = (T @ np.hstack([source_points, ones]).T).T[:, :2]
+            indices, distances = match(target_points, transformed_source,
+                                       knn=1, max_dist=self.max_correspondence_distance)
+            valid_mask = (indices[:, 0] != -1)
+            if np.sum(valid_mask) < 3:
+                return "Not enough correspondences", T
+            num_keep = int(np.sum(valid_mask) * self.outlier_ratio)
+            if num_keep < 3:
+                return "Not enough inliers", T
+            valid_distances = distances[valid_mask, 0]
+            sorted_indices = np.argsort(valid_distances)[:num_keep]
+            src_idx = np.flatnonzero(valid_mask)[sorted_indices]
+            tgt_idx = indices[src_idx, 0]
+            source_matched = transformed_source[src_idx]
+            target_matched = target_points[tgt_idx]
+            w = np.einsum('ij,ij->i', source_prob[src_idx], target_prob[tgt_idx])
+            if w.sum() <= 0:
+                return "No class-consistent correspondences", T
+
+            # Weighted Kabsch
+            source_center = w @ source_matched / w.sum()
+            target_center = w @ target_matched / w.sum()
+            H = (source_matched - source_center).T @ (w[:, None] * (target_matched - target_center))
+            U, S, Vt = np.linalg.svd(H)
+            R = Vt.T @ U.T
+            if np.linalg.det(R) < 0:
+                Vt[-1, :] *= -1
+                R = Vt.T @ U.T
+            t = target_center - R @ source_center
+            T_delta = np.eye(3, dtype=np.float64)
+            T_delta[:2, :2] = R
+            T_delta[:2, 2] = t
+            T = T_delta @ T
+
+            error = float(w @ valid_distances[sorted_indices] / w.sum())
+            if abs(prev_error - error) < self.tolerance:
+                return "success", T
+            prev_error = error
+
+        return "success", T
