@@ -161,6 +161,15 @@ class FeatureExtraction:
         if len(polar_img.shape) == 3:
             polar_img = cv2.cvtColor(polar_img, cv2.COLOR_BGR2GRAY)
 
+        # Effective range (sonar.effective_range_max): when the SLAM node shrank
+        # num_bins it keeps the row count on itself; drop the far rows so the image
+        # matches. Read off the node like altitude_m, so the standalone node is
+        # unaffected; imported here so this module stays path-loadable in tests.
+        crop_bins = getattr(self.node, 'sonar_crop_num_bins', None)
+        if crop_bins is not None:
+            from stonefish_slam.utils.sonar import crop_far_rows
+            polar_img = crop_far_rows(polar_img, crop_bins)
+
         # Detect targets using CFAR (in polar coordinates)
         start_time = time.time()
         peaks_cfar = self.detector.detect(polar_img, self.alg)

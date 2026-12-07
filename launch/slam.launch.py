@@ -60,6 +60,7 @@ MODE_PRESETS = {
 PARAM_ARGS = {
     'mapping_pose_source': ('mapping.pose_source', str),
     'map_fusion_2d': ('mapping_2d.fusion_mode', str),
+    'effective_range': ('sonar.effective_range_max', float),
 }
 
 
@@ -221,6 +222,10 @@ def generate_launch_description():
             'map_fusion_2d', default_value='',
             description="2D map cell fusion: ema (moving average) | max (max-hold). "
                         "Empty = config/slam.yaml"),
+        DeclareLaunchArgument(
+            'effective_range', default_value='',
+            description='Usable sonar range in m (far image rows are cropped and the sonar '
+                        'geometry shrinks to match); 0 = full range. Empty = config/slam.yaml'),
         DeclareLaunchArgument(
             'update_method', default_value=_yaml_default_update_method(),
             description='3D probability update: log_odds | weighted_avg | iwlo '

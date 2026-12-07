@@ -3,6 +3,7 @@ import os
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from tf2_ros import TransformBroadcaster
@@ -31,6 +32,7 @@ from stonefish_slam.core.semantic import (
     PendingSemantic, aligned_labels, detection_rows,
     labels_from_detections, landmark_pose_key_is_valid, pixel_to_bearing_range)
 from stonefish_slam.cpp import pcl
+from stonefish_slam.utils.sonar import crop_far_rows, effective_range_geometry
 from stonefish_slam.utils.topics import (
     LOCALIZATION_ODOM_TOPIC, SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
     SLAM_NS, SLAM_ODOM_TOPIC, SLAM_POSE_TOPIC, SLAM_TRAJ_TOPIC)
@@ -105,6 +107,15 @@ class SLAMNode(Node):
         # 경사거리 → 수평거리 투영. legacy | inv_cos_tilt | altitude
         # (core/feature_extraction.py:_project_range 가 규약의 정본)
         self.declare_parameter('sonar.projection', 'altitude')
+        # Effective range limit (m). 0 = use the full recorded range. Below
+        # sonar.range_max, the far rows of every polar image are cropped and
+        # sonar.num_bins / sonar.range_max shrink to match, so features, FFT and
+        # the 2D/3D maps all see a sonar with the shorter range. Motivation (v2.7
+        # bag): the 30-40 m band carries <2% of the feature pixels but plenty of
+        # low-intensity haze that pollutes the maps.
+        self.declare_parameter('sonar.effective_range_max', 0.0)
+        # Must run before FeatureExtraction and init_node read the sonar geometry.
+        self.sonar_crop_num_bins = self._apply_effective_range()
 
         # Feature extraction parameters (slam.yaml: feature section)
         self.declare_parameter('CFAR.Ntc', 20)
@@ -328,6 +339,39 @@ class SLAMNode(Node):
 
         # Initialize node parameters and subscribers/publishers
         self.init_node()
+
+    def _apply_effective_range(self):
+        """Shrinks the declared sonar geometry to sonar.effective_range_max.
+
+        Returns:
+            int | None: the row count every polar image is cropped to, or None
+            when the limit is off (the default) — then nothing is cropped anywhere.
+        """
+        effective = self.get_parameter('sonar.effective_range_max').value
+        range_min = self.get_parameter('sonar.range_min').value
+        range_max = self.get_parameter('sonar.range_max').value
+        num_bins = self.get_parameter('sonar.num_bins').value
+        geometry = effective_range_geometry(range_min, range_max, num_bins, effective)
+        if geometry is None:
+            if effective:
+                self.get_logger().warn(
+                    f"sonar.effective_range_max={effective} ignored: it must lie inside "
+                    f"({range_min}, {range_max}) m and keep at least 2 bins")
+            return None
+        new_bins, new_range_max, crop = geometry
+        results = self.set_parameters([
+            Parameter('sonar.num_bins', value=new_bins),
+            Parameter('sonar.range_max', value=new_range_max),
+        ])
+        failed = [r.reason for r in results if not r.successful]
+        if failed:
+            # set_parameters reports a rejected value instead of raising. Going on
+            # would crop the images while every consumer keeps the old geometry.
+            raise RuntimeError(f"effective range: sonar geometry not updated: {failed}")
+        self.get_logger().info(
+            f"Effective sonar range: {new_range_max:.1f} m (cropping {crop} far rows, "
+            f"{num_bins} -> {new_bins} bins; recorded range was {range_max:.1f} m)")
+        return new_bins
 
     def init_node(self, ns="~") -> None:
         """Configures the SLAM node
@@ -778,6 +822,12 @@ class SLAMNode(Node):
         self.semantic_enable = self.get_parameter('semantic.enable').value
         if not self.semantic_enable:
             return
+        if self.sonar_crop_num_bins is not None:
+            # Detection boxes are pixels of the full image the detector saw; the
+            # cropped geometry would misplace point labels and landmark ranges.
+            raise ValueError(
+                "semantic.enable cannot be combined with sonar.effective_range_max: "
+                "detections are in uncropped image pixels")
 
         # Imported here, not at module scope: the dependency must not be
         # required by a run that has the feature switched off.
@@ -1321,6 +1371,14 @@ class SLAMNode(Node):
 
             except Exception as e:
                 self.get_logger().error(f"Failed to convert sonar image: {e}")
+
+        # Effective range: drop the far rows so both images match the shrunk
+        # sonar.num_bins / range_max the mappers and FFT were configured with.
+        if self.sonar_crop_num_bins is not None:
+            if sonar_image is not None:
+                sonar_image = crop_far_rows(sonar_image, self.sonar_crop_num_bins)
+            if polar_sonar is not None:
+                polar_sonar = crop_far_rows(polar_sonar, self.sonar_crop_num_bins)
 
         # 3. Standard SLAM processing (unified for all modes)
         time = sonar_msg.header.stamp

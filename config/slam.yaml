@@ -54,6 +54,11 @@
       # tilt30 프로그램 확정값 — legacy 대비 bag 재생 2D mean err 19.888 → 2.741 m.
       # 개선을 만든 두 파라미터 중 하나다(다른 하나는 icp.yaml 의 trim ratio).
       projection: altitude
+      # Effective maximum range (m, float). 0.0 = off: the full recorded range, nothing cropped.
+      # Inside (range_min, range_max) the far rows of every polar image are cropped and num_bins /
+      # range_max shrink to match, so features, FFT and both maps see a shorter sonar.
+      # Not combinable with semantic.enable (detections are in uncropped pixels).
+      effective_range_max: 0.0
 
     # ==================== Feature extraction (CFAR, internal to slam_node) ====================
     CFAR:
