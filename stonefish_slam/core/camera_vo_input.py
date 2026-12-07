@@ -14,9 +14,8 @@ frame away, so the increment is carried from the image instants to the keyframe
 instants with dead reckoning (its error over <= 0.1 s is far below the camera's).
 `camera_vo.time_offset` (s; image content = stamp + offset) is the camera latency
 against dead reckoning. A stereo pair whose two stamps differ is placed with the
-dead-reckoning motion between them (`right_from_left`) — planar motion and depth
-only: this DR's 3D attitude carries a fixed roll offset, so roll/pitch rates are
-not used.
+dead-reckoning motion between them (`right_from_left`, full 3D: the DR attitude is
+world <- body since the IMU mounting became a sensor property, fa39049).
 """
 
 from collections import deque
@@ -44,24 +43,27 @@ def _decode(msg):
     return np.ascontiguousarray(img)
 
 
-def _yaw(q) -> float:
-    return float(np.arctan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+def _rot(q) -> np.ndarray:
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-class PlanarPoseBuffer:
-    """Dead-reckoning (t, x, y, z, yaw) samples; planar motion between two instants."""
+class PoseBuffer:
+    """Dead-reckoning samples (t, position, quaternion xyzw); body motion between two instants."""
 
     def __init__(self, seconds: float):
         self.seconds = seconds
         self.rows = deque()
 
-    def add(self, t, x, y, z, yaw) -> None:
-        self.rows.append((t, x, y, z, yaw))
+    def add(self, t, p, q) -> None:
+        self.rows.append(np.r_[t, p, q])
         while self.rows and self.rows[0][0] < t - self.seconds:
             self.rows.popleft()
 
     def at(self, t):
-        """(x, y, z, yaw) at t, linear between samples; None outside the buffer."""
+        """4x4 world <- body at t (linear position, normalised-linear attitude); None outside."""
         if len(self.rows) < 2:
             return None
         a = np.array(self.rows)
@@ -70,20 +72,18 @@ class PlanarPoseBuffer:
         i = int(np.clip(np.searchsorted(a[:, 0], t), 1, len(a) - 1))
         t0, t1 = a[i - 1, 0], a[i, 0]
         w = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
-        p = (1 - w) * a[i - 1, 1:4] + w * a[i, 1:4]
-        dyaw = (a[i, 4] - a[i - 1, 4] + np.pi) % (2 * np.pi) - np.pi
-        return np.r_[p, a[i - 1, 4] + w * dyaw]
+        q0, q1 = a[i - 1, 4:8], a[i, 4:8]
+        if q0 @ q1 < 0:
+            q1 = -q1
+        q = (1 - w) * q0 + w * q1
+        return se3(_rot(q / np.linalg.norm(q)), (1 - w) * a[i - 1, 1:4] + w * a[i, 1:4])
 
     def motion(self, t0, t1):
-        """Body at t1 in the body at t0 (4x4, planar rotation + depth); None if unknown."""
-        p0, p1 = self.at(t0), self.at(t1)
-        if p0 is None or p1 is None:
+        """Body at t1 in the body at t0 (4x4); None if either instant is outside the buffer."""
+        T0, T1 = self.at(t0), self.at(t1)
+        if T0 is None or T1 is None:
             return None
-        c, s = np.cos(p0[3]), np.sin(p0[3])
-        d = p1[:3] - p0[:3]
-        dy = p1[3] - p0[3]
-        R = np.array([[np.cos(dy), -np.sin(dy), 0], [np.sin(dy), np.cos(dy), 0], [0, 0, 1.0]])
-        return se3(R, np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1], d[2]]))
+        return np.linalg.inv(T0) @ T1
 
 
 def _pose2(T) -> gtsam.Pose2:
@@ -126,7 +126,7 @@ class CameraVOInput:
         self.vo = None
         self.images = [deque() for _ in topics]
         self.seconds = seconds
-        self.dr = PlanarPoseBuffer(seconds)
+        self.dr = PoseBuffer(seconds)
         self.prev = None
         self.count = dict(keyframes=0, factors=0, failed=0, no_images=0)
         msg_type = CompressedImage if g('camera_vo.compressed') else Image
@@ -152,7 +152,7 @@ class CameraVOInput:
 
     def _on_odom(self, msg: Odometry) -> None:
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
-        self.dr.add(_stamp_s(msg.header.stamp), p.x, p.y, p.z, _yaw(q))
+        self.dr.add(_stamp_s(msg.header.stamp), (p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
 
     # ------------------------------------------------------------------ keyframes
     def _nearest(self, i: int, t: float):
