@@ -112,6 +112,23 @@ def velocity_cov_body(msg_cov, mount_rotation, velocity_body, spec_scale: float,
     return np.diag(sig ** 2), True
 
 
+def agreement_d2(a, cov_a, b, cov_b) -> float:
+    """Squared Mahalanobis distance of two independent estimates of the same quantity,
+    (a - b)^T (cov_a + cov_b)^-1 (a - b); against a chi-square quantile (dof = len(a)) it tests
+    whether they agree. inf when the summed covariance is not positive definite or not finite."""
+    e = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    S = np.asarray(cov_a, dtype=float) + np.asarray(cov_b, dtype=float)
+    S = 0.5 * (S + S.T)
+    if not (np.all(np.isfinite(S)) and np.all(np.isfinite(e))):
+        return float('inf')
+    try:
+        L = np.linalg.cholesky(S)
+    except np.linalg.LinAlgError:
+        return float('inf')
+    z = np.linalg.solve(L, e)
+    return float(z @ z)
+
+
 def increment_position_covariance(P_i, P_j, yaw_i: float):
     """Covariance of the navigation increment's position between two keyframes, in keyframe i's
     body frame: R_i^T (P_j - P_i) R_i. None when either is missing or the difference is not
