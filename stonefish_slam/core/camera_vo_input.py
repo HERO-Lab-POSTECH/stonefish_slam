@@ -248,7 +248,9 @@ class CameraVOInput:
         noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(self.robust_c),
                                                gtsam.noiseModel.Gaussian.Covariance(cov))
         self.count['factors'] += 1
-        info.update(z=(z.x(), z.y(), z.theta()), sd=tuple(np.sqrt(np.diag(cov))))
+        # full covariance in the log: the GT-free scale calibration reads these lines
+        info.update(z=(z.x(), z.y(), z.theta()), sd=tuple(np.sqrt(np.diag(cov))),
+                    cov=tuple(float(cov[i, j]) for i, j in ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))))
         return gtsam.BetweenFactorPose2(X(prev_key), X(key), z, noise), info
 
     def loop_measurement(self, key_i: int, key_j: int):
