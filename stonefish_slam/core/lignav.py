@@ -151,11 +151,8 @@ class PoseBuffer(object):
             ``(pose3, before, after, alpha)`` — `before` / `after` are the
             bracketing ``(stamp_ns, pose3, payload)`` samples, ``alpha`` the
             fraction of the way from `before` to `after` — or None when the stamp
-            is not between two buffered samples. A single buffered sample answers a
-            stamp equal to its own (``before`` and ``after`` are both that sample).
+            is not between two buffered samples.
         """
-        if len(self._items) == 1 and self._items[0][0] == stamp_ns:
-            return self._items[0][1], self._items[0], self._items[0], 0.0
         if len(self._items) < 2 or not self._items[0][0] <= stamp_ns <= self._items[-1][0]:
             return None
         i = min(max(bisect_left(self._items, stamp_ns, key=lambda s: s[0]), 1), len(self._items) - 1)

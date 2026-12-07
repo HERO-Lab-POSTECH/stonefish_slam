@@ -167,16 +167,6 @@ def test_time_jumping_back_clears_the_buffer_instead_of_dropping_what_follows(li
     assert buf.at(10 * SEC + SEC * 15 // 100).__class__ is tuple, "interpolates in the new timeline"
 
 
-def test_a_single_sample_answers_its_own_stamp(lignav):
-    buf = lignav.PoseBuffer()
-    buf.add(10 * SEC, _nav_pose(10.0))
-    pose, before, after, alpha = buf.at(10 * SEC)
-    assert pose.equals(_nav_pose(10.0), 1e-12) and before is after and alpha == 0.0
-    assert buf.at(10 * SEC + 1) is None and buf.at(10 * SEC - 1) is None
-    emitted, pairer = _run(lignav, [('nav', 10 * SEC), ('sonar', 10 * SEC)])
-    assert [e[0] for e in emitted] == [10 * SEC] and pairer.stats['dropped_old'] == 0
-
-
 def test_age_of_the_pose_is_the_distance_to_the_farther_sample(lignav):
     seen = []
     pairer = lignav.SonarNavPairer(lambda s, p, n: seen.append(pairer.stats['age_last_s']),
