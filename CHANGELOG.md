@@ -6,6 +6,36 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
+  스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
+  (`odometry` · 유효 거리 끔 · `ema` · `slam`):
+  - `odom_type: odometry | lignav` + `lignav_anchor_topic` — v2.7 bag 의 `/lig_nav`
+    (nav_interfaces/LIGnav, 로컬 프레임 DR)를 첫 GT 로 world_ned 에 고정해 받는다
+    (`core/lignav.py`). girona500 bag 의 `/lig_nav` 는 Odometry 라 둘 다 남는다.
+    nav_interfaces 는 lignav 일 때만 지연 import, package.xml 에 exec_depend
+  - `sync_max_delay`(기본 0.5 = 옛 하드코딩), `altitude_topic`(기본 `/{vehicle}/altitude`)
+  - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
+    (`types.DeadReckoningPoseView`). 위치추정·발행 pose 는 그대로 SLAM. semantic 역투영도 같은 view
+  - `mapping_2d.fusion_mode: ema | max` — max-hold. 프레임 내부 중복 셀에서는 마지막 샘플이
+    남는 간극을 원본 그대로 이식(strict xfail, `P4_FLAGS.md`)
+  - `sonar.effective_range_max` — 극좌표 영상의 먼 행을 자르고 `num_bins`·`range_max` 를 같이
+    줄여 피처·FFT·지도가 짧은 소나를 본다. 원본과 달리 켰을 때만 자른다. semantic 과 병용 불가
+  - launch 인자 `mapping_pose_source`·`map_fusion_2d`·`effective_range`(빈 값 = yaml)
+  - `config/v2_7_scenario_overrides.yaml`(real_bag 프로파일 위에 얹는 v2.7 차분),
+    `scripts/run_v2_7_scenario.sh`(하드코딩 경로 → `SCENARIO_DIR`/`KAIST_BAG`·`LIG_BAG`·`WS_SETUP`),
+    `scripts/analyze_tilt_icp_error.py`(docstring 을 main 투영에 맞게 정정)
+
+  **들이지 않은 것.** `sonar.slant_correction: floor` — main 의 기본 `sonar.projection: altitude`
+  와 바닥 해가 있는 격자 313,192 칸에서 최대 차 1.27e-13 m 로 같다
+  (`test_floor_projection_equivalence.py`). `[SSM-STATS]` 카운터 — `[INSTR] counters` 가 같은 것을
+  센다(large_transform/low_overlap 분리와 동기화 전 raw 메시지 수만 빠진다).
+
+  **그의 v2.7 런과 같은 수치를 기대하지 말 것.** 알고리즘 값은 main 의 `slam.yaml` +
+  `real_bag_overrides.yaml` 이다. 그의 config 와 다른 키: `fft_localization.use_dr_rotation`
+  (그 true / main false), `max_rotation_error`(0.0873 / 0.1745), DFT refinement(on / off), main 에만
+  있는 FFT 파라미터(`rotation_candidates` 등). v2.7 bag 이 빌드 머신에 없어 런타임 검증은 못 했고
+  노드 기동·파라미터 반영까지만 확인했다
+
 - **FFT 회전을 후보 K 개 중에서 병진 상관으로 고른다** (`exp/tilt30-localization`):
   `fft_localization.rotation_candidates` 신설, 기본 9. 극좌표 위상상관면의 전역 최대만
   쓰던 것을 상위 K 개 봉우리로 넓히고, 각 가설로 병진을 푼 뒤 **병진 상관 피크가 가장
@@ -41,6 +71,10 @@ All notable changes to this project will be documented in this file.
   탐색을 건너뛴다. 근거·측정 전문은 `.hq/community/posts/finding/019`.
 
 ### Changed
+
+- `slam.launch.py` 의 `override_config` 가 쉼표로 여러 프로파일을 받는다(왼쪽부터 쌓여 뒤가
+  이긴다, 경로 하나는 전과 같다) — 같은 bag 계열인 v2.7 프로파일이 real_bag 프로파일의 값을
+  복제하지 않고 그 위에 차분만 얹게 하려고(`feat/v27-scenario-port`)
 
 - **tilt 30° 위치인식 확정값 2건을 config 에 반영** (`exp/tilt30-localization`):
   `sonar.projection` `legacy` → `altitude`, `icp.yaml` 의 `TrimmedDistOutlierFilter.ratio`
