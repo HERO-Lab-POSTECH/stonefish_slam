@@ -170,6 +170,14 @@ def pixel_evidence(image, echo, geometry, prior, resolution):
     Returns:
         (num_bins, num_beams) array, rows as in the image.
     """
+    p_reflect, unshadowed, _, alpha = _reflect_and_shadow(image, echo, geometry, prior, resolution)
+    p = unshadowed * p_reflect * (prior / alpha)[:, None] + (1.0 - unshadowed) * prior
+    p = np.clip(p, 1e-12, 1.0 - 1e-12)
+    return logit(p) - logit(prior)
+
+
+def _reflect_and_shadow(image, echo, geometry, prior, resolution):
+    """Per pixel: P(A_k | I) under the uniform prior p0, S_k, the echo log-likelihood ratio; alpha_k per row."""
     arc_voxels = np.maximum(1.0, geometry.ranges * geometry.vertical_fov / resolution)
     alpha = -np.expm1(arc_voxels * np.log1p(-prior))               # 1 - (1 - p0)^N
     llr = echo.log_echo[image] - echo.log_noise[image]
@@ -177,13 +185,11 @@ def pixel_evidence(image, echo, geometry, prior, resolution):
     # Shadowing: the near end is the last row; S = product over strictly nearer rows.
     silent = (1.0 - p_reflect)[::-1]
     unshadowed = np.vstack([np.ones((1, silent.shape[1])), np.cumprod(silent, axis=0)[:-1]])[::-1]
-    p = unshadowed * p_reflect * (prior / alpha)[:, None] + (1.0 - unshadowed) * prior
-    p = np.clip(p, 1e-12, 1.0 - 1e-12)
-    return logit(p) - logit(prior)
+    return p_reflect, unshadowed, llr, alpha
 
 
 def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_stride=1,
-                   negligible=1e-3):
+                   negligible=1e-3, prior_map=None):
     """Evidence samples of one FLS image.
 
     Args:
@@ -196,6 +202,14 @@ def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_
         beam_stride: use every n-th beam (`FlsGeometry.beam_stride`).
         negligible: pixels whose |evidence| is below this are not sampled —
             numerical pruning only; 1e-3 in log-odds moves no voxel across 0.5.
+        prior_map: optional EvidenceGrid. When given, the arc voxels' current
+            posteriors replace the uniform p0 in the arc model: an echo is
+            shared among the arc voxels in proportion to how likely each is
+            already occupied, and the evidence is measured against that
+            posterior (sequential Bayes, "explaining away"). Fed with the
+            integrated map, this is where the camera resolves the sonar's
+            elevation ambiguity — the fusion step, with no weight to tune. The
+            caller adds the result to the same grid.
 
     Returns:
         (points (M, 3), evidence (M,)) for `EvidenceGrid.add_frame`.
@@ -208,6 +222,30 @@ def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_
     rows, cols = np.nonzero(np.abs(ev) >= negligible)
     if len(rows) == 0:
         return np.empty((0, 3)), np.empty(0)
+    points, pix = _arc_samples(rows, cols, geometry, bearings, resolution, T_world_base)
+    if prior_map is None:
+        return points, ev[rows, cols][pix]
+    # Arc model with the map's posteriors as the voxels' priors.
+    _, unshadowed, llr, _ = _reflect_and_shadow(image, echo, geometry, prior, resolution)
+    unshadowed, llr = unshadowed[:, ::beam_stride][rows, cols], llr[:, ::beam_stride][rows, cols]
+    flat, inside = prior_map.index(points)
+    q = np.full(len(points), prior)
+    q[inside] = 1.0 / (1.0 + np.exp(-(logit(prior_map.prior) + prior_map.evidence.reshape(-1)[flat])))
+    q = np.clip(q, 1e-9, 1.0 - 1e-9)
+    # alpha per pixel over its distinct arc voxels (samples outside the grid count as their own voxel)
+    key = np.where(inside, 0, -1 - np.arange(len(points)))
+    key[inside] = flat
+    _, first = np.unique(np.stack([pix, key], axis=1), axis=0, return_index=True)
+    log_none = np.bincount(pix[first], weights=np.log1p(-q[first]), minlength=len(rows))
+    alpha = np.clip(-np.expm1(log_none), 1e-12, 1.0)
+    p_reflect = 1.0 / (1.0 + np.exp(-(logit(np.clip(alpha, 1e-12, 1 - 1e-12)) + llr)))
+    s, a = unshadowed[pix], (p_reflect / alpha)[pix]
+    p = np.clip(s * a * q + (1.0 - s) * q, 1e-12, 1.0 - 1e-12)
+    return points, logit(p) - logit(q)
+
+
+def _arc_samples(rows, cols, geometry, bearings, resolution, T_world_base):
+    """World points across the vertical aperture of each pixel, half a voxel apart, and their pixel index."""
     r = geometry.ranges[rows]
     # Half-voxel elevation steps across the aperture.
     counts = np.maximum(2, np.ceil(2.0 * r * geometry.vertical_fov / resolution).astype(np.int64)) + 1
@@ -218,8 +256,7 @@ def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_
     rr, br = r[pix], bearings[cols[pix]]
     local = np.stack([rr * np.cos(elev) * np.cos(br), rr * np.cos(elev) * np.sin(br), rr * np.sin(elev)], axis=1)
     T = np.asarray(T_world_base, dtype=float) @ geometry.T_base_sonar
-    points = local @ T[:3, :3].T + T[:3, 3]
-    return points, ev[rows, cols][pix]
+    return local @ T[:3, :3].T + T[:3, 3], pix
 
 
 def first_return_ranges(image, echo, geometry):

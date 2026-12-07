@@ -133,6 +133,31 @@ def test_pixel_evidence_free_before_echo_unknown_behind(mods):
     assert np.all(np.abs(ev[:45, 0]) < 0.05)   # farther, in its shadow: about nothing
 
 
+def test_sonar_arc_is_shared_by_the_map_posterior(mods):
+    G, sonar = mods["grid"], mods["sonar"]
+    geom = sonar.FlsGeometry(60.0, 20.0, 4, 100, 0.5, 20.0, 30.0)
+    rng = np.random.RandomState(0)
+    hist = np.bincount(np.concatenate([_noise(rng, 50000), rng.randint(40, 200, 5000)]).astype(int),
+                       minlength=256)
+    echo = sonar.EchoModel.fit(hist)
+    image = np.zeros((100, 4), np.uint8)
+    image[50, :] = 150
+    g = G.EvidenceGrid((-5, -15, -10), (25, 15, 10), 0.5, 0.02)
+    T = np.eye(4)
+    pts0, ev0 = sonar.image_evidence(image, T, echo, geom, g.prior, g.resolution, prior_map=g)
+    _, ev_uniform = sonar.image_evidence(image, T, echo, geom, g.prior, g.resolution)
+    # an empty map is the uniform prior: same verdicts
+    assert np.all(ev0[ev_uniform < -0.5] < 0) and np.all(ev0[ev_uniform > 0.5] > 0)
+    on_arc = np.abs(np.linalg.norm(pts0, axis=1) - geom.ranges[50]) < 1e-6
+    marked = pts0[np.flatnonzero(on_arc)[len(np.flatnonzero(on_arc)) // 2]]
+    g.add_frame(marked[None, :], np.array([8.0]))       # the map already holds one reflector on that arc
+    pts1, ev1 = sonar.image_evidence(image, T, echo, geom, g.prior, g.resolution, prior_map=g)
+    same_voxel = np.all(np.floor(pts1 / 0.5) == np.floor(marked / 0.5), axis=1)
+    others = on_arc & ~same_voxel
+    # the echo is explained by the known reflector: its neighbours on the arc gain less
+    assert ev1[others].mean() < ev0[others].mean()
+
+
 def test_sonar_frames_carve_down_to_the_floor(mods):
     G, sonar = mods["grid"], mods["sonar"]
     geom = sonar.FlsGeometry(60.0, 20.0, 64, 100, 0.5, 20.0, 30.0)
