@@ -96,6 +96,8 @@ class SLAMNode(Node):
         self.declare_parameter('lignav_anchor_topic', '')  # '' = /{vehicle_name}/odometry
         # Slop (s) of the sonar + odom ApproximateTimeSynchronizer.
         self.declare_parameter('sync_max_delay', 0.5)
+        # Altimeter (sensor_msgs/Range), the input of sonar.projection: altitude.
+        self.declare_parameter('altitude_topic', '')    # '' = /{vehicle_name}/altitude
         self.declare_parameter('sonar.horizontal_fov', 130.0)
         self.declare_parameter('sonar.vertical_fov', 20.0)
         self.declare_parameter('sonar.num_beams', 512)
@@ -748,12 +750,14 @@ class SLAMNode(Node):
         # 고도계 — sonar.projection == 'altitude' 의 입력이자, 다른 모드에서도
         # 계측 줄에 실려 투영 오차를 사후에 해석할 수 있게 한다. 동기화 대상이
         # 아니라 최신값만 들고 있으면 된다(4 Hz, 소나 프레임보다 느리다).
+        altitude_topic = self.get_parameter('altitude_topic').value or f'/{vehicle_name}/altitude'
         self.altitude_sub = self.create_subscription(
-            Range, f'/{vehicle_name}/altitude', self._altitude_callback, qos_sub_profile)
+            Range, altitude_topic, self._altitude_callback, qos_sub_profile)
 
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
+        self.get_logger().info(f"Subscribing to altitude topic: {altitude_topic}")
 
         # Define sync policy: sonar image + odometry (2-way synchronization)
         self.time_sync = ApproximateTimeSynchronizer(

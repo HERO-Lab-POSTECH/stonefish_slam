@@ -25,6 +25,7 @@
     lignav_anchor_topic: ''    # odom_type lignav only: ground-truth Odometry for the anchor ('' = /{vehicle_name}/odometry)
     sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop
                                # (two separately played bags drift by seconds: v2.7 profile uses 2.0)
+    altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude
 
     # ==================== Module switches ====================
     # slam.launch.py mode:=localization / mode:=mapping overrides these presets; see the launch docstring.
@@ -49,7 +50,9 @@
       # 경사거리 → 수평거리 투영. ICP 점군과 FFT 직교영상이 같은 규약을 쓴다.
       #   legacy       기존 동작 — 점군은 r 그대로, FFT 는 r·cos(tilt). 병진이 압축된다.
       #   inv_cos_tilt r / cos(tilt). 틸트 근처에서만 맞는 상수 근사.
-      #   altitude     sqrt(r² − h²), h = /{vehicle}/altitude. 평평한 바닥에서 정확.
+      #   altitude     sqrt(r² − h²), h = altitude_topic(기본 /{vehicle}/altitude). 평평한 바닥에서 정확.
+      #                + 빔 방위를 기울어진 센서 프레임 기준으로 되돌린다. 김민종 slant_correction: floor
+      #                (바닥 평면 역투영)와 수치로 같다 — test_floor_projection_equivalence.py.
       # 정본 설명은 core/feature_extraction.py:_project_range.
       # tilt30 프로그램 확정값 — legacy 대비 bag 재생 2D mean err 19.888 → 2.741 m.
       # 개선을 만든 두 파라미터 중 하나다(다른 하나는 icp.yaml 의 trim ratio).
