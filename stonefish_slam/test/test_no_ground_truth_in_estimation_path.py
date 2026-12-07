@@ -101,3 +101,26 @@ def test_launch_starts_dead_reckoning_exactly_for_its_topic(launch_mod):
          str(CONFIG / 'v2_7_scenario_overrides.yaml')])
     assert sim == launch_mod.DEAD_RECKONING_TOPIC
     assert v27 == '/lig_nav'
+
+
+def _flat(d, prefix=''):
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f'{prefix}{k}.'))
+        else:
+            out[f'{prefix}{k}'] = v
+    return out
+
+
+@pytest.mark.parametrize('stack', [('slam.yaml',),
+                                   ('slam.yaml', 'real_bag_overrides.yaml', 'v2_7_scenario_overrides.yaml')])
+def test_no_topic_parameter_is_ground_truth_or_gps(stack):
+    """GPS is privileged underwater too: the V2.7 data guide lists a 1 Hz GPS
+    (/vehicle_synced/navigator/gps_ned) that a submerged vehicle never has."""
+    topics = {k: v for k, v in _flat(_stack(*stack)).items()
+              if k.endswith('topic') and isinstance(v, str) and v}
+    assert topics, 'no topic parameters found'
+    for key, topic in topics.items():
+        assert topic not in GROUND_TRUTH, (key, topic)
+        assert 'gps' not in topic.lower(), (key, topic)

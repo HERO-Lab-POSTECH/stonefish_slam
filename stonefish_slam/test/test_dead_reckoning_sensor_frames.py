@@ -87,3 +87,23 @@ def test_yaml_imu_mount_matches_the_simulator():
     scn = _scn_text()
     imu_pose = _dr_params()["imu_pose"]                     # [x y z roll pitch yaw]
     assert imu_pose[3:] == pytest.approx(_origin_rpy(scn, "imu_filter"))
+
+
+def _quat_matrix(x, y, z, w):
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def test_dvl_mount_with_yaw_matches_the_v27_static_transform(depth):
+    """The Girona500 DVL (V2.7 data guide: rpy 3.1416 0 -0.785) also turns -45 deg in yaw.
+    Its quaternion as Stonefish published it in /tf_static of the kaist_v2.7 bag
+    (base_link -> girona500/dvl) must equal the helper's Rz @ Ry @ Rx; the other order
+    puts the 180-deg axis at +22.5 instead of -22.5 deg and must not."""
+    q = (0.9238791810859804, -0.38268428076210026, 1.405677853075343e-06, -3.3935977228635713e-06)
+    r_tf = _quat_matrix(*q)
+    assert depth.dvl_body_rotation(3.1416, 0.0, -0.785) == pytest.approx(r_tf, abs=2e-3)
+    c, s = np.cos(-0.785), np.sin(-0.785)
+    rz = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    rx = np.diag([1.0, -1.0, -1.0])
+    assert np.abs(rx @ rz - r_tf).max() > 0.5
