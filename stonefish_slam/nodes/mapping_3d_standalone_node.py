@@ -20,7 +20,7 @@ from cv_bridge import CvBridge, CvBridgeError
 import numpy as np
 import cv2
 
-from stonefish_slam.core.mapping_3d import SonarMapping3D
+from stonefish_slam.core.mapping_3d import SonarMapping3D, mapping_3d_config_from_params
 
 
 class Mapping3DStandaloneNode(Node):
@@ -73,10 +73,10 @@ class Mapping3DStandaloneNode(Node):
         self.declare_parameter('mapping_3d.intensity_threshold', 35)
         self.declare_parameter('max_frames', 0)  # 0 = unlimited (was 1000, caused hang at frame #1300)
         self.declare_parameter('dynamic_expansion', True)
-        self.declare_parameter('gaussian_sigma_factor', 2.5)
+        self.declare_parameter('mapping_3d.gaussian_sigma_factor', 2.5)
         self.declare_parameter('mapping_3d.propagation_radius', 2)
         self.declare_parameter('mapping_3d.propagation_sigma', 1.5)
-        self.declare_parameter('use_cpp_ray_processor', True)
+        self.declare_parameter('mapping_3d.use_cpp_ray_processor', True)
 
         # Get parameters
         resolution = self.get_parameter('resolution').get_parameter_value().double_value
@@ -85,49 +85,12 @@ class Mapping3DStandaloneNode(Node):
         sonar_topic = self.get_parameter('sonar_topic').get_parameter_value().string_value
 
         # Build config from parameters (matching slam_ros.py structure)
-        config = {
-            # Node-level parameters
-            'frame_interval': self.frame_interval,
-            # Sonar hardware (from sonar.* parameters)
-            'range_max': self.get_parameter('sonar.range_max').value,
-            'range_min': self.get_parameter('sonar.range_min').value,
-            'horizontal_fov': self.get_parameter('sonar.horizontal_fov').value,
-            'vertical_fov': self.get_parameter('sonar.vertical_fov').value,
-            'num_beams': self.get_parameter('sonar.num_beams').value,
-            'num_bins': self.get_parameter('sonar.num_bins').value,
-            'sonar_position': self.get_parameter('sonar.sonar_position').value,
-            'sonar_tilt_deg': self.get_parameter('sonar.sonar_tilt_deg').value,
-
-            # 3D mapping (from mapping_3d.* parameters)
-            'voxel_resolution': resolution,  # Use test-specific override
-            'min_probability': self.get_parameter('mapping_3d.min_probability').value,
-            'intensity_threshold': self.get_parameter('mapping_3d.intensity_threshold').value,
-            'max_frames': self.get_parameter('max_frames').value,
-            'dynamic_expansion': self.get_parameter('dynamic_expansion').value,
-            'log_odds_occupied': self.get_parameter('mapping_3d.log_odds_occupied').value,
-            'log_odds_free': self.get_parameter('mapping_3d.log_odds_free').value,
-            'log_odds_min': self.get_parameter('mapping_3d.log_odds_min').value,
-            'log_odds_max': self.get_parameter('mapping_3d.log_odds_max').value,
-            'adaptive_update': self.get_parameter('mapping_3d.adaptive_update').value,
-            'adaptive_threshold': self.get_parameter('mapping_3d.adaptive_threshold').value,
-            'adaptive_max_ratio': self.get_parameter('mapping_3d.adaptive_max_ratio').value,
-            'use_cpp_backend': self.get_parameter('mapping_3d.use_cpp_backend').value,
-            'use_cpp_ray_processor': self.get_parameter('use_cpp_ray_processor').value,
-            'use_range_weighting': self.get_parameter('mapping_3d.use_range_weighting').value,
-            'lambda_decay': self.get_parameter('mapping_3d.lambda_decay').value,
-            'enable_gaussian_weighting': self.get_parameter('mapping_3d.enable_gaussian_weighting').value,
-            'gaussian_sigma_factor': self.get_parameter('gaussian_sigma_factor').value,
-            'bearing_step': self.get_parameter('mapping_3d.bearing_step').value,
-            'use_dda_traversal': self.get_parameter('mapping_3d.use_dda_traversal').value,
-            'enable_propagation': self.get_parameter('mapping_3d.enable_propagation').value,
-            'propagation_radius': self.get_parameter('mapping_3d.propagation_radius').value,
-            'propagation_sigma': self.get_parameter('mapping_3d.propagation_sigma').value,
-            # IWLO parameters
-            'sharpness': self.get_parameter('mapping_3d.sharpness').value,
-            'decay_rate': self.get_parameter('mapping_3d.decay_rate').value,
-            'min_alpha': self.get_parameter('mapping_3d.min_alpha').value,
-            'update_method': self.get_parameter('mapping_3d.update_method').value,
-        }
+        config = mapping_3d_config_from_params(
+            lambda name: self.get_parameter(name).value,
+            voxel_resolution=resolution,  # test-specific override
+            max_frames=self.get_parameter('max_frames').value,
+            dynamic_expansion=self.get_parameter('dynamic_expansion').value)
+        config['frame_interval'] = self.frame_interval
 
         # Debug: Check parameter loading
         # self.get_logger().info(

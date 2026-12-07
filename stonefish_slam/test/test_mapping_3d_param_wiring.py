@@ -52,32 +52,28 @@ def _declared_parameters(tree):
     return names
 
 
-def _mapping_3d_config_dict(tree):
-    """The dict literal assigned to `mapping_3d_config`, key -> value node."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+MAPPING_3D_SRC = REPO_ROOT / "stonefish_slam" / "core" / "mapping_3d.py"
+
+
+def _forwarded_mapping_3d_keys():
+    """Keys `mapping_3d_config_from_params` reads as `mapping_3d.<key>` (its table)."""
+    for node in ast.walk(ast.parse(MAPPING_3D_SRC.read_text())):
+        if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "mapping_3d_config":
-                    return {
-                        k.value: v
-                        for k, v in zip(node.value.keys, node.value.values)
-                        if isinstance(k, ast.Constant)
-                    }
-    pytest.fail("mapping_3d_config dict literal not found in core/slam.py")
+                if isinstance(target, ast.Name) and target.id == "_MAPPING_3D_PARAMS":
+                    return {e.value for e in node.value.elts}
+    pytest.fail("_MAPPING_3D_PARAMS table not found in core/mapping_3d.py")
 
 
-def _get_parameter_name(value_node):
-    """For `self.get_parameter('x').value`, return 'x'; else None."""
-    for node in ast.walk(value_node):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get_parameter"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-        ):
-            return node.args[0].value
-    return None
+def _slam_builds_config_from_the_table(tree):
+    """core/slam.py assigns `mapping_3d_config = mapping_3d_config_from_params(...)`."""
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "mapping_3d_config_from_params"):
+            return any(isinstance(t, ast.Name) and t.id == "mapping_3d_config"
+                       for t in node.targets)
+    return False
 
 
 @pytest.mark.parametrize("key", FORWARDED_KEYS)
@@ -92,14 +88,17 @@ def test_method_parameter_is_declared(key):
 
 @pytest.mark.parametrize("key", FORWARDED_KEYS)
 def test_method_parameter_reaches_the_mapper(key):
-    """The declared parameter must also be put into mapping_3d_config."""
-    config = _mapping_3d_config_dict(_slam_tree())
-    assert key in config, (
-        f"'{key}' is missing from mapping_3d_config, so SonarMapping3D falls "
-        f"back to its default and the configured update method is ignored"
+    """The declared parameter must also be put into mapping_3d_config.
+
+    Since C2 the dict is built by `mapping_3d_config_from_params` from one table
+    (`_MAPPING_3D_PARAMS`); slam.py must use it and the table must carry the key.
+    """
+    assert _slam_builds_config_from_the_table(_slam_tree()), (
+        "core/slam.py no longer builds mapping_3d_config with mapping_3d_config_from_params"
     )
-    assert _get_parameter_name(config[key]) == f"mapping_3d.{key}", (
-        f"mapping_3d_config['{key}'] does not read mapping_3d.{key}"
+    assert key in _forwarded_mapping_3d_keys(), (
+        f"'{key}' is missing from _MAPPING_3D_PARAMS, so SonarMapping3D falls "
+        f"back to its default and the configured update method is ignored"
     )
 
 
@@ -184,14 +183,12 @@ def test_every_mapping_3d_yaml_key_is_declared():
 
 
 def test_3d_mapper_gets_the_3d_intensity_threshold():
-    """The 3D config must not be fed the 2D grid's intensity threshold."""
-    config = _mapping_3d_config_dict(_slam_tree())
-    assert "intensity_threshold" in config
-    source = _get_parameter_name(config["intensity_threshold"])
-    assert source == "mapping_3d.intensity_threshold", (
-        f"mapping_3d_config['intensity_threshold'] reads {source!r}; the 3D "
-        "mapper must use mapping_3d.intensity_threshold, not the 2D one"
-    )
+    """The 3D config must not be fed the 2D grid's intensity threshold.
+
+    The shared table only reads `mapping_3d.<key>`, so listing the key there is the guarantee.
+    """
+    assert "intensity_threshold" in _forwarded_mapping_3d_keys()
+    assert _slam_builds_config_from_the_table(_slam_tree())
 
 
 # ---------------------------------------------------------------------------

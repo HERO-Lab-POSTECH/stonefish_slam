@@ -99,6 +99,48 @@ def pose_msg_to_transform(pose_msg):
     return T
 
 
+# ROS parameter -> SonarMapping3D config key.  One table shared by `slam_node` and the
+# standalone 3D mapping node, so a key added to the mapper is added here once (before,
+# two hand-copied dicts had already drifted: the standalone node could set
+# `gaussian_sigma_factor`, `slam_node` could not).
+_SONAR_PARAMS = ('range_max', 'range_min', 'horizontal_fov', 'vertical_fov',
+                 'num_beams', 'num_bins', 'sonar_position', 'sonar_tilt_deg')
+_MAPPING_3D_PARAMS = (
+    'intensity_threshold', 'min_probability',
+    'log_odds_occupied', 'log_odds_free', 'log_odds_min', 'log_odds_max',
+    'adaptive_update', 'adaptive_threshold', 'adaptive_max_ratio',
+    'use_cpp_backend', 'use_cpp_ray_processor', 'use_dda_traversal', 'bearing_step',
+    'enable_propagation', 'propagation_radius', 'propagation_sigma',
+    'use_range_weighting', 'lambda_decay',
+    'enable_gaussian_weighting', 'gaussian_sigma_factor',
+    'update_method', 'sharpness', 'decay_rate', 'min_alpha',
+)
+
+
+def mapping_3d_config_from_params(get_param, voxel_resolution=None,
+                                  max_frames=0, dynamic_expansion=True):
+    """Builds the `SonarMapping3D` config dict from node parameters.
+
+    Args:
+        get_param: callable ``name -> value`` (``lambda n: node.get_parameter(n).value``).
+            Reads ``sonar.<key>`` and ``mapping_3d.<key>``; the node must have declared them.
+        voxel_resolution: overrides ``mapping_3d.map_3d_voxel_size`` when given
+            (the standalone node's ``resolution`` test knob).
+        max_frames: 0 = unlimited.
+        dynamic_expansion: grow the octree as the map expands.
+
+    Returns:
+        dict: the config `SonarMapping3D.__init__` reads.
+    """
+    config = {key: get_param('sonar.' + key) for key in _SONAR_PARAMS}
+    config.update({key: get_param('mapping_3d.' + key) for key in _MAPPING_3D_PARAMS})
+    config['voxel_resolution'] = (get_param('mapping_3d.map_3d_voxel_size')
+                                  if voxel_resolution is None else voxel_resolution)
+    config['max_frames'] = max_frames
+    config['dynamic_expansion'] = dynamic_expansion
+    return config
+
+
 class SonarMapping3D:
     """
     Convert sonar images to 3D point clouds with probabilistic mapping
