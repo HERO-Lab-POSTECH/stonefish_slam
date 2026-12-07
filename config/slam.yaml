@@ -256,6 +256,7 @@
       enable: false
       image_topics: ['/bluerov2/stereo/left/image_color', '/bluerov2/stereo/right/image_color']
       camera_info_topic: '/bluerov2/stereo/left/camera_info'
+      imu_topic: '/bluerov2/imu'  # angular rate (IMU frame = body) for the short image <-> keyframe motions
       compressed: false
       camera_xyz: [0.30, -0.06, 0.0, 0.30, 0.06, 0.0]          # m, body FRD (bluerov2.scn stereo pair)
       camera_rpy: [1.0472, 0.0, 1.571, 1.0472, 0.0, 1.571]      # Stonefish rpy
@@ -264,6 +265,7 @@
       robust_c: 2.3849     # Cauchy c at 95 % asymptotic efficiency (the eval-loc fusion constant)
       n_features: 2000     # ORB budget (computation)
       buffer_seconds: 3.0  # image / DR history kept for the keyframe lookups (memory)
+      keep_keyframes: 1000 # stereo features kept per keyframe for loop_measurement (~50 kB each)
 
     # ==================== 3D mapping (OctoMap; method_*.yaml adds the per-method values) ====================
     mapping_3d:

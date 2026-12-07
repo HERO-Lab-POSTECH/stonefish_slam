@@ -77,7 +77,7 @@ def test_stereo_pnp_recovers_motion_with_consistent_covariance(load_module):
             ub, zb = _project(P, T_cam)
             ok = (ub[:, 0] > 0) & (ub[:, 0] < 640) & (ub[:, 1] > 0) & (ub[:, 1] < 480) & (zb > 0)
             ul, ur, ub = (a[ok] + rng.normal(0, sigma, a[ok].shape) for a in (ul, ur, ub))
-            keep, s_meas = m.stereo_rows(ul, ur)
+            keep, s_meas = m.stereo_rows(ul, ur, K)
             res = m.stereo_pair_motion(ul[keep], ur[keep], ub[keep], K, rig.baseline, s_meas, T_bc)
             assert res['ok'], res
             e = res['xyyaw'] - truth
@@ -147,7 +147,7 @@ def test_octave_scaled_noise_keeps_the_covariance_consistent(load_module):
         ok = (ub[:, 0] > 0) & (ub[:, 0] < 640) & (ub[:, 1] > 0) & (ub[:, 1] < 480) & (zb > 0)
         sc = [1.2 ** rng.integers(0, 4, ok.sum()) for _ in range(3)]
         ul, ur, ub = (a[ok] + rng.normal(0, 0.5, a[ok].shape) * s[:, None] for a, s in zip((ul, ur, ub), sc))
-        keep, s = m.stereo_rows(ul, ur, sl=sc[0], sr=sc[1])
+        keep, s = m.stereo_rows(ul, ur, K, sl=sc[0], sr=sc[1])
         res = m.stereo_pair_motion(ul[keep], ur[keep], ub[keep], K, 0.12, s, T_bc, None,
                                    tuple(x[keep] for x in sc))
         assert res['ok']
@@ -165,8 +165,16 @@ def test_measured_pixel_noise_tracks_the_true_noise(load_module):
     ul, _ = _project(P)
     ur, _ = _project(P, m.se3(np.eye(3), np.array([-0.12, 0, 0])))
     for sigma in (0.5, 1.5):
-        _, s = m.stereo_rows(ul + rng.normal(0, sigma, ul.shape), ur + rng.normal(0, sigma, ur.shape))
+        _, s = m.stereo_rows(ul + rng.normal(0, sigma, ul.shape), ur + rng.normal(0, sigma, ur.shape), K)
         assert s == pytest.approx(sigma, rel=0.15)
+    # 70 % mismatches (rows of unrelated features, as with marine snow): scale and selection survive
+    n = len(ul)
+    bad = rng.random(n) < 0.7
+    ur_bad = ur + rng.normal(0, 0.5, ur.shape)
+    ur_bad[bad, 1] = rng.uniform(0, 480, bad.sum())
+    keep, s = m.stereo_rows(ul + rng.normal(0, 0.5, ul.shape), ur_bad, K)
+    assert s == pytest.approx(0.5, rel=0.2)
+    assert (keep & ~bad).sum() > 0.95 * (~bad).sum() and (keep & bad).sum() < 0.02 * bad.sum()
 
 
 def test_mono_recovers_yaw_and_claims_no_translation(load_module):

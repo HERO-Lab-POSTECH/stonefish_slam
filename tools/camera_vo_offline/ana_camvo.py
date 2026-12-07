@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Score the camera factors a replay added ([INSTR] camvo lines) against ground truth
 (evaluation only): per-keyframe-pair error, z-scores with the logged sigmas (diagonal),
-and the same for the dead-reckoning increment of the pair.
+and the same for the dead-reckoning increment of the pair. Also the GROUND-TRUTH-FREE
+cov_scale from the same lines against the recorded dead reckoning (the deployment
+calibration: eval.noise_calibration.icp_scale_from_innovation, nav = q^2 dt).
 
-usage: ana_camvo.py <run_dir>   (reads launch.log and traj.npz written by run_sim_vo.sh)
+usage: ana_camvo.py <run_dir> [qx,qy,qyaw]   (reads launch.log and traj.npz written by run_sim_vo2.sh)
 """
+import os
 import re
 import sys
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from stonefish_slam.eval.noise_calibration import icp_scale_from_innovation, increment_error  # noqa: E402
 
 pat = re.compile(r'\[INSTR\] camvo key=(\d+) added=(\w+) (.*)')
 
@@ -27,9 +33,10 @@ def inc(tr, ta, tb):
 
 def main():
     run = sys.argv[1]
+    q = np.array([float(v) for v in (sys.argv[2] if len(sys.argv) > 2 else '6.708e-4,6.708e-4,2.47e-6').split(',')])
     z = np.load(f'{run}/traj.npz')
     gt, dr = z['bluerov2__odometry'], z['dead_reck__odom']
-    rows, why = [], {}
+    rows, why, calib = [], {}, []
     for line in open(f'{run}/launch.log'):
         m = pat.search(line)
         if not m:
@@ -47,6 +54,10 @@ def main():
         ed = inc(dr, ta, tb) - g
         ed[2] = (ed[2] + np.pi) % (2 * np.pi) - np.pi
         rows.append(np.r_[e, e / sd, ed, np.linalg.norm(g[:2])])
+        if 'cov' in kv:                                   # no ground truth below this line
+            c = [float(v) for v in re.findall(r'[-\d.eE+]+', kv['cov'])][:6]
+            C = np.array([[c[0], c[1], c[2]], [c[1], c[3], c[4]], [c[2], c[4], c[5]]])
+            calib.append((increment_error(inc(dr, ta, tb), zc), C, np.diag(q ** 2 * (tb - ta))))
     a = np.array(rows)
     print('camera factors added', len(a), 'not added', why)
     if len(a):
@@ -56,6 +67,10 @@ def main():
         print('camera z-score median |.| x %.2f y %.2f yaw %.2f  (0.674 = consistent)' % tuple(np.median(np.abs(a[:, 3:6]), 0)))
         print('DR     err median |xy| %.3f m  |yaw| %.3f deg' % (
             np.median(np.linalg.norm(a[:, 6:8], axis=1)), np.degrees(np.median(np.abs(a[:, 8])))))
+    if calib:
+        nu, C, N = zip(*calib)
+        print('GT-free: further scale on the logged covariance (already x cov_scale) = %.3g over %d pairs, q %s'
+              % (icp_scale_from_innovation(list(nu), list(C), list(N)), len(nu), q.tolist()))
 
 
 if __name__ == '__main__':

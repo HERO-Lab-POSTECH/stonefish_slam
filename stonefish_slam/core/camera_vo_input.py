@@ -6,16 +6,15 @@ at all otherwise. It buffers the camera images and the dead-reckoning poses for 
 few seconds and, at each new keyframe, returns a BetweenFactorPose2 from the
 previous keyframe: the camera's body increment (`core/visual_odometry.py`) with its
 estimated covariance (times `camera_vo.cov_scale`) under a Cauchy kernel. Runtime
-inputs only — images, CameraInfo, mounts, dead-reckoning poses; no ground truth,
-no scene model.
+inputs only — images, CameraInfo, mounts, dead-reckoning poses, IMU angular rate;
+no ground truth, no scene model.
 
 Times. The factor joins the keyframes' stamps; the nearest images are up to half a
 frame away, so the increment is carried from the image instants to the keyframe
-instants with dead reckoning (its error over <= 0.1 s is far below the camera's).
-`camera_vo.time_offset` (s; image content = stamp + offset) is the camera latency
-against dead reckoning. A stereo pair whose two stamps differ is placed with the
-dead-reckoning motion between them (`right_from_left`, full 3D: the DR attitude is
-world <- body since the IMU mounting became a sensor property, fa39049).
+instants (`motion`: gyro rotation + dead-reckoning translation; its error over
+<= 0.1 s is far below the camera's). `camera_vo.time_offset` (s; image content =
+stamp + offset) is the camera latency against dead reckoning. A stereo pair whose
+two stamps differ is placed with the same short motion between them (`right_from_left`).
 """
 
 from collections import OrderedDict, deque
@@ -25,7 +24,7 @@ import gtsam
 import numpy as np
 from gtsam.symbol_shorthand import X
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu
 
 from stonefish_slam.core.visual_odometry import (CameraRig, VisualOdometry, right_from_left, se3)
 
@@ -102,6 +101,31 @@ class PoseBuffer:
         return np.linalg.inv(T0) @ T1
 
 
+class GyroBuffer:
+    """IMU angular rate samples (body frame); rotation between two instants by integration."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self.rows = deque()
+
+    def add(self, t, w) -> None:
+        self.rows.append(np.r_[t, w])
+        while self.rows and self.rows[0][0] < t - self.seconds:
+            self.rows.popleft()
+
+    def rotation(self, t0, t1):
+        """R(body at t1 in body at t0) from the integrated rate (trapezoid); None outside."""
+        if len(self.rows) < 2:
+            return None
+        a = np.array(self.rows)
+        if min(t0, t1) < a[0, 0] or max(t0, t1) > a[-1, 0]:
+            return None
+        cum = np.r_[np.zeros((1, 3)), np.cumsum(0.5 * (a[1:, 1:] + a[:-1, 1:]) * np.diff(a[:, 0])[:, None], 0)]
+        rv = np.array([np.interp(t1, a[:, 0], cum[:, k]) - np.interp(t0, a[:, 0], cum[:, k]) for k in range(3)])
+        R, _ = cv2.Rodrigues(rv.reshape(3, 1))
+        return R
+
+
 def _pose2(T) -> gtsam.Pose2:
     return gtsam.Pose2(float(T[0, 3]), float(T[1, 3]), float(np.arctan2(T[1, 0], T[0, 0])))
 
@@ -121,6 +145,7 @@ class CameraVOInput:
         d('camera_vo.image_topics', ['/bluerov2/stereo/left/image_color',
                                      '/bluerov2/stereo/right/image_color'])   # 1 = mono, 2 = stereo
         d('camera_vo.camera_info_topic', '/bluerov2/stereo/left/camera_info')
+        d('camera_vo.imu_topic', '/bluerov2/imu')     # angular rate, IMU frame = body ('' = DR attitude)
         d('camera_vo.compressed', False)
         d('camera_vo.camera_xyz', [0.30, -0.06, 0.0, 0.30, 0.06, 0.0])    # m, body FRD, 3 per camera
         d('camera_vo.camera_rpy', [1.0472, 0.0, 1.571, 1.0472, 0.0, 1.571])  # Stonefish rpy, 3 per camera
@@ -144,6 +169,7 @@ class CameraVOInput:
         self.images = [deque() for _ in topics]
         self.seconds = seconds
         self.dr = PoseBuffer(seconds)
+        self.gyro = GyroBuffer(seconds)
         self.keep = int(g('camera_vo.keep_keyframes'))
         self.frames = OrderedDict()       # key -> keyframe entry (see _entry)
         self.count = dict(keyframes=0, factors=0, failed=0, no_images=0)
@@ -152,6 +178,8 @@ class CameraVOInput:
         for i, tp in enumerate(topics):
             node.create_subscription(msg_type, tp, lambda m, i=i: self._on_image(i, m), qos)
         node.create_subscription(Odometry, odom_topic, self._on_odom, qos)
+        if g('camera_vo.imu_topic'):
+            node.create_subscription(Imu, g('camera_vo.imu_topic'), self._on_imu, qos)
         self.log.info(f"camera_vo: {len(topics)} camera(s) {topics}, DR {odom_topic}, "
                       f"time_offset {self.time_offset} s, cov_scale {self.cov_scale}, Cauchy c {self.robust_c}")
 
@@ -172,6 +200,23 @@ class CameraVOInput:
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         self.dr.add(_stamp_s(msg.header.stamp), (p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
 
+    def _on_imu(self, msg: Imu) -> None:
+        w = msg.angular_velocity
+        self.gyro.add(_stamp_s(msg.header.stamp), (w.x, w.y, w.z))
+
+    def motion(self, t0, t1):
+        """Body at t1 in the body at t0 over a short interval: rotation from the gyro, translation
+        from dead reckoning. The DR attitude is an absolute AHRS heading with white noise (0.25 deg
+        in the eval bag): differenced over tens of ms it is mostly noise, the gyro is not (0.01-0.2
+        deg/s there). Without IMU samples, the DR attitude."""
+        M = self.dr.motion(t0, t1)
+        if M is None:
+            return None
+        R = self.gyro.rotation(t0, t1)
+        if R is not None:
+            M[:3, :3] = R
+        return M
+
     # ------------------------------------------------------------------ keyframes
     def _nearest(self, i: int, t: float):
         buf = self.images[i]
@@ -189,12 +234,12 @@ class CameraVOInput:
             return None
         img = _decode(left[1])
         e = dict(t_kf=t_kf, t_img=left[0] + self.time_offset, frame=None)
-        e['D'] = self.dr.motion(t_kf, e['t_img'])
+        e['D'] = self.motion(t_kf, e['t_img'])
         if self.vo.rig.stereo:
             right = self._nearest(1, left[0])
             if right is None:
                 return None
-            move = self.dr.motion(left[0], right[0])
+            move = self.motion(left[0], right[0])
             T_rl = None if move is None else right_from_left(self.vo.rig.T_bc[0], self.vo.rig.T_bc[1], move)
             e['frame'] = self.vo.stereo_frame(img, _decode(right[1]), T_rl)
         e['left'] = e['frame']['left'] if e['frame'] is not None else self.vo.features(img)
@@ -227,7 +272,7 @@ class CameraVOInput:
         if prev is not None and prev['frame'] is not None:
             prev['left'] = (prev['frame']['pl'], prev['frame']['des'], prev['frame']['sl'])  # memory
         if prev is not None:
-            D = self.dr.motion(prev['t_kf'], prev['t_img'])   # interpolated now, not continued
+            D = self.motion(prev['t_kf'], prev['t_img'])   # interpolated now, not continued
             if D is not None:
                 prev['D'] = D
         if cur is not None:

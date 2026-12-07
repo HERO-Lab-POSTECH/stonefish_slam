@@ -34,6 +34,18 @@ def test_motion_is_in_the_first_body_frame(load_module):
     np.testing.assert_allclose(np.arctan2(T[1, 0], T[0, 0]), 0.015, atol=1e-6)
 
 
+def test_gyro_rotation_integrates_the_rate(load_module):
+    load_module("stonefish_slam/core/visual_odometry.py", "stonefish_slam.core.visual_odometry")
+    m = load_module(REL, "camera_vo_input_under_test")
+    g = m.GyroBuffer(10.0)
+    for k in range(5):
+        g.add(0.05 * k, (0.0, 0.5, 0.2 * 0.05 * k))      # pitch 0.5 rad/s, yaw rate ramping
+    R = g.rotation(0.01, 0.04)
+    rv = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / 2
+    np.testing.assert_allclose(rv, (0.0, 0.5 * 0.03, 0.2 * 0.5 * (0.04 ** 2 - 0.01 ** 2)), atol=1e-6)
+    assert g.rotation(0.0, 0.3) is None
+
+
 def test_pitch_rate_reaches_the_motion(load_module):
     load_module("stonefish_slam/core/visual_odometry.py", "stonefish_slam.core.visual_odometry")
     m = load_module(REL, "camera_vo_input_under_test")

@@ -17,7 +17,7 @@ For keyframe pairs (A, B = A + gap seconds, A every `every` seconds):
     the runtime node takes it from DR.
   - 'stereo_oct': 'stereo_comp' with ORB per-octave noise scales (the runtime default).
 
-usage: eval_vo_bag.py <db3> <scene mesh .obj> <out.json> [gap_s=1.5] [every_s=3.0]
+usage: eval_vo_bag.py <db3> <scene mesh .obj | world_ned .ply> <out.json> [gap_s=1.5] [every_s=3.0]
 """
 import json
 import os
@@ -109,7 +109,12 @@ def main():
     every = float(sys.argv[5]) if len(sys.argv) > 5 else 3.0
     db = Db3(db_path)
     gt = GtTrack(db)
-    V, F = load_scene_mesh(mesh, SCENE['scale'], SCENE['xyz'])
+    if mesh.endswith('.ply'):          # eval dataset ground truth: already in world_ned
+        import open3d as o3d
+        m = o3d.io.read_triangle_mesh(mesh)
+        V, F = np.asarray(m.vertices, np.float64), np.asarray(m.triangles, np.int64)
+    else:                              # archived bag: the Stonefish <static> mesh and its placement
+        V, F = load_scene_mesh(mesh, SCENE['scale'], SCENE['xyz'])
     rc = Raycaster(V, F)
     info = next(db.messages('/bluerov2/stereo/left/camera_info'))[1]
     rig = vom.CameraRig(info.k, info.width, info.height, CAMS, (RPY, RPY))

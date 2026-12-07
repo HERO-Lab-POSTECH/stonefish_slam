@@ -8,14 +8,15 @@ covariance, ready for a gtsam BetweenFactorPose2.
 
 Stereo (two cameras, parallel optical axes, horizontal baseline — the BlueROV2 pair
 in bluerov2.scn):
-  1. ORB features, cross-checked matches (mutual nearest neighbours, no ratio).
+  1. ORB features on the histogram-equalised image, cross-checked matches (mutual
+     nearest neighbours, no ratio).
   2. Left/right rows must agree; their spread measures the feature position noise
-     sigma_px of *this* image pair (robust 1.4826 * MAD, floored at the pixel
-     quantisation 1/sqrt(12)). A feature found at pyramid octave k is located
-     scale_factor**k times less precisely (ORB-SLAM's per-level information,
-     Mur-Artal et al. 2015/2017), so residuals are whitened by that scale and
-     sigma_px is the noise at octave 0. A match is kept when its row residual passes a
-     chi-square test at significance ALPHA under that noise. No disparity-sign
+     sigma_px of *this* image pair: an EM fit of matches (Gaussian) against
+     mismatches (uniform), floored at the pixel quantisation 1/sqrt(12); a match is
+     kept when it is more likely a match than a mismatch. A feature found at pyramid
+     octave k is located scale_factor**k times less precisely (ORB-SLAM's per-level
+     information, Mur-Artal et al. 2015/2017), so residuals are whitened by that scale
+     and sigma_px is the noise at octave 0. No disparity-sign
      test: dropping the negative disparities of far points keeps only those whose
      noise made them look nearer, which biases the scale.
   3. Each point is parametrised by inverse depth (x/z, y/z, rho) in camera A —
@@ -134,10 +135,44 @@ def stereo_rows(pl, pr, K=None, T_rl=None, sl=None, sr=None):
         dy = pr[:, 1] - _b_pixels(th, T_rl[:3, :3], T_rl[:3, 3], K)[0][:, 1]
     sl = np.ones(len(dy)) if sl is None else np.asarray(sl, np.float64)
     sr = np.ones(len(dy)) if sr is None else np.asarray(sr, np.float64)
-    dn = (dy - np.median(dy)) / np.sqrt(0.5 * (sl ** 2 + sr ** 2))
-    sigma = max(1.4826 * np.median(np.abs(dn)) / np.sqrt(2.0), PIXEL_QUANT_SIGMA)
-    keep = dn ** 2 <= CHI2_1 * 2.0 * sigma ** 2
-    return keep, float(sigma)
+    w = np.sqrt(0.5 * (sl ** 2 + sr ** 2))
+    # a mismatch pairs two unrelated rows: its residual is spread over +-image height
+    span = 4.0 * K[1, 2] / np.median(w) if K is not None else None
+    sigma, post = _row_mixture(dy / w, span)
+    return post > 0.5, float(sigma)
+
+
+def _row_mixture(d, span=None, iters: int = 100):
+    """EM for row residuals: matches N(mu, 2 sigma^2) + mismatches uniform over `span`.
+
+    A median/MAD scale breaks when mismatches are half the matches or more (marine
+    snow and low contrast in the 12-08 eval bag: 70 %), and collapses to 0 when most
+    residuals are exactly 0 (integer keypoint positions). The mixture estimates the
+    match fraction too; a match is kept when it is more likely a match than not.
+    span: support of the mismatch residuals (None = the residuals' own range).
+
+    Returns:
+        (sigma, posterior match probability per residual)
+    """
+    if len(d) == 0:
+        return PIXEL_QUANT_SIGMA, np.zeros(0)
+    span = max(float(np.ptp(d)) if span is None else float(span), 1.0)
+    mu, s2, pi = float(np.median(d)), 1.0, 0.5
+    post = np.ones(len(d))
+    for _ in range(iters):
+        g = pi * np.exp(-0.25 * (d - mu) ** 2 / s2) / np.sqrt(4.0 * np.pi * s2)
+        post = g / (g + (1.0 - pi) / span)
+        w = post.sum()
+        if w <= 0:
+            break
+        pi = float(np.clip(w / len(d), 1e-6, 1.0 - 1e-9))
+        mu_new = float((post * d).sum() / w)
+        s2_new = max(float((post * (d - mu_new) ** 2).sum() / (2.0 * w)), PIXEL_QUANT_SIGMA ** 2)
+        done = abs(s2_new - s2) < 1e-9 * s2 and abs(mu_new - mu) < 1e-9
+        mu, s2 = mu_new, s2_new
+        if done:
+            break
+    return np.sqrt(s2), post
 
 
 def inverse_depth(pl, pr, K, baseline, T_rl=None):
@@ -467,9 +502,15 @@ class VisualOdometry:
         self.octave_weights = bool(octave_weights)
 
     def features(self, img):
-        """Pixel positions, descriptors and per-feature noise scale."""
+        """Pixel positions, descriptors and per-feature noise scale.
+
+        The grey image is histogram-equalised first (parameter-free): FAST's corner
+        test is an intensity difference, and the hazy low-contrast underwater frames of
+        the 12-08 eval bag gave 390 features of a 2000 budget and 30 % true
+        left/right matches; equalised, 2000 and 94 %.
+        """
         g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        kp, des = self.orb.detectAndCompute(g, None)
+        kp, des = self.orb.detectAndCompute(cv2.equalizeHist(g), None)
         pts = np.array([k.pt for k in kp], np.float64).reshape(-1, 2)
         octave = np.array([k.octave for k in kp], np.float64)
         scale = self.orb.getScaleFactor() ** octave if self.octave_weights else np.ones(len(kp))
