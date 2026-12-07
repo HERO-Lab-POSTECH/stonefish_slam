@@ -76,14 +76,15 @@ def effective_range_geometry(range_min, range_max, num_bins, effective_range_max
 
     Returns:
         ``(num_bins, range_max, crop)`` of the cut-down sonar, or None when the
-        limit is off, not strictly inside (range_min, range_max), or would leave
-        fewer than 2 rows.
+        limit is off, not strictly inside (range_min, range_max), rounds to no
+        cropped row at all, or would leave fewer than 2 rows. None means "no
+        crop": nothing downstream changes.
     """
     if not effective_range_max or not range_min < effective_range_max < range_max:
         return None
     crop = int(round((range_max - effective_range_max) / (range_max - range_min) * (num_bins - 1)))
     new_bins = num_bins - crop
-    if new_bins < 2:
+    if crop == 0 or new_bins < 2:
         return None
     new_range_max = range_max - crop / (num_bins - 1) * (range_max - range_min)
     return new_bins, float(new_range_max), crop

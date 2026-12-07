@@ -84,6 +84,8 @@ class SonarMapping2D:
         >>> map_image = mapper.get_map_image()
     """
 
+    FUSION_MODES = ('ema', 'max')  # fusion_mode values; see __init__
+
     def __init__(
         self,
         map_resolution: float = 0.1,
@@ -116,7 +118,7 @@ class SonarMapping2D:
                 'max' — max-hold: a cell keeps its strongest observation ever.
                         Preserves sparse strong targets against far-field haze.
         """
-        if fusion_mode not in ('ema', 'max'):
+        if fusion_mode not in self.FUSION_MODES:
             raise ValueError(f"Invalid fusion_mode '{fusion_mode}' (use 'ema' or 'max')")
         self.fusion_mode = fusion_mode
         self.map_resolution = map_resolution

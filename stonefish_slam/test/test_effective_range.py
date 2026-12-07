@@ -30,7 +30,8 @@ def _row_range(row, range_min, range_max, num_bins):
     return range_max - row / (num_bins - 1) * (range_max - range_min)
 
 
-@pytest.mark.parametrize("effective", [0.0, None, RMAX, RMAX + 5.0, RMIN, 0.3, 0.51])
+@pytest.mark.parametrize("effective", [0.0, None, RMAX, RMAX + 5.0, RMIN, 0.3, 0.51,
+                                       RMAX - 0.01])   # rounds to 0 cropped rows
 def test_off_or_out_of_range_limits_change_nothing(sonar, effective):
     assert sonar.effective_range_geometry(RMIN, RMAX, NBINS, effective) is None
 

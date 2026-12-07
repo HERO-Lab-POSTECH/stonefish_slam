@@ -358,7 +358,7 @@ class SLAMNode(Node):
             if effective:
                 self.get_logger().warn(
                     f"sonar.effective_range_max={effective} ignored: it must lie inside "
-                    f"({range_min}, {range_max}) m and keep at least 2 bins")
+                    f"({range_min}, {range_max}) m, crop at least one row and keep at least 2 bins")
             return None
         new_bins, new_range_max, crop = geometry
         results = self.set_parameters([
@@ -530,6 +530,14 @@ class SLAMNode(Node):
         # hard-coded 0.2; the parameter is the only source now.
         map_resolution = self.get_parameter('mapping_2d.map_2d_resolution').value
 
+        # Checked even with the 2D map off, so a typo fails at start-up rather
+        # than on the run that first turns the map on.
+        fusion_mode = self.get_parameter('mapping_2d.fusion_mode').value
+        if fusion_mode not in SonarMapping2D.FUSION_MODES:
+            raise ValueError(
+                f"Invalid mapping_2d.fusion_mode: {fusion_mode!r} "
+                f"(must be one of {SonarMapping2D.FUSION_MODES})")
+
         if self.enable_2d_mapping:
             map_size = tuple(self.get_parameter('mapping_2d.map_size').value)
             intensity_threshold = self.get_parameter('mapping_2d.intensity_threshold').value
@@ -541,7 +549,7 @@ class SLAMNode(Node):
                 sonar_fov=sonar_config['horizontal_fov'],
                 sonar_tilt_deg=sonar_config['sonar_tilt_deg'],
                 intensity_threshold=intensity_threshold,
-                fusion_mode=self.get_parameter('mapping_2d.fusion_mode').value
+                fusion_mode=fusion_mode
             )
             self.get_logger().info(
                 f"2D Mapping enabled: resolution={map_resolution}m/px, "
@@ -1380,7 +1388,9 @@ class SLAMNode(Node):
         # sonar.num_bins / range_max the mappers and FFT were configured with.
         if self.sonar_crop_num_bins is not None:
             if sonar_image is not None:
-                sonar_image = crop_far_rows(sonar_image, self.sonar_crop_num_bins)
+                # Copied: keyframes keep this image, and a view would pin the
+                # whole decoded buffer for the life of the keyframe.
+                sonar_image = crop_far_rows(sonar_image, self.sonar_crop_num_bins).copy()
             if polar_sonar is not None:
                 polar_sonar = crop_far_rows(polar_sonar, self.sonar_crop_num_bins)
 

@@ -120,7 +120,7 @@ def launch_setup(context, *args, **kwargs):
         os.path.join(PKG_SHARE, 'config', 'mapping', f'method_{update_method}.yaml'),
     ]
     # Comma-separated profiles stack left to right (later wins); one path works as before.
-    parameters.extend(path for path in override_config.split(',') if path)
+    parameters.extend(path.strip() for path in override_config.split(',') if path.strip())
     parameters.append(param_dict)
 
     slam_node = Node(
