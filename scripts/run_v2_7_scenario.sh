@@ -27,7 +27,7 @@
 #      RATE, RVIZ, RECORD,
 #      RECORD_STORAGE (sqlite3 | mcap, default sqlite3),
 #      EFFECTIVE_RANGE (m, 0 = full range), MAP_FUSION_2D (ema|max),
-#      MAPPING_POSE_SOURCE (slam|odom),
+#      MAPPING_POSE_SOURCE (slam|odom) — each empty = the value in the yaml profiles,
 #      OVERRIDE_CONFIG (comma-separated profiles),
 #      LOG_DIR (launch.log goes here; default a new /tmp/run_v2_7.* dir),
 #      READY_TIMEOUT (s to wait for the SLAM node, default 120),
@@ -152,6 +152,13 @@ trap 'exit 143' TERM
 # `ros2 launch` keeps running when one of its nodes dies; it says so in the log.
 node_died() { grep -q ': process has died' "$LAUNCH_LOG"; }
 
+# Passed only when set: `ros2 launch` rejects `name:=` with an empty value, and an
+# absent argument keeps the value of the yaml profiles.
+LAUNCH_ARGS=()
+[ -n "${EFFECTIVE_RANGE:-}" ] && LAUNCH_ARGS+=("effective_range:=$EFFECTIVE_RANGE")
+[ -n "${MAP_FUSION_2D:-}" ] && LAUNCH_ARGS+=("map_fusion_2d:=$MAP_FUSION_2D")
+[ -n "${MAPPING_POSE_SOURCE:-}" ] && LAUNCH_ARGS+=("mapping_pose_source:=$MAPPING_POSE_SOURCE")
+
 echo "[run] stonefish_slam — sim time, rviz=$RVIZ, log $LAUNCH_LOG"
 # tee ignores SIGINT so that it keeps copying launch's shutdown output until EOF.
 start_group bash -c 'ros2 launch "$@" 2>&1 | (trap "" INT; exec tee "$LAUNCH_LOG")' launch \
@@ -164,9 +171,7 @@ start_group bash -c 'ros2 launch "$@" 2>&1 | (trap "" INT; exec tee "$LAUNCH_LOG
     enable_3d_mapping:=true \
     override_config:="$OVERRIDE_CONFIG" \
     icp_config_file:=icp_real_bag.yaml \
-    effective_range:="${EFFECTIVE_RANGE:-0}" \
-    map_fusion_2d:="${MAP_FUSION_2D:-ema}" \
-    mapping_pose_source:="${MAPPING_POSE_SOURCE:-slam}" \
+    "${LAUNCH_ARGS[@]}" \
     evaluate:=false
 LAUNCH_PGID=$LAST_PGID
 start_group ros2 run stonefish_slam traj_2d_error_accumulator --ros-args \
