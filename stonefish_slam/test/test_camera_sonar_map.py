@@ -324,9 +324,11 @@ def test_known_object_footprints_label_their_columns(mods):
     res = 0.25
     a = _box_triangles((0.05, 0.05, 9.0), (0.95, 0.95, 10.0))     # 1 m x 1 m -> 4 x 4 cells
     b = _box_triangles((2.05, 1.05, 9.5), (2.45, 1.95, 10.0))     # 0.5 m x 1 m -> 2 x 4 cells
-    labels = ref.footprint_labels([a, b], np.array([0, 0]), (20, 20), res, 400.0)
+    c = _box_triangles((2.6, 3.1, 9.0), (3.1, 3.35, 10.0))      # covers parts of 3 x 2 cells, 2 centres
+    labels = ref.footprint_labels([a, b, c], np.array([0, 0]), (20, 20), res)
     assert (labels == 1).sum() == 16 and (labels == 2).sum() == 8
     assert labels[0, 0] == 1 and labels[8, 4] == 2 and labels[5, 5] == 0
+    assert (labels == 3).sum() == 2 and labels[10, 12] == 3 and labels[11, 12] == 3 and labels[12, 12] == 0
 
 
 def test_primitive_meshes_enclose_their_volume(mods):

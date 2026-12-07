@@ -153,18 +153,39 @@ def structures(top, seabed, min_height, region=None):
     return labels, count, stand
 
 
-def footprint_labels(objects, key_min_xy, shape_xy, resolution, density):
-    """Column labels 1..K of listed known objects: the cells each placed mesh covers.
+def footprint_labels(objects, key_min_xy, shape_xy, resolution, density=None):
+    """Column labels 1..K of listed known objects: the cells whose centre lies under the object.
 
-    For a scene whose objects come as a list (kind, pose, mesh, volume) the
-    footprints are read from the meshes instead of split from the height field.
-    Where two footprints overlap, the later object keeps the cell.
+    A cell belongs to an object when the vertical line through its centre meets
+    the object's mesh (centre inside one of its projected triangles). Counting
+    every cell the mesh merely touches would add a ring of partial cells — at
+    0.3 m cells and ~1 m objects that alone doubles the footprint volume of a
+    perfect map; the centre rule makes partial cells cancel on average.
+    Where two footprints overlap, the later object keeps the cell. `density`
+    is unused (kept for call compatibility).
     """
     labels = np.zeros(tuple(shape_xy), dtype=np.int64)
+    key_min_xy = np.asarray(key_min_xy)
     for k, triangles in enumerate(objects, 1):
-        ij = np.floor(sample_surface(triangles, density)[:, :2] / resolution).astype(np.int64) - np.asarray(key_min_xy)
-        ok = np.all((ij >= 0) & (ij < np.array(shape_xy)), axis=1)
-        labels[ij[ok, 0], ij[ok, 1]] = k
+        tri = np.asarray(triangles, dtype=float)[:, :, :2]
+        lo = np.maximum(np.floor(tri.reshape(-1, 2).min(axis=0) / resolution).astype(np.int64) - key_min_xy, 0)
+        hi = np.minimum(np.floor(tri.reshape(-1, 2).max(axis=0) / resolution).astype(np.int64) - key_min_xy + 1,
+                        np.array(shape_xy))
+        if np.any(hi <= lo):
+            continue
+        ii, jj = np.meshgrid(np.arange(lo[0], hi[0]), np.arange(lo[1], hi[1]), indexing='ij')
+        c = (np.stack([ii, jj], axis=-1).reshape(-1, 2) + key_min_xy + 0.5) * resolution
+        a, b, d = tri[:, 0], tri[:, 1], tri[:, 2]
+        inside = np.zeros(len(c), bool)
+        for s in range(0, len(tri), 2048):                   # barycentric test, triangles in blocks
+            ab, ad = b[s:s + 2048] - a[s:s + 2048], d[s:s + 2048] - a[s:s + 2048]
+            det = ab[:, 0] * ad[:, 1] - ab[:, 1] * ad[:, 0]
+            ok = np.abs(det) > 1e-12                          # vertical faces project to a line
+            ap = c[:, None, :] - a[None, s:s + 2048]
+            u = (ap[..., 0] * ad[:, 1] - ap[..., 1] * ad[:, 0]) / np.where(ok, det, 1.0)
+            v = (ab[:, 0] * ap[..., 1] - ab[:, 1] * ap[..., 0]) / np.where(ok, det, 1.0)
+            inside |= np.any(ok & (u >= 0) & (v >= 0) & (u + v <= 1), axis=1)
+        labels[ii.reshape(-1)[inside], jj.reshape(-1)[inside]] = k
     return labels
 
 
