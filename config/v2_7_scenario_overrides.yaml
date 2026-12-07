@@ -1,0 +1,21 @@
+# v2.7 integration-scenario profile (kaist_v2.7 + lig_v2.7 bags). Stack it ON TOP of
+# real_bag_overrides.yaml, which already carries this bag family's FLS topic, compressed
+# decode, the /lig_nav topic name and the real-data tuning:
+#   override_config:=<share>/config/real_bag_overrides.yaml,<share>/config/v2_7_scenario_overrides.yaml
+# scripts/run_v2_7_scenario.sh does exactly that.
+#
+# 김민종 colcon_ws2 (08-26~27 작업, 2026-12-07 수령) hard-coded this data source in
+# slam.py; here it is parameters. Algorithm values are main's (slam.yaml + real_bag),
+# not his config — CHANGELOG lists the keys where his run differed.
+/**:
+  ros__parameters:
+    # /lig_nav in these bags is nav_interfaces/LIGnav (local-frame DR), not Odometry as in
+    # the girona500 bag real_bag_overrides.yaml was tuned on.
+    odom_type: 'lignav'
+    lignav_anchor_topic: '/vehicle_synced/dynamics/odometry'  # ground truth, pins /lig_nav to world_ned
+    altitude_topic: '/vehicle_synced/navigator/altitude'      # input of sonar.projection: altitude
+    # kaist and lig are played by two `ros2 bag play` processes whose header stamps drift by
+    # seconds (worst after a large kaist seek): 0.5 s never pairs sonar with odometry.
+    sync_max_delay: 2.0
+    # His run script passed nssm_enable:=false; main's launch has no such argument.
+    nssm.enable: false

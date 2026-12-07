@@ -8,7 +8,9 @@
 Parameter precedence, last wins:
     config/slam.yaml
     < config/mapping/method_<update_method>.yaml   (3D probability-update method)
-    < override_config:=<profile.yaml>              (e.g. config/real_bag_overrides.yaml)
+    < override_config:=<profile.yaml>[,<profile.yaml>...]
+                                                   (e.g. config/real_bag_overrides.yaml; several
+                                                    stack left to right, later wins)
     < mode preset < explicit launch arguments (enable_2d_mapping, enable_3d_mapping, update_method,
                                                semantic and the PARAM_ARGS switches below)
 
@@ -117,8 +119,8 @@ def launch_setup(context, *args, **kwargs):
         SLAM_YAML,
         os.path.join(PKG_SHARE, 'config', 'mapping', f'method_{update_method}.yaml'),
     ]
-    if override_config:
-        parameters.append(override_config)
+    # Comma-separated profiles stack left to right (later wins); one path works as before.
+    parameters.extend(path for path in override_config.split(',') if path)
     parameters.append(param_dict)
 
     slam_node = Node(
@@ -235,8 +237,9 @@ def generate_launch_description():
             description='libpointmatcher chain under config/ (icp.yaml | icp_real_bag.yaml)'),
         DeclareLaunchArgument(
             'override_config', default_value='',
-            description='Optional yaml profile loaded after config/slam.yaml '
-                        '(e.g. config/real_bag_overrides.yaml)'),
+            description='Optional yaml profile(s) loaded after config/slam.yaml; comma-separate '
+                        'several to stack them, later wins (e.g. config/real_bag_overrides.yaml,'
+                        'config/v2_7_scenario_overrides.yaml)'),
         DeclareLaunchArgument(
             'evaluate', default_value='true',
             description='Start the accuracy monitor and 2D trajectory-error accumulator'),
