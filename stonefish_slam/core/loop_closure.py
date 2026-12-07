@@ -546,7 +546,12 @@ class LoopClosure:
             keys = [gtsam.Symbol(k).index() for k in f.keys()]
             nm = f.noiseModel()
             if isinstance(nm, gtsam.noiseModel.Robust):
-                cov, robust = robust_parts(f)
+                try:
+                    cov, robust = robust_parts(f)
+                except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                    # not a two-key Cauchy factor: kept without its noise, as older dumps did
+                    # (the offline rebuild drops it) — the dump must not stop loop closure
+                    cov, robust = None, True
             else:
                 cov, robust = np.asarray(nm.covariance()), False
             recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))

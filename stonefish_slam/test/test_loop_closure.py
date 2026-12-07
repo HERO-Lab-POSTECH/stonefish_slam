@@ -407,3 +407,33 @@ def test_robust_parts_reads_back_the_base_covariance_and_cauchy_constant(lc):
     cov, c = lc.robust_parts(f)
     assert np.allclose(cov, C, rtol=1e-6, atol=1e-10)
     assert c == pytest.approx(2.3849, rel=1e-6)
+
+
+def test_dump_survives_a_robust_factor_it_cannot_read_back(lc, load_localization, tmp_path):
+    """A robust prior (one key) has no between-factor read-back: the dump keeps it without its
+    noise, as older dumps did, instead of raising inside the loop-closure callback."""
+    import pickle
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()[:3]
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.points = np.zeros((4, 2), np.float32)
+    rob = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(1.0),
+                                         gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, 0.01])))
+    g = gtsam.NonlinearFactorGraph()
+    g.add(gtsam.PriorFactorPose2(lc.X(2), poses[2], rob))
+    fg.isam.update(g, gtsam.Values())
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    path = tmp_path / 'dump.pkl'
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, dump_path=str(path))
+    mod.dump(altitude=5.0)
+    recs = []
+    with open(path, 'rb') as fh:
+        while True:
+            try:
+                recs.append(pickle.load(fh))
+            except EOFError:
+                break
+    robust = [r for r in recs if r[0] == 'factor' and r[5] is True]
+    assert len(robust) == 1 and robust[0][1] == 'PriorFactorPose2' and robust[0][4] is None
