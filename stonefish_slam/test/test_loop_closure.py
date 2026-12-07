@@ -174,6 +174,18 @@ def test_pcm_keeps_the_consistent_loops_and_drops_the_outliers(lc, load_localiza
     assert mod.counters['marginals_fallback'] == 0
 
 
+def test_pcm_window_can_hold_min_pcm_independent_loops(lc):
+    # Loops of consecutive keyframes share source clouds (window source_frames): the PCM
+    # window must span min_pcm disjoint source windows, whatever pcm_window says.
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=30.0)
+    fg = SimpleNamespace(keyframes=[])
+    loc = SimpleNamespace(point_resolution=0.5)
+    assert lc.LoopClosure(fg, loc, sonar, min_pcm=4, pcm_window=10, source_frames=5).queue.maxlen == 20
+    assert lc.LoopClosure(fg, loc, sonar, min_pcm=4, pcm_window=50, source_frames=5).queue.maxlen == 50
+    assert lc.LoopClosure(fg, loc, sonar, min_pcm=3, pcm_window=10, source_frames=1).queue.maxlen == 10
+
+
 def test_pcm_needs_min_pcm_candidates(lc, load_localization):
     fg_mod = sys.modules['stonefish_slam.core.factor_graph']
     poses = _lawnmower()

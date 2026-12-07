@@ -303,7 +303,9 @@ class LoopClosure:
         confidence: one level for every test here (significance, verification, PCM).
         min_pcm: minimum clique size to accept (kept from the legacy path, finding/048).
         pcm_window: number of verified candidates kept for PCM (a compute bound for the
-            max-clique search, not a decision threshold).
+            max-clique search, not a decision threshold). Raised to min_pcm x source_frames:
+            sonar loops of consecutive keyframes share their source clouds, so a window of
+            fewer entries can never hold min_pcm independent ones when every keyframe verifies.
         source_frames: keyframes aggregated into each side's cloud.
         null_per_attempt: null draws added per attempt once the pool holds the minimum
             (a compute bound; the first attempt draws the whole minimum).
@@ -345,8 +347,8 @@ class LoopClosure:
         self._targets = OrderedDict()   # j -> (window poses, target cloud, k-d tree)
         self.null_per_attempt = max(1, int(null_per_attempt))
         self.min_pcm = int(min_pcm)
-        self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm)))
         self.source_frames = max(1, int(source_frames))
+        self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm) * self.source_frames))
         self.log = log or _log.info
         self.band = {}        # key -> footprint band (g_min, g_max)
         self.samples = {}     # key -> footprint samples in its own frame

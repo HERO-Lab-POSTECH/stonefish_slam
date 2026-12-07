@@ -24,8 +24,23 @@ All notable changes to this project will be documented in this file.
   - 검증: 그래프 예측 대비 마할라노비스 χ² 검정(`max_translation` · `max_rotation` · 겹침 150 대체)
   - PCM: Mangelson 외(ICRA 2018) 의 오차 공분산 — 두 측정 + 두 경로(도착점끼리 · 출발점끼리).
     경로 공분산은 iSAM2 그래프의 결합 주변 공분산(`gtsam.Marginals`), 실패하면 독립 합. 창은 후보
-    개수(`loop.pcm_window` 10)로 세어 `nssm.try_interval` > 1 에서도 `min_pcm` 을 채울 수 있다
+    개수로 센다(아래 독립 세기 참조)
   - 루프가 들어가면 키프레임 자세를 전부 갱신한다(`pose_refresh_window` 창만으로는 옛 자세가 낡는다)
+  - PCM 최소 개수는 자료를 공유하지 않는 루프 수로 센다(`independent_count`): 같은 센서의 두 루프는
+    원천 창(`nssm.source_frames`)과 대상 창이 모두 겹치지 않아야 독립, 다른 센서끼리는 독립.
+    원천 창이 겹치는 루프 다섯(같은 정합)이 같은 쪽으로 틀린 채 PCM 을 통과하던 것을 막는다
+    (eval-a-r1 오도메트리 기저, 오프라인: 틀린 루프 5 → 0)
+  - PCM 창은 `max(loop.pcm_window, min_pcm × source_frames)`: 키프레임마다 검증되면 창 10 에는
+    독립 루프가 2–3 개뿐이라 `min_pcm` 4 를 못 채웠다(융합 eval-a-r1 오프라인 받음 0 → 23–40,
+    명백히 틀린 루프 0)
+  - 대상 점구름 · k-d 트리는 그 창의 자세가 비트까지 같은 동안 다시 쓴다(`_target`, 결과는 같고 오프라인
+    벽시계 −14 %). 시도 시간의 72 % 는 귀무 뽑기의 국소 탐색이다(키프레임당 264 ms, 벽시계 상한)
+  - 두 번째 정합 입구 `camera(i, j)`(같은 χ² 검증 · 같은 PCM 창)와 카메라 자국 후보
+    `camera_band(key)`(키프레임 스테레오 점의 거리 · 방위 띠). 노드 배선은 없다 — 오프라인 전용
+  - `scripts/loop_closure_offline.py` — 덤프(`loop.dump_path`)로 같은 그래프를 다시 풀어 변형을 같은
+    입력에서 견준다. `--base dump | odometry`, `--camera-table` · `--camera-footprint` ·
+    `--camera-log-pairs`, `--nav-bias MODE:K` · `--nav-dr`(eval-loc `nav_bias` 실현을 기록 항법에
+    넣는 평가 조건 — `stonefish_slam.eval` 이 필요하다)
   - 기록: 시도마다 `[LOOP]` 한 줄(두 키프레임 stamp, 단계, E[ov], d², 측정 z, 예측), 키프레임마다
     `[INSTR] loop` 계수. 정답은 읽지 않는다 — 평가는 오프라인에서 stamp 로 정답 상대 자세를 찾는다
   - `config/loop_probabilistic.yaml` — 켜는 프로파일. v2.7 프로파일의 `nssm.enable: false` 를 되돌린다
