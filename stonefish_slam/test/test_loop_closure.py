@@ -156,7 +156,7 @@ def test_pcm_keeps_the_consistent_loops_and_drops_the_outliers(lc, load_localiza
     fg = _graph(fg_mod, lc, poses)
     sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
                  range_min=0.5, range_max=40.0)
-    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=3, pcm_window=10)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=3, pcm_window=10, source_frames=1)
     rng = np.random.default_rng(3)
     zc = np.diag([0.05, 0.05, 0.005]) ** 2
     pairs = [(18, 11), (20, 9), (22, 7), (24, 5)]
@@ -180,7 +180,7 @@ def test_pcm_needs_min_pcm_candidates(lc, load_localization):
     fg = _graph(fg_mod, lc, poses)
     sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
                  range_min=0.5, range_max=40.0)
-    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=4)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=4, source_frames=1)
     zc = np.diag([0.05, 0.05, 0.005]) ** 2
     for s, t in [(18, 11), (20, 9), (22, 7)]:
         mod.queue.append(SimpleNamespace(source_key=s, target_key=t,
@@ -290,7 +290,7 @@ class _KF:
             self.cov = new_cov
 
 
-def _run_lawnmower(lc, load_localization, scan, camera=None):
+def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None):
     """Two-lane lawnmower with heading-biased odometry; scan(k, pose, band) -> points (sensor frame)."""
     loc_mod = load_localization
     types_mod = sys.modules['stonefish_slam.core.types']
@@ -308,7 +308,7 @@ def _run_lawnmower(lc, load_localization, scan, camera=None):
     sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
     logs = []
     mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, log=logs.append,
-                         camera=camera)
+                         camera=camera, camera_band=camera_band)
     dr = dr_prev = truth[0]
     for k, p in enumerate(truth):
         if k:  # odometry with a heading bias: the drift a loop must undo
@@ -501,3 +501,73 @@ def test_end_to_end_camera_measurements_close_loops_the_sonar_cannot(lc, load_lo
             errs.append((s_key, t_key, round(float(np.hypot(e.x(), e.y())), 3), round(float(np.degrees(e.theta())), 2)))
     bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
     assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
+
+
+def test_pcm_does_not_count_one_registration_several_times(lc, load_localization):
+    """Sources 20-23 onto targets 9-10 share most of their aggregated points: the same wrong
+    registration (1.5 m, 5 deg off) four times is pairwise consistent but one measurement."""
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=3, pcm_window=10, source_frames=5)
+    zc = np.diag([0.05, 0.05, 0.005]) ** 2
+    bias = gtsam.Pose2(1.5, 0.0, np.radians(5))
+    for s, t in [(20, 9), (21, 9), (22, 10), (23, 10)]:
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t, cov=zc, inserted=False,
+                                         estimated_transform=poses[t].between(poses[s]).compose(bias)))
+    assert mod.independent_count(list(mod.queue)) == 1
+    clique, n = mod.run_pcm()
+    assert clique == [] and n == 1
+    # loops from disjoint windows (sources and targets 5 apart) are separate measurements
+    mod.queue.clear()
+    for s, t in [(16, 14), (21, 9), (26, 4)]:
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t, cov=zc, inserted=False,
+                                         estimated_transform=poses[t].between(poses[s])))
+    assert mod.independent_count(list(mod.queue)) == 3
+    assert sorted(mod.run_pcm()[0]) == [0, 1, 2]
+
+
+def test_end_to_end_camera_footprint_gives_the_camera_its_own_candidates(lc, load_localization):
+    """With a per-keyframe camera footprint the camera is asked about its own candidates (the
+    keyframe its near field overlaps most), not the sonar's; right answers go in, the 2.5 m
+    wrong ones do not."""
+    rng = np.random.default_rng(10)
+    truth = _lawnmower()
+    calls = []
+    cov = np.diag([0.05, 0.05, 0.005]) ** 2
+    sector = (4.0, 16.0, -0.6, 0.6)
+
+    def camera(i, j):
+        calls.append((i, j))
+        z = truth[j].between(truth[i])
+        if len(calls) % 5 == 0:
+            return z.compose(gtsam.Pose2(2.5, 0.0, 0.05)), cov
+        return z.compose(gtsam.Pose2(*rng.normal(scale=[0.03, 0.03, 0.002]))), cov
+
+    def scan(k, p, band, hfov):
+        n = 1500
+        r = np.sqrt(rng.uniform(band[0] ** 2, band[1] ** 2, n))
+        b = rng.uniform(-hfov / 2, hfov / 2, n)
+        return np.c_[r * np.cos(b), r * np.sin(b)]
+
+    mod, fg, _, logs = _run_lawnmower(lc, load_localization, scan, camera=camera, camera_band=lambda k: sector)
+    assert calls and mod.counters['cam_inserted'] >= 2, (mod.counters, logs[-5:])
+    # every camera question was about a pair whose camera footprints can overlap: j's sector
+    # left once, j before i
+    assert all(j < i and j in mod.cam_left for i, j in calls)
+    errs = []
+    for s_key, cons in enumerate(fg.keyframes):
+        for t_key, z in cons.constraints:
+            e = truth[t_key].between(truth[s_key]).between(z)
+            errs.append((s_key, t_key, round(float(np.hypot(e.x(), e.y())), 3), round(float(np.degrees(e.theta())), 2)))
+    bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
+    assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
+
+
+def test_sector_footprint_matches_the_symmetric_one(lc):
+    band, half = (6.0, 14.0), np.radians(65)
+    assert np.allclose(lc.sector_samples((band[0], band[1], -half, half)), lc.footprint_samples(band, half))
+    pts = np.array([[10.0, 0.0], [10.0, 20.0], [3.0, 0.0]])
+    assert (lc.in_sector(pts, (band[0], band[1], -half, half)) == lc.in_footprint(pts, band, half)).all()

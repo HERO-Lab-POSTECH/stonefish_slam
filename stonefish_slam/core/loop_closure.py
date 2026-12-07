@@ -170,6 +170,39 @@ def expected_overlap(samples_i: np.ndarray, mu: np.ndarray, cov: np.ndarray,
     return out
 
 
+def sector_samples(sector, n_range: int = 12, n_bearing: int = 26) -> np.ndarray:
+    """Area-uniform samples (M, 2) of a sector (g_min, g_max, bearing_min, bearing_max), own frame.
+
+    The asymmetric form of footprint_samples, for a sensor whose footprint is measured per
+    keyframe in range and bearing (the stereo camera: its triangulated points' percentiles).
+    """
+    g0, g1, b0, b1 = sector
+    u = (np.arange(n_range) + 0.5) / n_range
+    r = np.sqrt(g0 ** 2 + u * (g1 ** 2 - g0 ** 2))
+    b = b0 + (np.arange(n_bearing) + 0.5) / n_bearing * (b1 - b0)
+    R, B = np.meshgrid(r, b, indexing='ij')
+    return np.c_[(R * np.cos(B)).ravel(), (R * np.sin(B)).ravel()]
+
+
+def in_sector(points: np.ndarray, sector) -> np.ndarray:
+    g0, g1, b0, b1 = sector
+    r = np.hypot(points[..., 0], points[..., 1])
+    b = np.arctan2(points[..., 1], points[..., 0])
+    return (r >= g0) & (r <= g1) & (b >= b0) & (b <= b1)
+
+
+def expected_sector_overlap(samples_i: np.ndarray, mu: np.ndarray, cov: np.ndarray, sectors_j) -> np.ndarray:
+    """expected_overlap for per-keyframe sectors (see sector_samples)."""
+    out = np.zeros(len(mu))
+    for k in range(len(mu)):
+        poses = compose_batch(mu[k], se2_exp_batch(sigma_offsets(cov[k])))
+        c, s = np.cos(poses[:, 2])[:, None], np.sin(poses[:, 2])[:, None]
+        px = poses[:, 0:1] + c * samples_i[None, :, 0] - s * samples_i[None, :, 1]
+        py = poses[:, 1:2] + s * samples_i[None, :, 0] + c * samples_i[None, :, 1]
+        out[k] = in_sector(np.stack([px, py], -1), sectors_j[k]).mean()
+    return out
+
+
 # --------------------------------------------------------------------------- PCM
 def pcm_error(z_a: gtsam.Pose2, z_b: gtsam.Pose2, path_t: gtsam.Pose2, path_s: gtsam.Pose2):
     """Cycle error of two loops a, b (z = target^-1 source).
@@ -279,6 +312,12 @@ class LoopClosure:
             (gtsam.Pose2 z of i in j's frame, 3x3 covariance) or None — e.g. the camera lane's
             ``CameraVOInput.loop_measurement``. Its result takes the same chi-square gate and
             joins the same PCM window; it is not re-tested against the sonar overlap null.
+        camera_band: optional per-keyframe camera footprint, ``camera_band(key)`` ->
+            (range_min, range_max, bearing_min, bearing_max) in the keyframe frame or None —
+            e.g. the 5th-95th percentiles of the keyframe's triangulated stereo points. With it,
+            the camera gets its own candidate (largest expected camera-footprint overlap among
+            keyframes whose camera footprint the vehicle has left); without it the camera is
+            asked about the sonar's candidate.
         dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
             and every factor pushed to ISAM2 is appended to this file (pickle records), so the
             graph can be rebuilt offline and loop-closure variants compared on identical input
@@ -288,9 +327,12 @@ class LoopClosure:
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
                  min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
                  null_per_attempt: int = 5, log: Optional[Callable[[str], None]] = None,
-                 dump_path: str = '', camera: Optional[Callable] = None):
+                 dump_path: str = '', camera: Optional[Callable] = None,
+                 camera_band: Optional[Callable] = None):
         self.fg = fg
         self.camera = camera
+        self.camera_band = camera_band
+        self.cam_sector, self.cam_samples, self.cam_pending, self.cam_left = {}, {}, [], []
         self.loc = localization
         self.rho = 0.5 * float(getattr(localization, 'point_resolution', 0.5) or 0.5)
         self.half_fov = 0.5 * sonar['horizontal_fov']
@@ -316,7 +358,7 @@ class LoopClosure:
         self.counters = {k: 0 for k in (
             'attempted', 'no_candidate', 'few_points', 'null_warmup', 'no_structure', 'gate_reject',
             'verified', 'retest_drop', 'inserted', 'pcm_runs', 'marginals_fallback', 'error',
-            'cam_none', 'cam_gate_reject', 'cam_verified', 'cam_inserted')}
+            'cam_no_candidate', 'cam_none', 'cam_gate_reject', 'cam_verified', 'cam_inserted')}
 
     # ----------------------------------------------------------------- eligibility
     def _register(self, key: int, altitude) -> None:
@@ -355,8 +397,50 @@ class LoopClosure:
                 else:
                     self.left.append(j)
             self.pending = still + [k]
+            if self.camera_band is not None:
+                self._observe_camera(k)
             self.observed_upto = k
         self.left.sort()
+        self.cam_left.sort()
+
+    def _observe_camera(self, k: int) -> None:
+        """The same eligibility for the camera footprint (a keyframe without one never becomes
+        a camera candidate, and cannot tell whether earlier footprints have been left)."""
+        sector = self.camera_band(k)
+        if sector is None:
+            return
+        self.cam_sector[k] = tuple(float(v) for v in sector)
+        self.cam_samples[k] = sector_samples(self.cam_sector[k])
+        kfs = self.fg.keyframes
+        still = []
+        for j in self.cam_pending:
+            rel = kfs[j].pose.between(kfs[k].pose)
+            c, s = np.cos(rel.theta()), np.sin(rel.theta())
+            P = self.cam_samples[k]
+            pts = np.c_[rel.x() + c * P[:, 0] - s * P[:, 1], rel.y() + s * P[:, 0] + c * P[:, 1]]
+            (still if in_sector(pts, self.cam_sector[j]).any() else self.cam_left).append(j)
+        self.cam_pending = still + [k]
+
+    def select_camera_candidate(self, i: int):
+        """Camera-left j with the largest expected camera-footprint overlap, or None -> (j, E[ov], Sigma_rel)."""
+        if i not in self.cam_samples:
+            return None
+        eligible = [j for j in self.cam_left if j < i]
+        if not eligible:
+            return None
+        kfs = self.fg.keyframes
+        pose_i, cov_i = kfs[i].pose, self._cov(i)
+        mus, covs = [], []
+        for j in eligible:
+            rel = kfs[j].pose.between(pose_i)
+            mus.append([rel.x(), rel.y(), rel.theta()])
+            covs.append(between_cov(rel, self._cov(j), cov_i))
+        mus, covs = np.asarray(mus), np.asarray(covs)
+        eov = expected_sector_overlap(self.cam_samples[i], mus, covs, [self.cam_sector[j] for j in eligible])
+        k = int(np.argmax(eov))
+        if eov[k] <= 0.0:
+            return None
+        return eligible[k], float(eov[k]), covs[k]
 
     # ----------------------------------------------------------------- candidate
     def _cov(self, key: int) -> np.ndarray:
@@ -506,8 +590,30 @@ class LoopClosure:
         cliques = list(self.fg.find_cliques(G)) if G else []
         if not cliques:
             return [], 0
-        best = max(cliques, key=len)
-        return (best if len(best) >= self.min_pcm else []), len(best)
+        best = max(cliques, key=lambda c: (self.independent_count([q[k] for k in c]), len(c)))
+        n = self.independent_count([q[k] for k in best])
+        return (best if n >= self.min_pcm else []), n
+
+    def independent_count(self, loops) -> int:
+        """How many of these loops share no sensor data (greedy, so a lower bound).
+
+        A sonar loop is measured from the source keyframes i-source_frames+1..i and the target
+        keyframes j-half..j+half; two sonar loops whose source windows or target windows overlap
+        are partly the same measurement, so their errors agree whether right or wrong — PCM's
+        pairwise test cannot separate them, and min_pcm would be met by one registration
+        counted several times (eval-a-r1: five loops from sources 71-75 onto targets 36-37, all
+        1-2 m off, formed a clique). A camera loop uses the two keyframes only; loops from
+        different sensors share no data.
+        """
+        half = self.source_frames // 2
+        kept = []
+        for r in sorted(loops, key=lambda r: r.source_key):
+            src = getattr(r, 'source', 'sonar')
+            sw, tw = (self.source_frames, 2 * half + 1) if src == 'sonar' else (1, 1)
+            if all(getattr(k, 'source', 'sonar') != src or (abs(r.source_key - k.source_key) >= sw
+                   and abs(r.target_key - k.target_key) >= tw) for k in kept):
+                kept.append(r)
+        return len(kept)
 
     # ----------------------------------------------------------------- one keyframe
     def on_keyframe(self, attempt: bool, altitude) -> bool:
@@ -589,23 +695,34 @@ class LoopClosure:
             return False
         i = self.fg.current_key - 1
         self.counters['attempted'] += 1
-        kfs = self.fg.keyframes
-        src_t = _stamp(kfs[i].time)
+        queued = False
         cand = self.select_candidate(i)
         if cand is None:
             self.counters['no_candidate'] += 1
-            self.log(f"[LOOP] key={i} src_t={src_t:.3f} stage=no_candidate eligible={len(self.left)}")
-            return False
-        j, eov, cov_rel, unseen = cand
-        tgt_t = _stamp(kfs[j].time)
-        head = f"key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
+            self.log(f"[LOOP] key={i} src_t={_stamp(self.fg.keyframes[i].time):.3f} stage=no_candidate "
+                     f"eligible={len(self.left)}")
+        else:
+            j, eov, cov_rel, unseen = cand
+            ctx = self._ctx(i, j, eov, cov_rel)
+            if self.camera is not None and self.camera_band is None:
+                queued = self._camera_candidate(ctx)
+            queued = self._sonar_candidate(ctx, unseen) or queued
+        if self.camera is not None and self.camera_band is not None:
+            cc = self.select_camera_candidate(i)
+            if cc is None:
+                self.counters['cam_no_candidate'] += 1
+            else:
+                queued = self._camera_candidate(self._ctx(i, *cc)) or queued
+        return self._pcm_and_insert() if queued else False
+
+    def _ctx(self, i: int, j: int, eov: float, cov_rel: np.ndarray):
+        kfs = self.fg.keyframes
+        src_t, tgt_t = _stamp(kfs[i].time), _stamp(kfs[j].time)
         prior = kfs[j].pose.between(kfs[i].pose)
         pr = f"pred={prior.x():.3f},{prior.y():.3f},{prior.theta():.4f} " \
              f"sp={np.sqrt(cov_rel[0, 0]):.3f},{np.sqrt(cov_rel[1, 1]):.3f},{np.sqrt(cov_rel[2, 2]):.4f}"
-        ctx = SimpleNamespace(i=i, j=j, prior=prior, cov_rel=cov_rel, head=head, pr=pr, src_t=src_t, tgt_t=tgt_t)
-        queued = self._camera_candidate(ctx) if self.camera is not None else False
-        queued = self._sonar_candidate(ctx, unseen) or queued
-        return self._pcm_and_insert() if queued else False
+        head = f"key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
+        return SimpleNamespace(i=i, j=j, prior=prior, cov_rel=cov_rel, head=head, pr=pr, src_t=src_t, tgt_t=tgt_t)
 
     def _gate(self, ctx, z: gtsam.Pose2, cov: np.ndarray):
         """d^2 of a measurement against the graph prediction and whether it passes chi2_3."""

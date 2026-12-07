@@ -20,6 +20,7 @@ written before the kernel was recorded kept no covariance for robust factors, so
 factor is dropped.
 """
 import argparse
+import json
 import pickle
 
 import gtsam
@@ -90,6 +91,13 @@ def main():
                     help='JSON list of camera loop measurements {src_t, tgt_t, z: [x, y, theta], cov: 3x3}, '
                          'z = pose of the src keyframe in the tgt keyframe frame (as LoopClosure), looked up '
                          'by the two keyframe stamps; a missing pair = no camera measurement')
+    ap.add_argument('--camera-footprint', default='',
+                    help='JSON {keyframes: {key: {stamp, band: [range_min, range_max, bearing_min, bearing_max]}}}, '
+                         'the per-keyframe camera footprint (keyframe frame), looked up by stamp: the camera '
+                         'then gets its own candidates')
+    ap.add_argument('--camera-log-pairs', default='',
+                    help='with --camera-footprint and no --camera-table: write the camera candidate pairs '
+                         'the run asks about to this JSON instead of measuring them')
     ap.add_argument('--base', default='dump', choices=['dump', 'odometry'],
                     help='dump = the run\'s own sequential factors; odometry = replace them by the '
                          'odometry increments with --odom sigmas (a graph without scan matching)')
@@ -118,18 +126,27 @@ def main():
     tilt, vfov, hfov, rmin, rmax = sig(a.sonar)
     logf = open(a.log, 'w') if a.log else None
     lc = None
-    camera = None
+    camera = camera_band = None
+    asked = []
+    stamps = [round(kfs[k][2], 3) for k in sorted(kfs)]
     if a.camera_table:
-        import json
-        stamps = [round(kfs[k][2], 3) for k in sorted(kfs)]
         tab = {(round(r['src_t'], 3), round(r['tgt_t'], 3)): (gtsam.Pose2(*r['z']), np.asarray(r['cov'], float))
                for r in json.load(open(a.camera_table)) if r.get('z') is not None}
         camera = lambda i, j: tab.get((stamps[i], stamps[j]))  # noqa: E731
+    if a.camera_footprint:
+        fp = json.load(open(a.camera_footprint))['keyframes']
+        by_t = {round(v['stamp'], 3): v['band'] for v in fp.values() if v.get('band')}
+        camera_band = lambda k: by_t.get(stamps[k])  # noqa: E731
+        if camera is None and a.camera_log_pairs:
+            def camera(i, j):
+                asked.append({'src_key': i, 'tgt_key': j, 'src_t': stamps[i], 'tgt_t': stamps[j]})
+                return None
     if a.method == 'probabilistic':
         lc = LoopClosure(fg, loc, dict(horizontal_fov=np.radians(hfov), vertical_fov=np.radians(vfov),
                                        tilt=np.radians(tilt), range_min=rmin, range_max=rmax),
                          confidence=a.confidence, min_pcm=a.min_pcm, pcm_window=a.pcm_window,
                          source_frames=a.source_frames, null_per_attempt=a.null_per_attempt, camera=camera,
+                         camera_band=camera_band,
                          log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
 
     online = []
@@ -164,6 +181,8 @@ def main():
     np.savez(a.out, t=np.array([kfs[k][2] for k in sorted(kfs)]), pose=P, online_pose=np.array(online),
              counters=str(lc.counters if lc else {}))
     print('keyframes', len(P), 'dropped_robust_factors', dropped, 'counters', lc.counters if lc else {})
+    if a.camera_log_pairs:
+        json.dump({'pairs': asked}, open(a.camera_log_pairs, 'w'), indent=1)
 
 
 if __name__ == '__main__':
