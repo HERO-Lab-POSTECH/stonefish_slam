@@ -202,12 +202,12 @@ def test_unknown_fusion_mode_is_rejected(make_mapper):
         mapper_cls(fusion_mode='median')
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "max-hold 는 프레임 사이에서만 성립한다: 한 프레임 안에서 같은 셀에 떨어진 샘플은 "
-    "`map_flat[idx] = ...` 가 마지막 것만 남긴다(np.maximum.at 이면 성립). 원본 그대로 이식 — "
-    "P4_FLAGS.md 'fusion_mode max 의 프레임 내부 중복 셀'"))
 def test_max_fusion_keeps_the_strongest_sample_within_one_frame(make_mapper):
-    """두 fan 픽셀(255 다음 120)을 같은 셀에 떨어뜨린다 — 셀은 255 를 가져야 한다."""
+    """두 fan 픽셀(255 다음 120)을 같은 셀에 떨어뜨린다 — 셀은 255 를 가져야 한다.
+
+    fancy-index 대입(`map_flat[idx] = ...`)이면 마지막 샘플(120 → 32.9)이 남는다.
+    `np.maximum.at` 은 모든 샘플을 적용한다(P4_FLAGS 'fusion_mode max 의 프레임 내부 중복 셀').
+    """
     m = make_mapper()
     m.fusion_mode = 'max'
     fan = np.array([[255], [120]], dtype=np.uint8)   # 행 0 이 먼저 쓰이고 행 1 이 덮는다

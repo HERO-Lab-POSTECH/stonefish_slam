@@ -344,7 +344,11 @@ accumulator` 의 기존 `mean_err`)이 수정 전후 비교로 답한다 — 신
   파이썬 경로에는 이미 그렇게 걸려 있다.
 
 
-## `mapping_2d.fusion_mode: max` 의 프레임 내부 중복 셀 — **원본 그대로 이식, 미수정 (2026-12-07)**
+## ✅ `mapping_2d.fusion_mode: max` 의 프레임 내부 중복 셀 — **해결(`feat/v27-scenario-port-fix`, 2026-12-07)**
+
+> **해결**: max 분기를 `np.maximum.at(map_flat, linear_indices, intensities_valid)` 로 바꿨다 — 한 프레임 안의
+> 같은 셀 샘플도 모두 적용돼 최댓값이 남는다. strict xfail 이던 테스트가 이제 통과로 고정한다. `ema` 분기는
+> 코드 그대로다(대입 순서·값 동일). 아래는 발견 당시 기록(보존).
 
 - **파일**: `stonefish_slam/core/mapping_2d.py::_accumulate_keyframe_into_map` 의 `fusion_mode == 'max'` 분기.
 - **출처**: 김민종 colcon_ws2 (08-26~27 작업, 2026-12-07 수령) 이식 `feat/v27-scenario-port`.

@@ -656,21 +656,24 @@ class SonarMapping2D:
             map_flat = self.global_map_accum.ravel()
             count_flat = self.global_map_count.ravel()
 
-            old_intensities = map_flat[linear_indices]
             if self.fusion_mode == 'max':
                 # Max-hold: keep the strongest observation each cell ever had, so
-                # sparse strong targets survive later haze/weak passes.
-                new_intensities = np.maximum(old_intensities, intensities_valid)
+                # sparse strong targets survive later haze/weak passes. ufunc.at
+                # applies every sample, so samples of one frame that land in the
+                # same cell keep their maximum — a fancy-index assignment would
+                # keep only the last of them.
+                np.maximum.at(map_flat, linear_indices, intensities_valid)
             else:
                 # Exponential Moving Average fusion (alpha=0.3, ~3-4 frames effective)
+                old_intensities = map_flat[linear_indices]
                 new_intensities = ema_fusion(
                     old_map=old_intensities,
                     new_data=intensities_valid,
                     alpha=0.3,
                     threshold=0.0
                 )
+                map_flat[linear_indices] = new_intensities
 
-            map_flat[linear_indices] = new_intensities
             np.add.at(count_flat, linear_indices, 1)  # Track observation count
 
         return True

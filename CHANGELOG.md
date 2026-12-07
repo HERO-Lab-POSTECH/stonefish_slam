@@ -16,8 +16,9 @@ All notable changes to this project will be documented in this file.
   - `sync_max_delay`(기본 0.5 = 옛 하드코딩), `altitude_topic`(기본 `/{vehicle}/altitude`)
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
     (`types.DeadReckoningPoseView`). 위치추정·발행 pose 는 그대로 SLAM. semantic 역투영도 같은 view
-  - `mapping_2d.fusion_mode: ema | max` — max-hold. 프레임 내부 중복 셀에서는 마지막 샘플이
-    남는 간극을 원본 그대로 이식(strict xfail, `P4_FLAGS.md`)
+  - `mapping_2d.fusion_mode: ema | max` — max-hold. 원본은 한 프레임 안에서 같은 셀에 떨어진
+    샘플 중 마지막 것만 남겼다(fancy-index 대입) — `np.maximum.at` 으로 고쳐 프레임 내부에서도 최댓값이
+    남는다(`P4_FLAGS.md` 해결 항목). `ema` 분기는 그대로
   - `sonar.effective_range_max` — 극좌표 영상의 먼 행을 자르고 `num_bins`·`range_max` 를 같이
     줄여 피처·FFT·지도가 짧은 소나를 본다. 원본과 달리 켰을 때만 자른다. semantic 과 병용 불가
   - launch 인자 `mapping_pose_source`·`map_fusion_2d`·`effective_range`(빈 값 = yaml)
