@@ -7,13 +7,15 @@
 Every --est / --ref topic is scored against --gt (several of each allowed).
 --gt-bag reads ground truth from another bag (e.g. the original data bag).
 A summary table goes to stdout, the full result (all alignments) to --out.
+With --ref, each --est also gets "improvement" = 1 - mean position error of --est /
+that of the first --ref (plan rev.14, SSS SLAM item), per alignment.
 """
 import argparse
 import json
 import sys
 
 from stonefish_slam.eval.bag_io import read_trajectories
-from stonefish_slam.eval.trajectory import evaluate
+from stonefish_slam.eval.trajectory import evaluate, improvement_over_reference
 
 SUMMARY = ('N1_final_over_gtlen_pct', 'ate_rmse', 'final_err', 'yaw_rmse_deg', 'rte_10', 'rte_50',
            'N2_mean_pct', 'N3_mean_err_over_dist_pct', 'Rloc_0.25', 'Rloc_0.5', 'Rloc_1.0', 'Rloc_2.0')
@@ -58,6 +60,17 @@ def main(argv=None) -> int:
     print('alignment=first  ' + '  '.join(SUMMARY))
     for topic, r in result['scores'].items():
         print(f'{topic}  n={r["n_grid"]}  ' + '  '.join(f'{r["first"][k]:.4g}' for k in SUMMARY))
+    ref = next((t for t in args.ref if t in result['scores']), None)
+    if ref is not None:
+        result['improvement'] = {}
+        for topic in args.est:
+            if topic in result['scores']:
+                est_r, ref_r = result['scores'][topic], result['scores'][ref]
+                result['improvement'][topic] = {
+                    a: improvement_over_reference(est_r[a], ref_r[a])
+                    for a in est_r if isinstance(est_r[a], dict) and a in ref_r}
+                print(f'{topic}  improvement over {ref} (1 - mean err ratio, first): '
+                      f'{result["improvement"][topic].get("first", float("nan")):+.3f}')
     if args.out:
         with open(args.out, 'w') as fh:
             json.dump(result, fh, indent=1)

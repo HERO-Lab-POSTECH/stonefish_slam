@@ -123,3 +123,10 @@ def test_umeyama_recovers_known_transform(tr):
     th_hat, t_hat = tr.umeyama_se2(src, dst)
     assert th_hat == pytest.approx(th)
     assert t_hat == pytest.approx(t)
+
+
+def test_improvement_over_reference_is_one_minus_mean_error_ratio():
+    from stonefish_slam.eval.trajectory import improvement_over_reference
+    assert improvement_over_reference({'ate_mean': 0.7}, {'ate_mean': 1.0}) == pytest.approx(0.3)
+    assert improvement_over_reference({'ate_mean': 1.5}, {'ate_mean': 1.0}) == pytest.approx(-0.5)
+    assert np.isnan(improvement_over_reference({'ate_mean': 1.0}, {'ate_mean': 0.0}))

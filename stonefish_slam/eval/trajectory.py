@@ -204,6 +204,18 @@ def metrics_from_errors(e: dict, taus: Iterable[float] = TAUS,
     return out
 
 
+def improvement_over_reference(est_metrics: Dict[str, float], ref_metrics: Dict[str, float],
+                               key: str = 'ate_mean') -> float:
+    """1 - err_est / err_ref: the gain of an estimate over the input navigation.
+
+    The SSS-SLAM item of the project plan (rev.14) scores "mean positioning error
+    improvement over dead reckoning" this way, so ``key`` defaults to the mean
+    horizontal position error. Positive = better than the reference, 0.3 = 30 %
+    less error. Both metrics must come from the same window and alignment.
+    """
+    ref = ref_metrics[key]
+    return float(1.0 - est_metrics[key] / ref) if ref > 0 else float('nan')
+
 def evaluate(est_traj: np.ndarray, gt_traj: np.ndarray, t0: Optional[float] = None,
              t1: Optional[float] = None, dt: float = 1.0,
              alignments: Sequence[str] = ALIGNMENTS) -> dict:
