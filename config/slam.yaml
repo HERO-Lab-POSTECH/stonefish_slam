@@ -139,6 +139,11 @@
       # (Bonnabel et al., arXiv:1410.7632). core/scan_match_covariance.py.
       # Every match logs both on an [INSTR] kf line either way.
       icp_covariance: 'fixed'
+      # Multiplies the point_to_line / point_to_point covariance. The closed forms assume
+      # independent residuals and come out optimistic; a profile sets this from a calibration
+      # (median NEES against a reference on a calibration run / 2.366, the chi2(3) median) and
+      # says where it came from. 1.0 = the closed form as is. Ignored for fixed.
+      icp_covariance_scale: 1.0
 
     # ==================== Loop closure (NSSM) + pairwise consistency (PCM) ====================
     nssm:
