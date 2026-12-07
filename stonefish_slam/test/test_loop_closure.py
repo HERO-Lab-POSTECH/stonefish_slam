@@ -342,3 +342,46 @@ def test_icp_sample_cov_does_not_wrap_at_pi(lc):
     e = truth.between(z)
     assert abs(e.theta()) < 0.02 and np.hypot(e.x(), e.y()) < 0.1
     assert np.sqrt(cov[2, 2]) < 0.05
+
+
+def _loc_with_icp(load_localization):
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    fg = fg_mod.FactorGraph()
+    loc = load_localization.Localization(fg)
+    loc.icp.loadFromYaml(str(MOD_PATH.parents[2] / 'config' / 'icp.yaml'))
+    return fg, loc
+
+
+def _fan(rng, n, r0=12.0, r1=36.0, half=np.radians(58)):
+    r = np.sqrt(rng.uniform(r0 ** 2, r1 ** 2, n))
+    b = rng.uniform(-half, half, n)
+    return np.c_[r * np.cos(b), r * np.sin(b)].astype(np.float32)
+
+
+def test_structure_test_rejects_two_filled_fans(lc, load_localization):
+    """Independent speckle filling the same fan (the v2.7 picture): no shared structure."""
+    fg, loc = _loc_with_icp(load_localization)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, loc, sonar)
+    rng = np.random.default_rng(11)
+    src, tgt = _fan(rng, 4000), _fan(rng, 4000)
+    p, ov, ov_null = mod.structure_test(src, tgt, gtsam.Pose2(), seed=1)
+    assert p > 1 - mod.confidence, (p, ov, ov_null)
+
+
+def test_structure_test_accepts_shared_landmarks(lc, load_localization):
+    """The same sparse landmarks seen twice (5 cm noise), aligned: structure, not shape."""
+    fg, loc = _loc_with_icp(load_localization)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, loc, sonar)
+    rng = np.random.default_rng(12)
+    world = _fan(rng, 150)
+    rel = gtsam.Pose2(1.5, -0.8, 0.1)  # pose of the source in the target frame
+    c, s = np.cos(rel.theta()), np.sin(rel.theta())
+    d = world - [rel.x(), rel.y()]
+    src = np.c_[c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]] + rng.normal(scale=0.05, size=d.shape)
+    tgt = world + rng.normal(scale=0.05, size=world.shape)
+    p, ov, ov_null = mod.structure_test(src.astype(np.float32), tgt.astype(np.float32), rel, seed=2)
+    assert p <= 1 - mod.confidence, (p, ov, ov_null)

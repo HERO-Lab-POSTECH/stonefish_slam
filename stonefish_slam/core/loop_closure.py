@@ -5,7 +5,8 @@ with tests derived from the pose uncertainty, at one confidence level shared wit
 
 1. **Eligibility** — a past keyframe j can close a loop only after the vehicle's sonar
    footprint has left j's footprint entirely once (estimated poses). This replaces the
-   ``min_st_sep`` keyframe count: "came back" is the definition itself.
+   ``min_st_sep`` keyframe count: "came back" is the definition itself. A footprint is the
+   range band the keyframe's own points span (central 90 %) over the horizontal FOV.
 2. **Candidate** — for every eligible j, the expected footprint overlap E[ov] between the
    newest keyframe i and j under the relative-pose distribution N(mu, Sigma) (unscented
    sigma points). The j with the largest E[ov] is tried; E[ov] == 0 means no attempt.
@@ -16,7 +17,9 @@ with tests derived from the pose uncertainty, at one confidence level shared wit
    (``LoopClosure.icp_sample_cov``; ``Localization.compute_icp_with_cov`` fits raw angles).
 5. **Verification** — Mahalanobis test of the ICP result against the graph prediction,
    d^2 = e^T (Sigma_prior + Sigma_icp)^-1 e <= chi2_3(confidence); replaces the 5 m / 30 deg
-   and overlap-count gates.
+   and overlap-count gates. Then a permutation test that the overlap at the result comes
+   from shared world structure and not from the sonar fan's shape (``structure_test``),
+   at the same confidence.
 6. **Consistency** — PCM (Mangelson et al., ICRA 2018) with the paper's error covariance:
    both measurements plus the two path covariances (target-target and source-source),
    taken from the joint marginals of the iSAM2 graph. The window counts candidates, so
@@ -246,13 +249,26 @@ class LoopClosure:
         self.dumped_keys = 0
         self.dumped_factors = 0
         self.counters = {k: 0 for k in (
-            'attempted', 'no_candidate', 'init_fail', 'icp_fail', 'gate_reject',
+            'attempted', 'no_candidate', 'init_fail', 'icp_fail', 'gate_reject', 'no_structure',
             'verified', 'inserted', 'pcm_runs', 'marginals_fallback', 'error')}
 
     # ----------------------------------------------------------------- eligibility
     def _register(self, key: int, altitude) -> None:
+        """Footprint of a keyframe: where its sonar actually returned points.
+
+        The ground-range band is the central 90 % (5th-95th percentile) of the keyframe's
+        own point ranges — measured, so a mounting that differs from ``sonar.*`` (the v2.7
+        FLS returns 12-36 m where tilt 30 deg / vfov 20 deg predicts 6-14 m at 4.7 m
+        altitude) does not mislead it. With too few points it falls back to the beam
+        geometry of ``sonar.*`` at the current altitude.
+        """
         s = self.sonar
-        band = footprint_band(altitude, s['tilt'], s['vertical_fov'], s['range_min'], s['range_max'])
+        pts = np.asarray(getattr(self.fg.keyframes[key], 'points', np.zeros((0, 2))))
+        if len(pts) >= 20:
+            r = np.hypot(pts[:, 0], pts[:, 1])
+            band = (float(np.percentile(r, 5)), float(np.percentile(r, 95)))
+        else:
+            band = footprint_band(altitude, s['tilt'], s['vertical_fov'], s['range_min'], s['range_max'])
         self.band[key] = band
         self.samples[key] = footprint_samples(band, self.half_fov)
 
@@ -375,6 +391,38 @@ class LoopClosure:
         if np.linalg.det(cov) < np.linalg.det(floor):
             cov = floor
         return 'success', ref.compose(step), 0.5 * (cov + cov.T)
+
+    def structure_test(self, source: np.ndarray, target: np.ndarray, z: gtsam.Pose2, seed: int):
+        """Is the alignment driven by shared world structure, or by the footprint shape alone?
+
+        Two dense clouds that each fill the sonar fan overlap well wherever the fans overlap,
+        so ICP can lock onto the fan shape (measured on v2.7: ~13,000 points per keyframe,
+        88 % of them in body-frame cells occupied in over a quarter of all keyframes; every
+        loop PCM accepted was 2-10 m off). Permutation test: keep each target point's range
+        and redraw its bearing uniformly over the target's bearing span — the fan shape and
+        the point density stay, the world structure goes. ICP from the same pose z on each
+        permuted target gives the null overlaps. p = (1 + #{null >= observed}) / (K + 1)
+        with K = 1/(1 - confidence) - 1, the fewest draws that can reach p = 1 - confidence.
+
+        Returns (p, observed overlap fraction, median null overlap fraction).
+        """
+        src, tgt = np.asarray(source, np.float32), np.asarray(target, np.float32)
+        n = max(len(src), 1)
+        m_obs = self.loc.get_overlap(src, tgt, source_pose=z) / n
+        r = np.hypot(tgt[:, 0], tgt[:, 1])
+        b = np.arctan2(tgt[:, 1], tgt[:, 0])
+        rng = np.random.default_rng(seed)
+        k_draws = int(np.ceil(1.0 / (1.0 - self.confidence))) - 1
+        null = []
+        for _ in range(k_draws):
+            bp = rng.uniform(b.min(), b.max(), size=len(b))
+            perm = np.c_[r * np.cos(bp), r * np.sin(bp)].astype(np.float32)
+            msg, T = self.loc.icp.compute(src, perm, z.matrix())
+            pose = gtsam.Pose2(float(T[0, 2]), float(T[1, 2]), float(np.arctan2(T[1, 0], T[0, 0]))) \
+                if msg == 'success' else z
+            null.append(self.loc.get_overlap(src, perm, source_pose=pose) / n)
+        null = np.asarray(null)
+        return (1.0 + np.sum(null >= m_obs)) / (k_draws + 1.0), float(m_obs), float(np.median(null))
 
     # ----------------------------------------------------------------- PCM
     def _path_cov_fn(self):
@@ -517,8 +565,14 @@ class LoopClosure:
             self.counters['gate_reject'] += 1
             self.log(f"{head} stage=gate_reject d2={d2:.2f} {zs} {pr}")
             return False
+        p, m_obs, m_null = self.structure_test(ret.source_points, ret.target_points, z, seed=i * 100003 + j)
+        st = f"p={p:.3f} ov={m_obs:.3f} ov_null={m_null:.3f}"
+        if p > 1.0 - self.confidence:
+            self.counters['no_structure'] += 1
+            self.log(f"{head} stage=no_structure d2={d2:.2f} {st} {zs} {pr}")
+            return False
         self.counters['verified'] += 1
-        self.log(f"{head} stage=verified d2={d2:.2f} {zs} {pr}")
+        self.log(f"{head} stage=verified d2={d2:.2f} {st} {zs} {pr}")
         ret.src_t, ret.tgt_t = src_t, tgt_t
         self.queue.append(ret)
         clique, size = self.run_pcm()
