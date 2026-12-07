@@ -76,6 +76,18 @@ def test_constant_bias_cancels_on_out_and_back_but_deviation_accumulates():
     assert err[1] == pytest.approx(2 * 100.0 * math.sin(a1), rel=1e-9)
 
 
+def test_constant_heading_bias_is_removed_by_first_pose_alignment():
+    """b0 rotates the whole trajectory about its start; the evaluation's first-pose alignment
+    rotates it back, so only scale and drift (and the deviation) reach the metrics."""
+    from stonefish_slam.eval.trajectory import evaluate
+    tr = out_and_back(100.0)
+    tr[1001:, 2] += 10.0 * np.sin(np.linspace(0, 3, len(tr) - 1001))     # not a pure line
+    m = evaluate(apply_nav_bias(tr, dict(ZERO, b0=math.radians(0.25))), tr)['first']
+    assert m['ate_rmse'] < 1e-6
+    m = evaluate(apply_nav_bias(tr, dict(ZERO, a1=math.radians(0.25), phi=0.3)), tr)['first']
+    assert m['ate_rmse'] > 0.1
+
+
 def test_biased_course_follows_the_biased_heading():
     """Frame check for this consumer of /dead_reck/odom (test_dead_reckoning_depth_frame): the
     recorded rows move along their heading, (cos yaw, sin yaw) in the x-y plane, so the biased rows

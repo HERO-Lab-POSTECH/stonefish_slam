@@ -48,6 +48,14 @@ the drift term):
     constant    b0 = +-0.25 deg, a1 = 0
     deviation   b0 = 0,          a1 = 0.25 deg at a phase phi
 
+A constant heading bias is unobservable here, and that is physical: the
+dead-reckoning node zeroes its heading at the first IMU sample (a constant
+compass bias cancels in that difference), and the first-pose alignment of the
+evaluation rotates any constant offset away. So b0 changes no metric, and the
+constant mode measures the scale factor and the drift only; the
+heading-dependent deviation is the heading error that survives (as e(psi) -
+e(psi_0)).
+
 Each realisation draws the signs of s, b0 and d and the phase phi from a seeded
 generator, so every lane re-solving offline applies the same errors.
 
