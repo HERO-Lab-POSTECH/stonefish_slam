@@ -30,11 +30,10 @@
                                # A ground-truth Odometry topic pins it to world_ned (interpolated at the LIGnav stamp),
                                # which erases the drift it had accumulated by the first frame (5-7 m on the v2.7 bags)
                                # — evaluation / multi-institution integration only, never tank or sea runs.
-    # sync_max_delay / sync_queue_size MEAN DIFFERENT THINGS by odom_type (odometry: synchronizer, lignav: interpolation).
-    sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop = worst pair offset.
-                               # odom_type lignav (pose interpolated at the sonar stamp instead): the widest spacing of the two
-                               # /lig_nav samples around a frame; wider -> the nearer sample is held if within this, else dropped.
-    sync_queue_size: 20        # messages kept per stream; must cover (stream lead x odom rate) for exact pairs.
+    # Sonar + navigation pairing interpolates the pose at the sonar stamp (core/lignav.py SonarNavPairer), both odom_types.
+    sync_max_delay: 0.5        # s, the widest spacing of the two navigation samples around a sonar frame;
+                               # wider -> the nearer sample is held if within this, else the frame is dropped.
+    sync_queue_size: 20        # the most sonar frames held while the navigation stream is behind.
                                # lignav: sonar frames held while /lig_nav is behind. Odom history depth too.
                                # [INSTR] sync logs the real pair offsets. v2.7 profile: 1000
     altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude

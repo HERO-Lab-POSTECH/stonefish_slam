@@ -10,7 +10,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from tf2_ros import TransformBroadcaster
 import cv_bridge
 from nav_msgs.msg import Odometry
-from message_filters import Subscriber, ApproximateTimeSynchronizer
+from message_filters import Subscriber
 from sensor_msgs.msg import PointCloud2, Image, CompressedImage, Range
 from visualization_msgs.msg import Marker
 from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -105,16 +105,19 @@ class SLAMNode(Node):
         # the estimation path may need it. '' = off: /lig_nav stays in its own
         # frame and no frame waits for ground truth.
         self.declare_parameter('lignav_gt_anchor_topic', '')
-        # sonar + odom pairing. odom_type 'odometry': ApproximateTimeSynchronizer, which
-        # pairs greedily on arrival — a message takes the closest stamp within `slop`
-        # that is still queued — so `sync_max_delay` (slop, s) bounds the worst pair
-        # offset and the per-stream queue must hold (stream lead x rate) messages for
-        # the exact partner to still be there. odom_type 'lignav': core/lignav.py
-        # SonarNavPairer interpolates the pose at the sonar stamp; there
-        # `sync_max_delay` is the widest spacing of the two samples around a frame
-        # and `sync_queue_size` the most sonar frames held while LIGnav is behind.
-        # Both: `sync_queue_size` is also the odometry history depth.
-        # `[INSTR] sync` logs what the pairing really does.
+        # Sonar + odometry pairing (core/lignav.py SonarNavPairer), for both odom_types:
+        # every sonar frame gets the navigation pose interpolated AT ITS OWN STAMP between
+        # the two samples around it. `sync_max_delay` (s) is the widest allowed spacing of
+        # those two samples — a dropout is not interpolated across, the frame is dropped —
+        # and `sync_queue_size` the most sonar frames held while the navigation stream is
+        # behind. `[INSTR] sync` logs what the pairing really does; its dt is the age of the
+        # pose (the distance to the farther sample it was interpolated from). This replaced
+        # the greedy ApproximateTimeSynchronizer, which paired with the first message inside
+        # its slop (up to `slop` off, so the DR of a keyframe was stale). The v2.7 port had
+        # kept the synchronizer for odom_type 'odometry' because a node slower than real
+        # time lost odometry from its input queue; the KEEP_ALL navigation subscription
+        # below removed that loss (evaluation replays: 207 -> 19 frames dropped, 12 of them
+        # gaps of the recorded stream itself).
         self.declare_parameter('sync_max_delay', 0.5)
         self.declare_parameter('sync_queue_size', 20)
         # Altimeter (sensor_msgs/Range), the input of sonar.projection: altitude.
@@ -856,37 +859,20 @@ class SLAMNode(Node):
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
         self.get_logger().info(f"Subscribing to altitude topic: {altitude_topic}")
 
-        if self.odom_type == 'lignav':
-            # LIGnav is 100 Hz dead reckoning, so the pose AT the sonar stamp can be
-            # had by interpolation (translation linear, rotation slerp). The greedy
-            # synchronizer pairs with the first message inside the slop instead — at
-            # its edge when the sonar arrives first — which made the dead reckoning
-            # of every keyframe 40-50 ms old. Subscriber callbacks run in
-            # registration order.
-            self.nav_pairer = SonarNavPairer(
-                self._paired, self.feature_odom_sync_max_delay, self.sync_queue_size)
-            self.sonar_sub.registerCallback(self._sonar_callback)
-            self.odom_sub.registerCallback(self._nav_callback)
-            self.get_logger().info(
-                "odom_type=lignav: sonar frames get the LIGnav pose interpolated at their own "
-                f"stamp (max sample spacing {self.feature_odom_sync_max_delay}, "
-                f"max {self.sync_queue_size} frames waiting)")
-        else:
-            # Not interpolated: on the simulator replay (default sync settings, slop 0.5 s)
-            # a node slower than real time loses odometry from its input queue, and
-            # interpolation then dropped or held most frames (see the worker report in
-            # tracks/review-port.md). The synchronizer pairs whatever is within the slop.
-            self.time_sync = ApproximateTimeSynchronizer(
-                [self.sonar_sub, self.odom_sub],
-                self.sync_queue_size,
-                self.feature_odom_sync_max_delay
-            )
-            self.time_sync.registerCallback(self.slam_callback_integrated)
-            self.get_logger().info("Using 2-way synchronizer (sonar + odom) with integrated feature extraction")
-
-            self.get_logger().info(
-                f"Created time synchronizer with max delay: {self.feature_odom_sync_max_delay}, "
-                f"queue size: {self.sync_queue_size}")
+        # Pair each sonar frame with the odometry pose at its own stamp. The odometry
+        # is a stream of 10-100 Hz samples, so the pose at the sonar stamp is had by
+        # interpolation (translation linear, rotation slerp) instead of taking the
+        # nearest or the first sample inside a slop, which left the DR of every
+        # keyframe tens to hundreds of ms off. Subscriber callbacks run in
+        # registration order.
+        self.nav_pairer = SonarNavPairer(
+            self._paired, self.feature_odom_sync_max_delay, self.sync_queue_size)
+        self.sonar_sub.registerCallback(self._sonar_callback)
+        self.odom_sub.registerCallback(self._nav_callback)
+        self.get_logger().info(
+            "Pairing sonar + odom by interpolating the odometry at the sonar stamp "
+            f"(max sample spacing {self.feature_odom_sync_max_delay}, "
+            f"max {self.sync_queue_size} frames waiting)")
 
         # pose publisher
         self.pose_pub = self.create_publisher(
@@ -1397,7 +1383,7 @@ class SLAMNode(Node):
         """Accumulates the sonar − odom header-stamp offset of one paired frame."""
         dt = (_stamp_to_ns(sonar_stamp) - _stamp_to_ns(odom_stamp)) * 1e-9
         if self.nav_pairer is not None:
-            # LIGnav: the pose is stamped like the sonar frame, so the stamp difference
+            # The pose is interpolated at the sonar stamp, so the stamp difference
             # is 0; what says how stale the pose is = the distance to the farther sample
             # it was interpolated from (the held sample when one was held).
             dt = self.nav_pairer.stats['age_last_s']
@@ -1412,10 +1398,8 @@ class SLAMNode(Node):
         """`[INSTR] sync` — pair offset of this keyframe and the running |offset| stats.
 
         A line of its own, once per keyframe: `grep '\\[INSTR\\] sync'` gives the
-        series. dt is the sonar stamp minus the stamp of the odometry pose it was
-        given (up to the slop with the synchronizer). With the LIGnav pairer the pose
-        is interpolated at the sonar stamp, so dt is instead the age of the pose: the
-        distance to the farther of the two samples it was interpolated from (the
+        series. The pose is interpolated at the sonar stamp, so dt is the age of the
+        pose: the distance to the farther of the two samples it was interpolated from (the
         held sample's distance when a dropout made it hold one; `held` counts those).
         `nearest_*` and `gap_max` describe the sample spacing. `t` is the sonar stamp
         (ns) of this keyframe.
@@ -1441,16 +1425,27 @@ class SLAMNode(Node):
         self.lignav_anchor.add_ground_truth(_stamp_to_ns(msg.header.stamp), r2g(msg.pose.pose))
 
     def _sonar_callback(self, sonar_msg) -> None:
-        """Sonar frame -> the LIGnav pairer (waits there until LIGnav reaches its stamp)."""
+        """Sonar frame -> the pairer (waits there until odometry reaches its stamp)."""
         self.nav_pairer.add_sonar(_stamp_to_ns(sonar_msg.header.stamp), sonar_msg)
 
     def _nav_callback(self, msg) -> None:
-        """LIGnav sample -> the pairer, which emits (at most one) sonar frame it completes."""
-        self.nav_pairer.add_nav(_stamp_to_ns(msg.header.stamp), lignav_local_pose3(msg), msg)
+        """Odometry sample (Odometry | LIGnav) -> the pairer, which emits every sonar frame it completes."""
+        pose = lignav_local_pose3(msg) if self.odom_type == 'lignav' else r2g(msg.pose.pose)
+        self.nav_pairer.add_nav(_stamp_to_ns(msg.header.stamp), pose, msg)
 
     def _paired(self, sonar_msg, pose, nav_msg) -> None:
-        """A sonar frame with the LIGnav pose at its own stamp -> the SLAM callback."""
-        odom_msg = self._lignav_to_world_odom(pose, sonar_msg.header.stamp, nav_msg)
+        """A sonar frame with the odometry pose at its own stamp -> the SLAM callback."""
+        stamp = sonar_msg.header.stamp
+        if self.odom_type == 'lignav':
+            odom_msg = self._lignav_to_world_odom(pose, stamp, nav_msg)
+        else:
+            odom_msg = Odometry()
+            odom_msg.header.stamp = stamp
+            odom_msg.header.frame_id = nav_msg.header.frame_id
+            odom_msg.child_frame_id = nav_msg.child_frame_id
+            odom_msg.pose.pose = g2r(pose)
+            odom_msg.pose.covariance = nav_msg.pose.covariance
+            odom_msg.twist.twist = nav_msg.twist.twist       # of the nearer sample
         if odom_msg is not None:
             self.slam_callback_integrated(sonar_msg, odom_msg)
 

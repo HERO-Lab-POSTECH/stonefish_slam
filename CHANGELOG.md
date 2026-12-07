@@ -221,7 +221,9 @@ All notable changes to this project will be documented in this file.
   보간 오차는 간격 g 에서 최대 a·g²/8(a=0.5 m/s² 가정, g=0.5 s 에서 1.6 cm)),
   `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
   `[INSTR] sync` 줄은 같은 필드에 `interp=1 nearest_mean nearest_max gap_max pending dropped_*` 를
-  덧붙인다. **`odom_type: odometry`(기본 · sim) 는 동기화기 그대로다.** 같은 보간을 sim 에 적용해 재생해 보았으나
+  덧붙인다. **`odom_type: odometry`(기본 · sim) 는 동기화기 그대로다.** *(통합 판에서 바뀜: 평가 · 위치 갈래의
+  항법 구독 KEEP_ALL 이 입력 큐 손실을 없애, 통합 판은 두 odom_type 모두 이 보간으로 짝짓는다 — 그 갈래의 재생
+  확인에서 항법 틈으로 버린 소나 프레임 207 → 19, 그중 12 는 녹화된 항법 흐름 자체의 틈.)* 같은 보간을 sim 에 적용해 재생해 보았으나
   (기본 slop 0.5 s 에서 붙은 항법이 평균 0.16–0.20 s 낡았다) 노드가 실시간보다 느려 입력 큐에서 항법을
   잃었고, 보간은 프레임 ~2100 개 중 1528 개를 버려 키프레임이 152 → 94 로 줄거나(간격 상한에서 버림),
   가까운 낡은 표본을 붙이게(`held` 505 / 610, 평균 0.29 s) 되어 되돌렸다. 시험: `test_lignav.py`(보간 정확도 · 도착 순서 · 끊김 · 상한), `test_sync_pairing.py`(배선)

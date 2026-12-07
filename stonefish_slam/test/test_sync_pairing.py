@@ -35,29 +35,33 @@ def _lignav_gate():
                 and any("SonarNavPairer" in ast.dump(b) for b in n.body))
 
 
-def test_lignav_pairs_by_interpolation_from_the_two_parameters_and_both_streams():
-    gate = _lignav_gate()
-    body = ast.Module(body=gate.body, type_ignores=[])
-    pairer = next(n for n in ast.walk(body) if isinstance(n, ast.Call)
+def test_the_greedy_synchronizer_is_gone():
+    tree = _slam_tree()
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
+            {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | \
+            {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+    assert "ApproximateTimeSynchronizer" not in names
+
+
+def test_pairer_is_built_from_the_two_parameters_and_fed_by_both_streams():
+    func = _func(_slam_tree(), "_init_subscribers_and_publishers")
+    pairer = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
                   and getattr(n.func, "id", None) == "SonarNavPairer")
     args = ast.dump(ast.Module(body=[ast.Expr(a) for a in pairer.args], type_ignores=[]))
-    assert "feature_odom_sync_max_delay" in args and "sync_queue_size" in args
-    registered = {(n.func.value.attr, n.args[0].attr) for n in ast.walk(body)
+    assert "feature_odom_sync_max_delay" in args and "sync_queue_size" in args, \
+        "the widest sample spacing and the pending-frame bound must come from the parameters"
+    registered = {(n.func.value.attr, n.args[0].attr) for n in ast.walk(func)
                   if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "registerCallback"
                   and isinstance(n.func.value, ast.Attribute)}
     assert registered == {("sonar_sub", "_sonar_callback"), ("odom_sub", "_nav_callback")}
-    assert "ApproximateTimeSynchronizer" not in ast.dump(body)
 
 
-def test_the_default_odometry_path_keeps_the_synchronizer_with_the_queue_parameter():
-    gate = _lignav_gate()
-    orelse = ast.Module(body=gate.orelse, type_ignores=[])
-    calls = [n for n in ast.walk(orelse) if isinstance(n, ast.Call)
-             and getattr(n.func, "id", None) == "ApproximateTimeSynchronizer"]
-    assert len(calls) == 1
-    assert not isinstance(calls[0].args[1], ast.Constant), "queue size is hard-coded again"
-    assert "sync_queue_size" in ast.dump(calls[0].args[1])
-    assert "slam_callback_integrated" in ast.dump(orelse)
+def test_both_odometry_types_reach_the_pairer():
+    """_nav_callback reads LIGnav and Odometry poses; _paired builds the Odometry for both."""
+    nav = ast.dump(_func(_slam_tree(), "_nav_callback"))
+    assert "lignav_local_pose3" in nav and "r2g" in nav
+    paired = ast.dump(_func(_slam_tree(), "_paired"))
+    assert "_lignav_to_world_odom" in paired and "slam_callback_integrated" in paired
 
 
 def _lift(name, namespace):
@@ -69,11 +73,23 @@ def _lift(name, namespace):
 
 def test_nav_callback_hands_the_stamp_pose_and_message_to_the_pairer_in_order():
     calls = []
-    node = types.SimpleNamespace(nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
+    node = types.SimpleNamespace(odom_type="lignav", nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
     msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
     _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
                             "lignav_local_pose3": lambda m: ("pose", m)})(node, msg)
     assert calls == [("ns(STAMP)", ("pose", msg), msg)], "(stamp, pose, message): the pairer's add_nav order"
+
+
+def test_nav_callback_gives_the_pairer_the_odometry_pose_for_odom_type_odometry():
+    calls = []
+    node = types.SimpleNamespace(odom_type="odometry",
+                                 nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"),
+                                pose=types.SimpleNamespace(pose="POSE_MSG"))
+    _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
+                            "lignav_local_pose3": None,
+                            "r2g": lambda p: ("g", p)})(node, msg)
+    assert calls == [("ns(STAMP)", ("g", "POSE_MSG"), msg)]
 
 
 def test_sonar_callback_hands_the_stamp_and_frame_to_the_pairer():
@@ -88,6 +104,7 @@ def test_paired_converts_with_the_sonar_stamp_and_the_nearer_message_then_runs_s
     seen = []
     odom = object()
     node = types.SimpleNamespace(
+        odom_type="lignav",
         _lignav_to_world_odom=lambda pose, stamp, nav: seen.append(("convert", pose, stamp, nav)) or odom,
         slam_callback_integrated=lambda sonar, o: seen.append(("slam", sonar, o)))
     sonar = types.SimpleNamespace(header=types.SimpleNamespace(stamp="SONAR_STAMP"))
