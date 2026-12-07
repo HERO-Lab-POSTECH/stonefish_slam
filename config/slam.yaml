@@ -20,6 +20,11 @@
     sonar_topic: ''            # '' = /{vehicle_name}/fls/image      (real bag: the bag's FLS topic)
     odom_topic: ''             # '' = /{vehicle_name}/odometry       (real bag: the nav solution topic)
     sonar_compressed: false    # true = subscribe sensor_msgs/CompressedImage instead of Image
+    odom_type: 'odometry'      # 'odometry' = nav_msgs/Odometry | 'lignav' = nav_interfaces/LIGnav
+                               # (v2.7 scenario /lig_nav: local-frame DR, pinned to world_ned by lignav_anchor_topic)
+    lignav_anchor_topic: ''    # odom_type lignav only: ground-truth Odometry for the anchor ('' = /{vehicle_name}/odometry)
+    sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop
+                               # (two separately played bags drift by seconds: v2.7 profile uses 2.0)
 
     # ==================== Module switches ====================
     # slam.launch.py mode:=localization / mode:=mapping overrides these presets; see the launch docstring.

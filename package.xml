@@ -36,6 +36,11 @@
   <!-- Object-detection input (semantic.enable). Imported lazily inside
        _init_semantic(), so a run with the feature off does not need it. -->
   <exec_depend>vision_msgs</exec_depend>
+  <!-- /lig_nav (nav_interfaces/LIGnav) dead-reckoning input of the v2.7
+       scenario (odom_type: lignav). Imported lazily in
+       _init_subscribers_and_publishers(), so the default odom_type does not
+       need it. The package lives in the stonefish_sim repo. -->
+  <exec_depend>nav_interfaces</exec_depend>
 
   <!-- Factor-graph backend: ROS-packaged GTSAM (apt: ros-${ROS_DISTRO}-gtsam) -->
   <exec_depend>gtsam</exec_depend>

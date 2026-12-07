@@ -20,6 +20,7 @@ from stonefish_slam.utils.io import CodeTimer
 from stonefish_slam.utils.conversions import X, g2n, g2r, n2g, n2r, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_constraints
 from stonefish_slam.core.factor_graph import FactorGraph
+from stonefish_slam.core.lignav import LIGnavAnchor, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.types import Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
@@ -78,6 +79,14 @@ class SLAMNode(Node):
         self.declare_parameter('sonar_topic', '')       # '' = /{vehicle_name}/fls/image
         self.declare_parameter('odom_topic', '')        # '' = /{vehicle_name}/odometry
         self.declare_parameter('sonar_compressed', False)  # True: subscribe CompressedImage
+        # Message type on odom_topic. 'odometry' = nav_msgs/Odometry (simulator,
+        # girona500 real bag); 'lignav' = nav_interfaces/LIGnav (/lig_nav of the
+        # v2.7 scenario: local-frame dead reckoning, pinned to world_ned by the
+        # first ground-truth pose on lignav_anchor_topic — core/lignav.py).
+        self.declare_parameter('odom_type', 'odometry')
+        self.declare_parameter('lignav_anchor_topic', '')  # '' = /{vehicle_name}/odometry
+        # Slop (s) of the sonar + odom ApproximateTimeSynchronizer.
+        self.declare_parameter('sync_max_delay', 0.5)
         self.declare_parameter('sonar.horizontal_fov', 130.0)
         self.declare_parameter('sonar.vertical_fov', 20.0)
         self.declare_parameter('sonar.num_beams', 512)
@@ -610,7 +619,7 @@ class SLAMNode(Node):
     def _init_subscribers_and_publishers(self) -> None:
         """Sets up QoS profiles, subscribers, the time synchronizer, and all publishers."""
         # max delay between an incoming point cloud and dead reckoning
-        self.feature_odom_sync_max_delay = 0.5
+        self.feature_odom_sync_max_delay = self.get_parameter('sync_max_delay').value
 
         # QoS profile for subscriptions (matching simulator's BEST_EFFORT)
         qos_sub_profile = QoSProfile(
@@ -649,7 +658,25 @@ class SLAMNode(Node):
         self.sonar_compressed = self.get_parameter('sonar_compressed').value
         sonar_msg_type = CompressedImage if self.sonar_compressed else Image
         self.sonar_sub = Subscriber(self, sonar_msg_type, sonar_image_topic, qos_profile=qos_sub_profile)
-        self.odom_sub = Subscriber(self, Odometry, odom_topic, qos_profile=qos_sub_profile)
+        self.odom_type = self.get_parameter('odom_type').value
+        if self.odom_type == 'odometry':
+            odom_msg_type = Odometry
+        elif self.odom_type == 'lignav':
+            # Imported here, not at module scope: only the v2.7 scenario needs
+            # nav_interfaces (stonefish_sim repo), the default run must not.
+            from nav_interfaces.msg import LIGnav
+            odom_msg_type = LIGnav
+            self.lignav_anchor = LIGnavAnchor()
+            anchor_topic = (self.get_parameter('lignav_anchor_topic').value
+                            or f'/{vehicle_name}/odometry')
+            self.create_subscription(
+                Odometry, anchor_topic, self._lignav_anchor_callback, qos_sub_profile)
+            self.get_logger().info(
+                f"odom_type=lignav: {odom_topic} is local-frame DR, anchored to "
+                f"world_ned by the first ground truth on {anchor_topic}")
+        else:
+            raise ValueError(f"Invalid odom_type: {self.odom_type!r} (odometry | lignav)")
+        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=qos_sub_profile)
 
         # 고도계 — sonar.projection == 'altitude' 의 입력이자, 다른 모드에서도
         # 계측 줄에 실려 투영 오차를 사후에 해석할 수 있게 한다. 동기화 대상이
@@ -1161,6 +1188,42 @@ class SLAMNode(Node):
 
         return len(info['reasons']) == 0, info
 
+    def _lignav_anchor_callback(self, msg: Odometry) -> None:
+        """Latches the latest ground-truth pose (world_ned) for the LIGnav anchor."""
+        self.lignav_anchor.latch_ground_truth(r2g(msg.pose.pose))
+
+    def _lignav_to_world_odom(self, msg):
+        """LIGnav (local-frame dead reckoning) -> world_ned Odometry.
+
+        The anchor T0 = W0 * L0^-1 is fixed from ground truth the first time
+        this succeeds; after that world = T0 * L(t), so relative DR motion is
+        kept exactly (core/lignav.py).
+
+        Args:
+            msg (nav_interfaces.msg.LIGnav): the synchronized DR message.
+
+        Returns:
+            Odometry in world_ned carrying the LIGnav header and body-frame
+            linear velocity (angular velocity stays zero: LIGnav has none), or
+            None while no ground truth has arrived — the caller skips the frame.
+        """
+        anchored = self.lignav_anchor.T0 is not None
+        world = self.lignav_anchor.to_world(lignav_local_pose3(msg))
+        if world is None:
+            self.get_logger().warn(
+                "LIGnav: no ground truth yet for the world_ned anchor — skipping frame",
+                throttle_duration_sec=5.0)
+            return None
+        if not anchored:
+            self.get_logger().info("LIGnav anchor (world_ned) set from ground truth")
+        odom = Odometry()
+        odom.header = msg.header
+        odom.pose.pose = g2r(world)
+        odom.twist.twist.linear.x = float(msg.velocity_vehicle.vx)
+        odom.twist.twist.linear.y = float(msg.velocity_vehicle.vy)
+        odom.twist.twist.linear.z = float(msg.velocity_vehicle.vz)
+        return odom
+
     def slam_callback_integrated(self, sonar_msg, odom_msg: Odometry) -> None:
         """Integrated SLAM callback with internal feature extraction.
 
@@ -1170,8 +1233,16 @@ class SLAMNode(Node):
         Args:
             sonar_msg (Image | CompressedImage): Sonar image message (polar
                 coordinates); type follows the sonar_compressed parameter
-            odom_msg (Odometry): Dead reckoning odometry
+            odom_msg (Odometry | LIGnav): Dead reckoning; type follows the
+                odom_type parameter
         """
+        # v2.7: LIGnav (local-frame DR) -> world_ned Odometry via the
+        # ground-truth anchor. Until ground truth arrives the frame is skipped.
+        if self.odom_type == 'lignav':
+            odom_msg = self._lignav_to_world_odom(odom_msg)
+            if odom_msg is None:
+                return
+
         # 1. Extract features internally using FeatureExtraction module
         # (ICP, mapping, keyframe 판단 등에 모두 필요 - 항상 수행)
         try:
