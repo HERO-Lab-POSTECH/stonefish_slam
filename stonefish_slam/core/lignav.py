@@ -26,8 +26,9 @@ two bags are played side by side.
 `SonarNavPairer` gives every sonar frame the navigation pose **at the sonar's own
 stamp**, interpolated between the two LIGnav samples around it (translation
 linear, rotation slerp) — the same interpolation the anchor uses for ground
-truth. The greedy ApproximateTimeSynchronizer it replaces for LIGnav paired at
-the slop edge, so the dead reckoning of every keyframe was 40–50 ms old.
+truth. The greedy ApproximateTimeSynchronizer it replaced (for both odometry types)
+paired at the slop edge, so the dead reckoning of every keyframe was up to `slop` old
+(40–50 ms at the v2.7 profile's 0.05 s).
 
 Pure gtsam + numpy, testable without rclpy (test/test_lignav.py); the ROS
 message assembly is in `core/slam.py`.

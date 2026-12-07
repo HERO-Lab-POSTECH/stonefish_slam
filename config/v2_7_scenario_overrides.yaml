@@ -23,10 +23,10 @@
     # kaist and lig are played by two `ros2 bag play` processes, so one stream can lead the
     # other by seconds (the 63 GB kaist bag seeks slowly; the bags' starts differ by 0.3 s).
     # /lig_nav is 100 Hz, FLS ~9 Hz, so every sonar frame gets the /lig_nav pose interpolated
-    # at its own stamp (core/lignav.py SonarNavPairer: translation linear, rotation slerp)
-    # instead of a synchronizer pair. The ApproximateTimeSynchronizer paired with the first
-    # message inside its slop — at the slop edge when the sonar came first, so the dead
-    # reckoning of every keyframe was 40-50 ms old (real replay, 120 s: abs_mean 0.0405 s).
+    # at its own stamp (core/lignav.py SonarNavPairer: translation linear, rotation slerp).
+    # The ApproximateTimeSynchronizer it replaced paired with the first message inside its
+    # slop — at the slop edge when the sonar came first, so the dead reckoning of every
+    # keyframe was 40-50 ms old (real replay, 120 s: abs_mean 0.0405 s).
     # sync_max_delay is here the widest spacing of the two /lig_nav samples around a frame
     # (100 Hz = 0.01 s; 0.05 tolerates a few dropped samples, a longer dropout drops the frame
     # instead of inventing a path). sync_queue_size is the most sonar frames held while
@@ -34,7 +34,6 @@
     # a while and 20 messages of 100 Hz are only 0.2 s. The two bags are played by two
     # `ros2 bag play` processes, so either stream can lead by seconds (the 63 GB kaist bag
     # seeks slowly; the bags' starts differ by 0.3 s); 1000 messages = 10 s of /lig_nav.
-    # The odom_type: odometry path keeps the synchronizer (test/test_sync_pairing.py).
     sync_queue_size: 1000
     sync_max_delay: 0.05
     # His run script passed nssm_enable:=false; main's launch has no such argument.
