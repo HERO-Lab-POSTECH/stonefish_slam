@@ -94,6 +94,12 @@ class Localization:
         self.nssm_params.source_frames = 5
         self.nssm_params.cov_samples = 30
 
+        # Weight SSM ICP correspondences by class agreement when both clouds
+        # carry camera class probabilities (camera_class.icp). False = the
+        # unweighted ICP call, unchanged.
+        self.class_icp = False
+        self.class_icp_count = 0
+
         # Noise model sigmas (set externally)
         self.odom_sigmas = None
         self.icp_odom_sigmas = None
@@ -171,6 +177,8 @@ class Localization:
         source_points: np.ndarray,
         target_points: np.ndarray,
         guess: gtsam.Pose2 = gtsam.Pose2(),
+        source_probs: np.ndarray = None,
+        target_probs: np.ndarray = None,
     ) -> Tuple[str, gtsam.Pose2]:
         """Compute standard ICP alignment.
 
@@ -178,6 +186,10 @@ class Localization:
             source_points: Source point cloud [N x 2]
             target_points: Target point cloud [M x 2]
             guess: Initial transformation guess
+            source_probs: optional [N x C] class probabilities of the source points
+            target_probs: optional [M x C] class probabilities of the target points.
+                With both given, correspondences are weighted by class agreement
+                (pcl.ICP.compute_weighted); otherwise the unweighted call runs.
 
         Returns:
             Tuple of (status_message, estimated_transform)
@@ -186,7 +198,8 @@ class Localization:
         target_points = np.array(target_points, np.float32)
 
         guess_matrix = guess.matrix()
-        message, T = self.icp.compute(source_points, target_points, guess_matrix)
+        message, T = self._icp_call(source_points, target_points, guess_matrix,
+                                    source_probs, target_probs)
 
         # Parse result
         x, y = T[:2, 2]
@@ -199,6 +212,8 @@ class Localization:
         source_points: np.ndarray,
         target_points: np.ndarray,
         guesses: List[gtsam.Pose2],
+        source_probs: np.ndarray = None,
+        target_probs: np.ndarray = None,
     ) -> Tuple[str, gtsam.Pose2, np.ndarray, np.ndarray]:
         """Compute ICP with covariance estimation.
 
@@ -220,7 +235,8 @@ class Localization:
 
         for g in guesses:
             g_matrix = g.matrix()
-            message, T = self.icp.compute(source_points, target_points, g_matrix)
+            message, T = self._icp_call(source_points, target_points, g_matrix,
+                                        source_probs, target_probs)
 
             if message == "success":
                 x, y = T[:2, 2]
@@ -260,6 +276,37 @@ class Localization:
             cov = default_cov
 
         return "success", m, cov, sample_transforms
+
+    def _icp_call(self, source_points, target_points, guess_matrix,
+                  source_probs=None, target_probs=None):
+        """One ICP run — class-weighted when both probability arrays are given."""
+        if source_probs is None or target_probs is None:
+            return self.icp.compute(source_points, target_points, guess_matrix)
+        self.class_icp_count += 1
+        return self.icp.compute_weighted(
+            source_points, target_points, guess_matrix,
+            np.asarray(source_probs, np.float32), np.asarray(target_probs, np.float32))
+
+    def get_points_with_probs(self, frames, ref_frame: int):
+        """`get_points(frames, ref_frame)` plus the keyframes' class probabilities.
+
+        The probabilities ride through the same medoid downsampling as a
+        descriptor, so they stay aligned with the points they describe.
+        """
+        ref_pose = self.fg.keyframes[ref_frame].pose
+        points, probs = [], []
+        for key in frames:
+            kf = self.fg.keyframes[key]
+            points.append(Keyframe.transform_points(kf.points, ref_pose.between(kf.pose)))
+            probs.append(np.asarray(kf.class_probs, np.float32))
+        return pcl.downsample(np.concatenate(points), np.concatenate(probs),
+                              self.point_resolution)
+
+    def _class_probs_ready(self, keyframe: Keyframe, frames) -> bool:
+        """Every keyframe involved carries probabilities aligned with its points."""
+        kfs = [keyframe] + [self.fg.keyframes[k] for k in frames]
+        return all(k.class_probs is not None and len(k.class_probs) == len(k.points)
+                   for k in kfs)
 
     def get_overlap(
         self,
@@ -395,6 +442,12 @@ class Localization:
         ret.source_points = keyframe.points
         target_frames = range(self.fg.current_key)[-self.ssm_params.target_frames:]
         ret.target_points = self.get_points(target_frames, ret.target_key)
+        if self.class_icp and len(target_frames) > 0 \
+                and self._class_probs_ready(keyframe, target_frames):
+            # Same medoid downsampling, with the probabilities as a descriptor.
+            ret.target_points, ret.target_probs = self.get_points_with_probs(
+                target_frames, ret.target_key)
+            ret.source_probs = keyframe.class_probs
         ret.cov = np.diag(self.odom_sigmas)
 
         # Check if SSM is enabled

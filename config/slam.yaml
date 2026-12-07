@@ -194,6 +194,24 @@
       # 이 값과 무관하게 꺼진다(라벨 큐를 비우는 곳이 3D map tick 뿐이다).
       label_3d: true
 
+    # ==================== Camera class evidence (camera detection → sonar point class → ICP) ====================
+    # PLAN 단계 E. off = 기존과 같은 노드: import·구독·카운터가 생기지 않는다.
+    # 입력은 camera_semantic_node 가 내는 클래스 확률 지도(8UC<C>, 0 = 배경)와 CameraInfo 뿐이다.
+    # 점 확률 = 소나 고각 호(수직 개구 전체)를 카메라에 투영해 지도를 평균한 값(core/camera_class.py).
+    # 카메라는 목록이다: 단안 1 대, 스테레오 2 대(좌·우), 전방 + 하방 등. 지도·info·장착값이 순서대로 짝.
+    camera_class:
+      enable: false
+      class_map_topics: ['/bluerov2/stereo/left/class_map']
+      camera_info_topics: ['/bluerov2/stereo/left/camera_info']
+      camera_xyz: [0.30, -0.06, 0.0]      # m, body FRD, 3 per camera — bluerov2.scn camera_left
+      camera_rpy: [1.0472, 0.0, 1.571]    # rad, Stonefish rpy of the optical frame, 3 per camera
+      # 배경 먼저. 학습 라벨에서 잰 소나 점의 클래스 빈도(tracks/cam-a.md §6) — 손으로 정한 값이 아니다.
+      class_prior: [0.9, 0.1]
+      elevation_samples: 21               # 호 적분 표본 수(수치 적분 해상도, 1° 간격)
+      extrinsic_sigma_deg: 0.0            # 장착 보정 오차. 시뮬 = 0(장면 파일 값 그대로), 실기 = 보정 잔차
+      buffer_seconds: 2.0                 # 지도 보관 길이(메모리 상한일 뿐 판정에 안 쓴다)
+      icp: true                           # SSM ICP 대응을 P(같은 클래스)로 가중
+
     # ==================== Map pose source (2D + 3D) ====================
     mapping:
       pose_source: 'slam'       # 'slam' = factor-graph estimate | 'odom' = raw dead reckoning.

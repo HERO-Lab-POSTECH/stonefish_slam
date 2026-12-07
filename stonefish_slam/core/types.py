@@ -148,6 +148,10 @@ class Keyframe(object):
         # Detections that produced those labels: Kx6 [class, conf, x1, y1, x2, y2]
         # in sonar image pixels (x = col = bearing, y = row = range bin).
         self.detections = np.zeros((0, 6), np.float32)
+        # Camera class probabilities, (N, C) index-aligned with `points`, channel 0
+        # = background (core/camera_class.py). None = no camera evidence; the
+        # class-weighted ICP is then not used for this keyframe.
+        self.class_probs = None
 
         self.points3D = points.astype(
             np.float32
@@ -340,6 +344,9 @@ class InitializationResult(object):
         self.status = None
         self.estimated_source_pose = None
         self.source_pose_samples = None
+        # Class probabilities aligned with source/target points; both set or both None.
+        self.source_probs = None
+        self.target_probs = None
 
 
 class ICPResult(object):
@@ -362,6 +369,8 @@ class ICPResult(object):
         # all points are in local frame
         self.source_points = init_ret.source_points
         self.target_points = init_ret.target_points
+        self.source_probs = init_ret.source_probs
+        self.target_probs = init_ret.target_probs
         self.source_key = init_ret.source_key
         self.target_key = init_ret.target_key
         self.source_pose = init_ret.source_pose

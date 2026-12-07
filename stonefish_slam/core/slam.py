@@ -347,6 +347,7 @@ class SLAMNode(Node):
         # Set before init_node() so every consumer can read it; _init_semantic
         # re-reads the parameter and is the only place that turns it on.
         self.semantic_enable = False
+        self.camera_class = None   # _init_camera_class sets it when camera_class.enable
         self.enable_2d_mapping = False
         self.map_update_interval = 1  # 매 키프레임마다 업데이트
         self.last_map_update_kf = 0
@@ -400,6 +401,7 @@ class SLAMNode(Node):
         self._init_fft_localizer()
         self._init_subscribers_and_publishers()
         self._init_semantic()
+        self._init_camera_class()
         self._finalize_node_config()
 
     def _init_keyframe_and_noise_params(self) -> None:
@@ -950,6 +952,19 @@ class SLAMNode(Node):
             f"(max_stamp_delta={max_delta_s}s, pending_timeout={timeout_s}s, "
             f"min_conf={self.semantic_min_conf}, landmark={self.landmark_enable})")
 
+    def _init_camera_class(self) -> None:
+        """Camera detections -> sonar point classes -> ICP (PLAN 단계 E).
+
+        Off (default) creates nothing: no import, subscription or counter.
+        """
+        self.declare_parameter('camera_class.enable', False)
+        if not self.get_parameter('camera_class.enable').value:
+            return
+        from stonefish_slam.core.camera_class_input import CameraClassInput
+        self.camera_class = CameraClassInput(self)
+        if self.localization is not None:
+            self.localization.class_icp = self.camera_class.use_in_icp
+
     def _detections_from_msg(self, msg) -> np.ndarray:
         """Detection2DArray → Kx6 `[class, conf, x1, y1, x2, y2]` 픽셀 배열.
 
@@ -1402,7 +1417,7 @@ class SLAMNode(Node):
         # 1. Extract features internally using FeatureExtraction module
         # (ICP, mapping, keyframe 판단 등에 모두 필요 - 항상 수행)
         try:
-            if self.semantic_enable:
+            if self.semantic_enable or self.camera_class is not None:
                 points, peak_locs = \
                     self.feature_extractor.extract_features_with_pixels(sonar_msg)
             else:
@@ -1493,6 +1508,11 @@ class SLAMNode(Node):
             # Keep the label array the same length as the points it indexes;
             # the Keyframe was constructed before the points were known.
             frame.labels = np.zeros(len(points), np.uint8)
+            if self.camera_class is not None:
+                # Camera class probabilities for these points (images only);
+                # the sonar-detection path keeps the labels when it is on.
+                self.camera_class.label_keyframe(
+                    frame, peak_locs, write_labels=not self.semantic_enable)
 
             # Add sonar image to frame
             if sonar_image is not None:
@@ -1840,7 +1860,7 @@ class SLAMNode(Node):
             # append
             all_points.append(transf_points)
             all_keys.append(key * np.ones((len(transf_points), 1)))
-            if self.semantic_enable:
+            if self.semantic_enable or self.camera_class is not None:
                 all_labels.append(
                     aligned_labels(self.fg.keyframes[key].labels, len(transf_points))
                     .reshape(-1, 1).astype(np.float64))
@@ -1857,7 +1877,7 @@ class SLAMNode(Node):
             point_resolution = self.localization.point_resolution
         else:
             point_resolution = 0.5  # Default resolution for mapping-only mode
-        if self.semantic_enable:
+        if self.semantic_enable or self.camera_class is not None:
             # The label rides through the same descriptor channel as the
             # keyframe index. downsample() picks a medoid, not a centroid, so
             # an integer label survives as that integer (probe 2026-09-02).
@@ -1962,6 +1982,7 @@ class SLAMNode(Node):
                     ret2.source_points,
                     ret2.target_points,
                     ret2.initial_transforms[: self.localization.ssm_params.cov_samples],
+                    ret2.source_probs, ret2.target_probs,
                 )
 
                 if message != "success":
@@ -1974,7 +1995,8 @@ class SLAMNode(Node):
                     ret2.status.description = f"{len(ret2.sample_transforms)} samples"
             else:
                 message, odom = self.localization.compute_icp(
-                    ret2.source_points, ret2.target_points, ret2.initial_transform
+                    ret2.source_points, ret2.target_points, ret2.initial_transform,
+                    ret2.source_probs, ret2.target_probs,
                 )
 
                 if message != "success":
@@ -2185,7 +2207,8 @@ class SLAMNode(Node):
                     ret2.status.description = f"{len(ret2.sample_transforms)} samples"
             else:
                 message, odom = self.localization.compute_icp(
-                    ret2.source_points, ret2.target_points, ret2.initial_transform
+                    ret2.source_points, ret2.target_points, ret2.initial_transform,
+                    ret2.source_probs, ret2.target_probs,
                 )
 
                 if message != "success":
