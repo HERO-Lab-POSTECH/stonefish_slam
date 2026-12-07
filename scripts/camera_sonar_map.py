@@ -522,14 +522,18 @@ def evaluate(args):
     if args.scene:      # terrain + listed known objects (the `scene` subcommand writes this file)
         spec = json.load(open(args.scene))
         object_tris = [place_entry(ref, o) for o in spec.get('objects', [])]
-        tris = np.concatenate([place_entry(ref, m) for m in spec.get('meshes', [])] + object_tris)
+        terrain_tris = np.concatenate([place_entry(ref, m) for m in spec.get('meshes', [])])
+        tris = np.concatenate([terrain_tris] + object_tris)
     else:
         spec, object_tris = {}, []
         tris = place_entry(ref, {'path': args.mesh, 'scale': args.mesh_scale, 'xyz': args.mesh_xyz,
                                  'rpy': args.mesh_rpy})
     samples = ref.sample_surface(tris, args.sample_density)
     gt_top = ref.column_top(samples, key_min[:2], shape[:2], res)
-    gt_seabed = ref.seabed_from_top(gt_top, args.seabed_radius, res)
+    if object_tris:     # the seabed is known exactly: the terrain without the listed objects
+        gt_seabed = ref.column_top(ref.sample_surface(terrain_tris, args.sample_density), key_min[:2], shape[:2], res)
+    else:               # one mesh: rolling-ball seabed under it (4.1)
+        gt_seabed = ref.seabed_from_top(gt_top, args.seabed_radius, res)
     xs, ys = base.column_centers()
     region = ((xs[:, None] >= region_lo[0]) & (xs[:, None] <= region_hi[0])
               & (ys[None, :] >= region_lo[1]) & (ys[None, :] <= region_hi[1]))
