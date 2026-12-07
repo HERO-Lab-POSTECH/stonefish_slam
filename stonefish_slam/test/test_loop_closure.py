@@ -1,0 +1,215 @@
+"""Tests for core/loop_closure.py — the probabilistic loop-closure path.
+
+Expected values are mathematical: Monte-Carlo spreads for the covariance algebra,
+closed-form footprint bands, a synthetic two-lane pose graph for PCM.
+"""
+import importlib.util
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+gtsam = pytest.importorskip('gtsam')
+
+MOD_PATH = Path(__file__).resolve().parents[1] / 'core' / 'loop_closure.py'
+
+
+@pytest.fixture
+def lc(load_localization):
+    """loop_closure.py loaded next to the siblings load_localization put in place."""
+    spec = importlib.util.spec_from_file_location('stonefish_slam.core.loop_closure', str(MOD_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['stonefish_slam.core.loop_closure'] = mod
+    spec.loader.exec_module(mod)
+    yield mod
+    sys.modules.pop('stonefish_slam.core.loop_closure', None)
+
+
+def _rand_cov(rng, scale):
+    A = rng.normal(size=(3, 3)) * scale
+    return A @ A.T + scale ** 2 * 0.1 * np.eye(3)
+
+
+def _sample(rng, cov, n):
+    return rng.multivariate_normal(np.zeros(3), cov, size=n)
+
+
+def _exp(p, d):
+    return p.compose(gtsam.Pose2.Expmap(d))
+
+
+# ----------------------------------------------------------------------------- algebra
+def test_adjoint_matches_gtsam(lc):
+    p = gtsam.Pose2(1.3, -0.7, 0.9)
+    assert np.allclose(lc.se2_adjoint(p), p.AdjointMap())
+
+
+def test_between_cov_matches_monte_carlo(lc):
+    rng = np.random.default_rng(0)
+    a, b = gtsam.Pose2(2.0, 1.0, 0.4), gtsam.Pose2(-3.0, 5.0, -1.2)
+    # correlated joint covariance of (a, b): 6x6
+    L = rng.normal(size=(6, 6)) * 0.03
+    S = L @ L.T + 1e-4 * np.eye(6)
+    rel = a.between(b)
+    d = rng.multivariate_normal(np.zeros(6), S, size=40000)
+    errs = np.array([gtsam.Pose2.Logmap(rel.between(_exp(a, x[:3]).between(_exp(b, x[3:])))) for x in d])
+    emp = np.cov(errs.T)
+    pred = lc.between_cov(rel, S[:3, :3], S[3:, 3:], S[:3, 3:])
+    assert np.allclose(emp, pred, rtol=0.1, atol=2e-5)
+
+
+def test_between_cov_of_a_pose_with_itself_is_zero(lc):
+    rng = np.random.default_rng(1)
+    C = _rand_cov(rng, 0.1)
+    assert np.allclose(lc.between_cov(gtsam.Pose2(), C, C, C), 0.0)
+
+
+def test_pcm_error_cov_matches_monte_carlo(lc):
+    rng = np.random.default_rng(2)
+    za, zb = gtsam.Pose2(1.0, 4.0, 2.9), gtsam.Pose2(0.6, 3.2, 3.0)
+    pt, ps = gtsam.Pose2(0.3, -0.9, 0.05), gtsam.Pose2(1.1, 0.2, -0.1)
+    # make the cycle consistent so E is the identity at the mean
+    zb = pt.compose(za).compose(ps)
+    covs = [_rand_cov(rng, 0.02) for _ in range(4)]
+    n = 30000
+    d = [_sample(rng, c, n) for c in covs]
+    errs = np.array([
+        lc.pcm_error(_exp(za, d[0][k]), _exp(zb, d[1][k]), _exp(pt, d[2][k]), _exp(ps, d[3][k]))[0]
+        for k in range(n)])
+    e0, E = lc.pcm_error(za, zb, pt, ps)
+    assert np.allclose(e0, 0.0, atol=1e-9)
+    pred = lc.pcm_error_cov(E, za, ps, covs[0], covs[1], covs[2], covs[3])
+    assert np.allclose(np.cov(errs.T), pred, rtol=0.1, atol=2e-5)
+
+
+def test_mahalanobis(lc):
+    assert lc.mahalanobis2(np.array([2.0, 0, 0]), np.diag([4.0, 1, 1])) == pytest.approx(1.0)
+
+
+# ----------------------------------------------------------------------------- footprint
+def test_footprint_band_is_the_beam_on_a_flat_floor(lc):
+    g0, g1 = lc.footprint_band(5.0, np.radians(30), np.radians(20), 0.5, 40.0)
+    assert g0 == pytest.approx(5.0 / np.tan(np.radians(40)))
+    assert g1 == pytest.approx(5.0 / np.tan(np.radians(20)))
+    # no altitude: the whole slant range, no floor model
+    assert lc.footprint_band(None, np.radians(30), np.radians(20), 0.5, 40.0) == (0.5, 40.0)
+
+
+def _overlap(lc, rel, cov):
+    band = lc.footprint_band(5.0, np.radians(30), np.radians(20), 0.5, 40.0)
+    samples = lc.footprint_samples(band, np.radians(65))
+    return lc.expected_overlap(samples, np.array([[rel.x(), rel.y(), rel.theta()]]),
+                               cov[None], np.array([band]), np.radians(65))[0]
+
+
+def test_expected_overlap_same_pose_far_pose_and_facing_pose(lc):
+    tiny = np.diag([1e-6, 1e-6, 1e-8])
+    assert _overlap(lc, gtsam.Pose2(), tiny) == pytest.approx(1.0, abs=1e-6)
+    assert _overlap(lc, gtsam.Pose2(60.0, 0.0, 0.0), tiny) == 0.0
+    # opposite heading, footprints centred on the same floor patch
+    g0, g1 = 5.0 / np.tan(np.radians(40)), 5.0 / np.tan(np.radians(20))
+    assert _overlap(lc, gtsam.Pose2(g0 + g1, 0.0, np.pi), tiny) > 0.3
+
+
+def test_expected_overlap_grows_with_uncertainty_when_the_mean_misses(lc):
+    # i's footprint starts at x = 14 + 5.96 cos 65 = 16.5 m, j's ends at 13.7 m: a miss at
+    # the mean that a 5 m position sigma (sigma points at +-8.7 m) reaches
+    rel = gtsam.Pose2(14.0, 0.0, 0.0)
+    assert _overlap(lc, rel, np.diag([1e-6, 1e-6, 1e-8])) == 0.0
+    assert _overlap(lc, rel, np.diag([25.0, 25.0, 0.01])) > 0.0
+
+
+# ----------------------------------------------------------------------------- module on a graph
+def _graph(fg_mod, lc, poses, odom_sigma=(0.05, 0.05, 0.005)):
+    """FactorGraph holding a noise-free odometry chain over `poses` (keyframes are stubs)."""
+    fg = fg_mod.FactorGraph()
+    diag = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, 0.01]))
+    fg.set_noise_models(prior_model=diag, odom_model=diag, icp_odom_model=diag)
+    odom = gtsam.noiseModel.Diagonal.Sigmas(np.array(odom_sigma))
+    g, v = gtsam.NonlinearFactorGraph(), gtsam.Values()
+    X = lc.X
+    g.add(gtsam.PriorFactorPose2(X(0), poses[0], gtsam.noiseModel.Diagonal.Sigmas(np.array([1e-3, 1e-3, 1e-4]))))
+    for k, p in enumerate(poses):
+        v.insert(X(k), p)
+        if k:
+            g.add(gtsam.BetweenFactorPose2(X(k - 1), X(k), poses[k - 1].between(p), odom))
+    fg.isam.update(g, v)
+    est = fg.isam.calculateEstimate()
+    fg.keyframes = [SimpleNamespace(pose=est.atPose2(X(k)), cov=fg.isam.marginalCovariance(X(k)),
+                                    time=float(k), constraints=[]) for k in range(len(poses))]
+    return fg
+
+
+def _lawnmower():
+    lane1 = [gtsam.Pose2(2.0 * k, 0.0, 0.0) for k in range(15)]
+    turn = [gtsam.Pose2(30.0, 3.0, np.pi)]
+    lane2 = [gtsam.Pose2(30.0 - 2.0 * k, 3.0, np.pi) for k in range(1, 15)]
+    return lane1 + turn + lane2
+
+
+def test_pcm_keeps_the_consistent_loops_and_drops_the_outliers(lc, load_localization):
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=3, pcm_window=10)
+    rng = np.random.default_rng(3)
+    zc = np.diag([0.05, 0.05, 0.005]) ** 2
+    pairs = [(18, 11), (20, 9), (22, 7), (24, 5)]
+    for s, t in pairs:  # true loops, small measurement noise
+        z = _exp(poses[t].between(poses[s]), rng.multivariate_normal(np.zeros(3), zc))
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t, estimated_transform=z, cov=zc,
+                                         inserted=False))
+    for s, t, off in [(26, 3, (2.5, 0.0, 0.0)), (27, 2, (0.0, -3.0, 0.3))]:  # aliased, inconsistent
+        z = poses[t].between(poses[s]).compose(gtsam.Pose2(*off))
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t, estimated_transform=z, cov=zc,
+                                         inserted=False))
+    clique, size = mod.run_pcm()
+    assert sorted(clique) == [0, 1, 2, 3]
+    assert size == 4
+    assert mod.counters['marginals_fallback'] == 0
+
+
+def test_pcm_needs_min_pcm_candidates(lc, load_localization):
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=4)
+    zc = np.diag([0.05, 0.05, 0.005]) ** 2
+    for s, t in [(18, 11), (20, 9), (22, 7)]:
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t,
+                                         estimated_transform=poses[t].between(poses[s]), cov=zc,
+                                         inserted=False))
+    assert mod.run_pcm() == ([], 0)
+
+
+def test_eligibility_needs_the_footprint_to_leave_and_candidates_come_back(lc, load_localization):
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, source_frames=3)
+    mod.observe(altitude=5.0)
+    # 2 m spacing, footprint 6-14 m ahead: keyframe 0 is left once the vehicle is ~20 m on
+    assert 0 in mod.left
+    # the last keyframes of lane 2 still see their neighbours: not left
+    assert 28 not in mod.left
+    # lane 2 at x = 20 (heading -x, y = 3) looks back over the start of lane 1:
+    # opposite heading, same floor patch
+    j, eov, cov = mod.select_candidate(20)
+    assert eov > 0.0
+    assert j <= 14 and poses[j].x() < 20.0
+
+
+def test_no_ground_truth_on_the_run_path():
+    src = MOD_PATH.read_text()
+    code = re.sub(r'(""".*?"""|#[^\n]*)', '', src, flags=re.S)
+    for pat in (r'odometry', r'vehicle_synced', r'create_subscription', r'ground_truth', r'\bgt_', r'\bgt\b'):
+        assert not re.search(pat, code), pat
