@@ -121,7 +121,8 @@ start_group ros2 launch stonefish_slam slam.launch.py \
 start_group ros2 run stonefish_slam traj_2d_error_accumulator --ros-args \
     -p use_sim_time:=true \
     -p ground_truth_topic:=/vehicle_synced/dynamics/odometry \
-    -p align_first_pose:=true
+    -p align_first_pose:=true \
+    -p queue_size:=2000   # 20 s of 100 Hz GT: the SLAM pose of a frame comes out seconds later
 
 echo "[run] waiting 12s for the node to come up..."; sleep 12
 
