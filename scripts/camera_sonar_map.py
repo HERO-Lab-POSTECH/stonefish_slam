@@ -467,6 +467,21 @@ def figures(out, maps, key_min, res, gt_top, gt_seabed, labels, region):
         fig.colorbar(im, ax=axes, shrink=0.8, label='height = -z (m)')
         fig.savefig(os.path.join(out, f'top_{kind}.png'), dpi=110, bbox_inches='tight')
         plt.close(fig)
+        # Vertical slice through the large structure (east y = -10 m): elevation spread of each map.
+        j = int(np.floor(-10.0 / res)) - key_min[1]
+        xs = (np.arange(nx) + key_min[0] + 0.5) * res
+        fig, axes = plt.subplots(len(chans), 1, figsize=(10, 2.2 * len(chans)), sharex=True)
+        for ax, (name, occ) in zip(np.atleast_1d(axes), chans.items()):
+            ii, kk = np.nonzero(occ[:, j, :])
+            ax.scatter(xs[ii], (kk + key_min[2] + 0.5) * res, s=3, c='C1', label='occupied')
+            ax.plot(xs, gt_top[:, j], 'k-', lw=1, label='mesh top')
+            ax.set_xlim(-20, 20)
+            ax.set_ylim(12, 0)
+            ax.set_ylabel('z (m, down)')
+            ax.set_title(f'{kind}: {name} — slice east y = -10 m', fontsize=9)
+        np.atleast_1d(axes)[-1].set_xlabel('north x (m)')
+        fig.savefig(os.path.join(out, f'slice_{kind}.png'), dpi=110, bbox_inches='tight')
+        plt.close(fig)
 
 
 def main(argv=None):
