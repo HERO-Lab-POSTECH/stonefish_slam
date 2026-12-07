@@ -1,6 +1,7 @@
 # python imports
 import os
 import numpy as np
+import yaml
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -23,6 +24,9 @@ from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_con
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
+from stonefish_slam.core.scan_match_covariance import (
+    icp_hessian_covariance, icp_point_to_line_covariance, outlier_params_from_icp_yaml,
+    random_walk_covariance)
 from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
 from stonefish_slam.core.mapping_3d import SonarMapping3D
@@ -170,6 +174,11 @@ class SLAMNode(Node):
         self.declare_parameter('slam_loop_along_sigma_scale', 1.0)
         self.declare_parameter('ssm.max_rotation', 0.5236)
         self.declare_parameter('ssm.target_frames', 3)
+        # Fusion of navigation and scan matching (config/slam.yaml documents the values).
+        self.declare_parameter('ssm.fuse_odometry', False)
+        self.declare_parameter('ssm.icp_covariance', 'fixed')
+        self.declare_parameter('odom_covariance', 'fixed')
+        self.declare_parameter('odom_noise_density', [0.0, 0.0, 0.0])
         default_icp_config = os.path.join(
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
@@ -493,6 +502,24 @@ class SLAMNode(Node):
             self.localization.ssm_params.max_rotation = self.get_parameter('ssm.max_rotation').value
             self.localization.ssm_params.target_frames = self.get_parameter('ssm.target_frames').value
             self.get_logger().info(f"SSM: {self.localization.ssm_params.enable}")
+
+        # How navigation and scan matching enter the graph (see config/slam.yaml).
+        self.ssm_fuse_odometry = bool(self.get_parameter('ssm.fuse_odometry').value)
+        self.ssm_icp_covariance = self.get_parameter('ssm.icp_covariance').value
+        if self.ssm_icp_covariance not in ('fixed', 'point_to_point', 'point_to_line'):
+            raise ValueError(f"ssm.icp_covariance={self.ssm_icp_covariance!r}: "
+                             "expected fixed | point_to_point | point_to_line")
+        self.odom_covariance = self.get_parameter('odom_covariance').value
+        self.odom_noise_density = [float(v) for v in self.get_parameter('odom_noise_density').value]
+        if self.odom_covariance not in ('fixed', 'random_walk'):
+            raise ValueError(f"odom_covariance={self.odom_covariance!r}: expected fixed | random_walk")
+        if self.odom_covariance == 'random_walk' and (
+                len(self.odom_noise_density) != 3 or min(self.odom_noise_density) <= 0.0):
+            raise ValueError("odom_covariance: random_walk needs odom_noise_density = three positive "
+                             f"values [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)], got {self.odom_noise_density}")
+        self.get_logger().info(
+            f"SSM fusion: fuse_odometry={self.ssm_fuse_odometry} icp_covariance={self.ssm_icp_covariance} "
+            f"odom_covariance={self.odom_covariance} odom_noise_density={self.odom_noise_density}")
 
         # non sequential scan matching parameters (NSSM) aka loop closures (loaded from slam.yaml)
         if self.localization is not None:
@@ -1168,8 +1195,15 @@ class SLAMNode(Node):
         """Loads ICP config, extracts the robot ID, and calls configure() to finish init."""
         # get the ICP configuration from the yaml file (loaded from slam.yaml)
         icp_config = self.get_parameter('icp_config').value
+        # Correspondence gates of the ICP chain, reused to rebuild its
+        # correspondences for the Hessian covariance (keep everything = no file).
+        self.icp_outlier_params = (float('inf'), 1.0)
         if icp_config and self.localization is not None:
             self.localization.icp.loadFromYaml(icp_config)
+            try:
+                self.icp_outlier_params = outlier_params_from_icp_yaml(icp_config)
+            except (OSError, yaml.YAMLError) as e:
+                self.get_logger().warn(f"ICP outlier gates not read from {icp_config}: {e}")
 
         # Extract robot ID from odometry topic
         # LOCALIZATION_ODOM_TOPIC = "/bluerov2/odometry" → rov_id = "bluerov2"
@@ -1968,7 +2002,7 @@ class SLAMNode(Node):
             # 내지 않으면 I1(ssm_disabled_count)이 정확히 그 상황에서 침묵한다 —
             # 계측의 출발점이 자기가 답해야 할 질문에서만 안 보이는 셈이 된다.
             self.instr['ssm_init_failed'] += 1
-            self.fg.add_odometry_factor(keyframe)
+            self.fg.add_odometry_factor(keyframe, self._odometry_noise_model(keyframe))
             self._log_instrumentation()
             return
 
@@ -2031,6 +2065,7 @@ class SLAMNode(Node):
 
         if ret2.status:
             self.instr['icp_converged'] += 1   # I2 — message == "success" 인 경우만 여기 온다
+        icp_converged = bool(ret2.status)
 
         if ret2.status and fft_seeded:
             # I5 — 태그를 시드 출처로 분기한다. 종전에는 DR fallback 에도 [FFT_SEED]
@@ -2115,14 +2150,31 @@ class SLAMNode(Node):
                 ret2.status = STATUS.NOT_ENOUGH_OVERLAP
                 ret2.status.description = f"overlap {overlap}"
 
+        # Uncertainty of the converged match (Gauss-Newton Hessian at the
+        # solution, point-to-point and point-to-line). Always computed for the
+        # [INSTR] kf record; reaches the graph only through ssm.icp_covariance.
+        hess = {'point_to_point': None, 'point_to_line': None}
+        if icp_converged:
+            est = ret2.estimated_transform
+            args = (ret2.source_points, ret2.target_points, est.x(), est.y(), est.theta(),
+                    *self.icp_outlier_params)
+            hess['point_to_point'] = icp_hessian_covariance(*args)
+            hess['point_to_line'] = icp_point_to_line_covariance(*args)
+        odom_model = self._odometry_noise_model(keyframe)
+        self._log_keyframe_record(keyframe, ret2, icp_converged, fft_seeded, seed_is_dr, hess)
+
         # Add to graph if successful
         if ret2.status:
             self.instr['icp_factor_added'] += 1   # I3 — factor graph 의 실제 구성비
+            icp_cov = ret2.cov
+            chosen = hess.get(self.ssm_icp_covariance)
+            if chosen is not None:
+                icp_cov = chosen['cov']
             self.fg.add_icp_factor(
                 ret2.source_key,
                 ret2.target_key,
                 ret2.estimated_transform,
-                ret2.cov
+                icp_cov
             )
 
             # Add initial guess for new pose
@@ -2131,6 +2183,11 @@ class SLAMNode(Node):
                 X(ret2.source_key), target_pose.compose(ret2.estimated_transform)
             )
             ret2.inserted = True
+            # Navigation measured the same increment: with fusion on it enters as
+            # a second factor on the same pair, so the solution weighs the two by
+            # their covariances instead of discarding navigation.
+            if self.ssm_fuse_odometry:
+                self.fg.add_odometry_factor(keyframe, odom_model, insert_value=False)
         else:
             # Fall back to odometry
             self.instr['odom_factor_fallback'] += 1   # I3
@@ -2138,7 +2195,7 @@ class SLAMNode(Node):
                 f"[SSM] Localization failed ({ret2.status.description}), using odometry instead. "
                 f"DR delta: tx={ret2.initial_transform.x():.2f}m, ty={ret2.initial_transform.y():.2f}m, rot={np.degrees(ret2.initial_transform.theta()):.1f}deg"
             )
-            self.fg.add_odometry_factor(keyframe)
+            self.fg.add_odometry_factor(keyframe, odom_model)
 
         self._log_instrumentation()
 
@@ -2149,6 +2206,56 @@ class SLAMNode(Node):
         self.altitude_m = float(msg.range)
         if self.localization is not None:
             self.localization.oculus.altitude_m = self.altitude_m
+
+    def _odometry_noise_model(self, keyframe: Keyframe):
+        """Noise model of the navigation increment previous keyframe -> `keyframe`.
+
+        Returns:
+            None for odom_covariance: fixed (the slam_odom_noise model is used),
+            otherwise a Gaussian with the random-walk covariance over the
+            keyframe interval (core/scan_match_covariance.py).
+        """
+        if self.odom_covariance != 'random_walk' or not self.fg.keyframes:
+            return None
+        dt = (_stamp_to_ns(keyframe.time) - _stamp_to_ns(self.fg.current_keyframe.time)) * 1e-9
+        if dt <= 0.0:
+            return None
+        import gtsam
+        return gtsam.noiseModel.Gaussian.Covariance(
+            random_walk_covariance(self.odom_noise_density, dt))
+
+    def _log_keyframe_record(self, keyframe: Keyframe, ret2: ICPResult, icp_converged: bool,
+                             fft_seeded: bool, seed_is_dr: bool, hess) -> None:
+        """`[INSTR] kf` — one line per sequential scan match, for offline analysis.
+
+        Carries what an offline re-solve of the graph needs: both keyframe
+        stamps (ns, sonar header), the navigation increment, the ICP result and
+        its seed (x m, y m, theta rad, target <- source), whether the match was
+        accepted, and both Hessian covariances (xx, xy, xt, yy, yt, tt): ``h`` =
+        point-to-point, ``l`` = point-to-line, with pair count and residual std.
+        Log only.
+        """
+        tgt = self.fg.keyframes[ret2.target_key]
+        nav = tgt.dr_pose.between(keyframe.dr_pose)
+        icp = ret2.estimated_transform if icp_converged else None
+        seed_src = 'none' if not fft_seeded else ('dr' if seed_is_dr else 'fft')
+
+        def p2(p):
+            return 'nan,nan,nan' if p is None else f"{p.x():.5f},{p.y():.5f},{p.theta():.6f}"
+
+        def cov_fields(tag, h):
+            if h is None:
+                return f"{tag}cov={','.join(['nan'] * 6)} {tag}n=0 {tag}sig=nan"
+            c = h['cov']
+            vals = ','.join(f"{v:.4e}" for v in (c[0, 0], c[0, 1], c[0, 2], c[1, 1], c[1, 2], c[2, 2]))
+            return f"{tag}cov={vals} {tag}n={h['n']} {tag}sig={h['sigma']:.4f}"
+
+        self.get_logger().info(
+            f"[INSTR] kf src={ret2.source_key} tgt={ret2.target_key} "
+            f"t_src={_stamp_to_ns(keyframe.time)} t_tgt={_stamp_to_ns(tgt.time)} "
+            f"nav={p2(nav)} icp={p2(icp)} seed={p2(ret2.initial_transform)} seed_src={seed_src} "
+            f"accepted={int(bool(ret2.status))} status={ret2.status.name} "
+            f"{cov_fields('h', hess['point_to_point'])} {cov_fields('l', hess['point_to_line'])}")
 
     def _log_instrumentation(self) -> None:
         """계측 카운터 한 줄 요약 (I1~I7).

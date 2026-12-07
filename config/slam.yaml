@@ -106,6 +106,14 @@
     slam_prior_noise: [0.1, 0.1, 0.01]  # [x_sigma_m, y_sigma_m, theta_sigma_rad] initial pose
     slam_odom_noise: [0.2, 0.2, 0.02]   # dead-reckoning factor
     slam_icp_noise: [0.1, 0.1, 0.01]    # ICP factor
+    # Covariance of the navigation (dead-reckoning) increment between keyframes:
+    #   fixed        slam_odom_noise above (previous behaviour)
+    #   random_walk  diag(odom_noise_density)^2 * dt — dead reckoning integrates rates, so its
+    #                error grows with the time between keyframes. odom_noise_density =
+    #                [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)] from the navigation sensor's spec
+    #                (profiles must say where their numbers come from). core/scan_match_covariance.py
+    odom_covariance: 'fixed'
+    odom_noise_density: [0.0, 0.0, 0.0]
     slam_loop_along_sigma_scale: 1.0    # 루프 인자 공분산의 전진축 표준편차 배율. 1.0 = off
     slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure (NSSM) factors only
     point_downsample_resolution: 0.5    # voxel leaf size (m) for ICP / publishing
@@ -119,6 +127,18 @@
       max_rotation: 0.5236   # rad (30°), rejection gate
       max_icp_move: 0.0      # m; ICP 결과가 FFT 시드에서 이보다 멀면 시드로 되돌림. 0 = off
       target_frames: 3       # previous keyframes the current frame is matched against
+      # false: an accepted ICP match REPLACES the navigation increment for that keyframe pair
+      #        (navigation only enters when ICP fails) — previous behaviour.
+      # true:  both enter the graph as two factors on the same pair, so the solution is their
+      #        covariance-weighted combination (fused, not switched).
+      fuse_odometry: false
+      # Covariance of the ICP factor: fixed = slam_icp_noise (previous behaviour);
+      # point_to_line = s^2 H^-1 of the point-to-line cost at the converged match — sliding
+      # along the seafloor structure costs nothing there, so that direction stays uncertain;
+      # point_to_point = the same for the point-to-point cost, known to be over-confident
+      # (Bonnabel et al., arXiv:1410.7632). core/scan_match_covariance.py.
+      # Every match logs both on an [INSTR] kf line either way.
+      icp_covariance: 'fixed'
 
     # ==================== Loop closure (NSSM) + pairwise consistency (PCM) ====================
     nssm:

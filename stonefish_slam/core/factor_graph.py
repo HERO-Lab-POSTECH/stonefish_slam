@@ -125,11 +125,17 @@ class FactorGraph:
         self.graph.add(factor)
         self.values.insert(X(0), pose)
 
-    def add_odometry_factor(self, keyframe: Keyframe) -> None:
+    def add_odometry_factor(self, keyframe: Keyframe, noise_model=None,
+                            insert_value: bool = True) -> None:
         """Add odometry factor between current and previous keyframe.
 
         Args:
             keyframe: Current keyframe
+            noise_model: overrides `self.odom_model` (e.g. a covariance from the
+                navigation sensor's noise model); None keeps the fixed model.
+            insert_value: False when another factor (the ICP one) already
+                inserted the initial value of this keyframe — the odometry
+                factor is then fused with it rather than replacing it.
         """
         # Compute odometry from dead reckoning
         dr_odom = self.keyframes[-1].pose.between(keyframe.pose)
@@ -139,10 +145,11 @@ class FactorGraph:
             X(self.current_key - 1),
             X(self.current_key),
             dr_odom,
-            self.odom_model
+            self.odom_model if noise_model is None else noise_model
         )
         self.graph.add(factor)
-        self.values.insert(X(self.current_key), keyframe.pose)
+        if insert_value:
+            self.values.insert(X(self.current_key), keyframe.pose)
 
     def add_icp_factor(
         self,
