@@ -157,11 +157,15 @@ class SonarNavPairer(object):
     queue overflowed and the holes made the next frames fail `max_gap_s` (real
     replay: 482 of ~650 frames dropped). Dropped frames are cheap and do not count.
 
-    A frame is dropped, and counted in `stats`, when its stamp is older than the
-    oldest buffered sample (`dropped_old`), when the two samples around it are
-    more than `max_gap_s` apart — a navigation dropout, interpolating across it
-    would invent a path (`dropped_gap`) — or when more than `max_pending` frames
-    wait for navigation (`dropped_overflow`, the oldest goes).
+    When the two samples around a frame are more than `max_gap_s` apart — a
+    navigation dropout, interpolating across it would invent a path — the pose of
+    the nearer sample is used as it is (`held`, the old synchronizer's behaviour)
+    if that sample is within `max_gap_s` of the frame, and the frame is dropped
+    otherwise (`dropped_gap`). A node that runs slower than real time loses
+    navigation messages from its input queue, so this is common there (sim replay:
+    1528 of ~2100 frames fell in such holes). Other drops, all counted in `stats`:
+    a stamp older than the oldest buffered sample (`dropped_old`), and more than
+    `max_pending` frames waiting for navigation (`dropped_overflow`, the oldest goes).
     """
 
     def __init__(self, emit: Callable, max_gap_s: float, max_pending: int, buffer_s: float = 30.0):
@@ -178,7 +182,7 @@ class SonarNavPairer(object):
         self._max_pending = max_pending
         self._poses = PoseBuffer(buffer_s)
         self._pending = deque()               # (stamp_ns, sonar_msg)
-        self.stats = {'emitted': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
+        self.stats = {'emitted': 0, 'held': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
                       'gap_max_s': 0.0, 'nearest_abs_sum_s': 0.0, 'nearest_abs_max_s': 0.0}
 
     @property
@@ -212,11 +216,14 @@ class SonarNavPairer(object):
                 continue
             pose, before, after, alpha = found
             gap_ns = after[0] - before[0]
-            if gap_ns > self._max_gap_ns:
-                self.stats['dropped_gap'] += 1
-                continue
-            s = self.stats
             nearest = min(stamp_ns - before[0], after[0] - stamp_ns) * 1e-9
+            s = self.stats
+            if gap_ns > self._max_gap_ns:
+                if nearest * 1e9 > self._max_gap_ns:
+                    s['dropped_gap'] += 1
+                    continue
+                pose = (before if alpha <= 0.5 else after)[1]       # hold the nearer sample
+                s['held'] += 1
             s['emitted'] += 1
             s['gap_max_s'] = max(s['gap_max_s'], gap_ns * 1e-9)
             s['nearest_abs_sum_s'] += nearest

@@ -202,6 +202,17 @@ def test_frames_older_than_the_navigation_history_are_dropped_and_counted(lignav
     assert emitted == [] and pairer.stats['dropped_old'] == 1 and pairer.pending == 0
 
 
+def test_a_dropout_holds_the_nearer_sample_when_it_is_close_enough(lignav):
+    """Samples 0.06 s apart (max_gap 0.05): no interpolation across, the nearer sample is held."""
+    emitted, pairer = _run(lignav, [
+        ('nav', 10 * SEC), ('nav', 10 * SEC + SEC * 6 // 100), ('sonar', 10 * SEC + SEC * 2 // 100),
+        ('sonar', 10 * SEC + SEC * 5 // 100)])
+    assert [e[0] for e in emitted] == [10 * SEC + SEC * 2 // 100, 10 * SEC + SEC * 5 // 100]
+    assert emitted[0][1].equals(_nav_pose(10.0), 1e-9), "held the earlier sample"
+    assert emitted[1][1].equals(_nav_pose(10.06), 1e-9), "held the later sample"
+    assert pairer.stats['held'] == 2 and pairer.stats['dropped_gap'] == 0
+
+
 def test_no_interpolation_across_a_navigation_dropout(lignav):
     """Samples 0.2 s apart (max_gap 0.05): a frame between them is dropped, not invented."""
     emitted, pairer = _run(lignav, [

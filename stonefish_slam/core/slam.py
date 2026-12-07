@@ -1349,7 +1349,7 @@ class SLAMNode(Node):
             f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} queue={self.sync_queue_size} "
             f"t={s['t_ns']} interp=1 nearest_mean={near_mean:.4f} nearest_max={st['nearest_abs_max_s']:.4f} "
             f"gap_max={st['gap_max_s']:.4f} pending={p.pending} "
-            f"dropped_old={st['dropped_old']} dropped_gap={st['dropped_gap']} "
+            f"held={st['held']} dropped_old={st['dropped_old']} dropped_gap={st['dropped_gap']} "
             f"dropped_overflow={st['dropped_overflow']}")
 
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
