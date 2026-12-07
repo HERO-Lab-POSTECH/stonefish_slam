@@ -5,7 +5,7 @@
 #   lig_v2.7   : /lig_nav (nav_interfaces/LIGnav) = dead reckoning + /clock source
 #   kaist_v2.7 : /vehicle_synced/image/fls2/image/compressed (sonar)
 #                /vehicle_synced/dynamics/odometry (GT — evaluation only: SLAM runs on /lig_nav
-#                in its own local frame and the error accumulator aligns the first pose)
+#                as it is, drift included, and the error accumulator aligns the first pose)
 #
 # The two bags were recorded in the same mission, so they must be played together
 # from the SAME --start-offset. Default 59200 = start of the fusion leg used for
@@ -141,7 +141,11 @@ stop_group() {
 
 cleanup() {
     local rc=$? i
-    trap - EXIT INT TERM
+    # A second INT/TERM while the groups are being stopped must not end this loop:
+    # it is what sends SIGTERM and SIGKILL to a group that ignored SIGINT.
+    # (Restoring the default action here let it kill the script and leave the nodes.)
+    trap - EXIT
+    trap '' INT TERM
     for ((i = ${#PGIDS[@]} - 1; i >= 0; i--)); do stop_group "${PGIDS[i]}"; done
     exit "$rc"
 }
