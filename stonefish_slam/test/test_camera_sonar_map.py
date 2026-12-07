@@ -289,6 +289,29 @@ def test_box_on_flat_seabed_volume_and_split(mods):
     assert vox[0] == pytest.approx(64 * res ** 3)
 
 
+def test_m1b_terms_split_coverage_height_and_seabed(mods):
+    ref = mods["ref"]
+    res = 0.25
+    gt_top = np.full((40, 40), 10.0)
+    gt_top[10:18, 20:28] = 9.0                                  # 2 m x 2 m x 1 m box: 4 m^3
+    gt_bed = np.full((40, 40), 10.0)
+    labels = np.zeros((40, 40), int)
+    labels[10:18, 20:28] = 1
+    map_top = gt_top.copy()
+    map_top[10:14, 20:28] = np.nan                              # half the footprint never seen
+    map_top[14:18, 20:28] = 8.5                                 # the seen half 0.5 m too high
+    map_bed = np.full((40, 40), 10.2)                           # the map's seabed 0.2 m too deep
+    t = ref.height_volume_terms(map_top, map_bed, gt_top, gt_bed, labels, 1, res)
+    assert t['truth_hf'][0] == pytest.approx(4.0)
+    assert t['coverage_loss'][0] == pytest.approx(2.0)
+    assert t['height_error'][0] == pytest.approx(0.5 * 2.0)
+    assert t['seabed_error'][0] == pytest.approx(0.2 * 2.0)
+    assert t['observed_fraction'][0] == pytest.approx(0.5)
+    est = ref.height_volumes(map_top, map_bed, labels, 1, res)[0]
+    assert est == pytest.approx(t['estimate'][0])
+    assert est - t['truth_hf'][0] == pytest.approx(t['seabed_error'][0] + t['height_error'][0] - t['coverage_loss'][0])
+
+
 def _box_triangles(lo, hi):
     (x0, y0, z0), (x1, y1, z1) = lo, hi
     v = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], dtype=float)

@@ -554,11 +554,13 @@ def evaluate(args):
             m1a, m1a_mean = ref.volume_accuracy(ref.voxel_volumes(occ, key_min, res, labels, count, gt_seabed), truths)
             est_b = ref.height_volumes(top, seabed, labels, count, res)
             m1b, m1b_mean = ref.volume_accuracy(est_b, truths)
+            terms = ref.height_volume_terms(top, seabed, gt_top, gt_seabed, labels, count, res)
             both = region & np.isfinite(top) & np.isfinite(gt_top)
             entry = {
                 'occupied_in_region': int(len(in_region(pts))),
                 'M1a': m1a_mean, 'M1a_objects': m1a.tolist(),
                 'M1b': m1b_mean, 'M1b_objects': m1b.tolist(), 'M1b_est_volume': est_b.tolist(),
+                'M1b_terms': terms,
                 'T1': compare_maps(in_region(pts), ref_pts, res, taus),
                 'T1_vol': ref.volumetric_scores(in_region(pts), ref_pts, gt_top, key_min[:2], res, taus),
                 '2D_structure': ref.mask_scores((stand > args.min_height) & region, labels > 0),

@@ -185,6 +185,36 @@ def height_volumes(map_top, map_seabed, labels, count, resolution):
     return np.array([float(np.clip(stand[labels == k], 0.0, None).sum() * cell) for k in range(1, count + 1)])
 
 
+def height_volume_terms(map_top, map_seabed, gt_top, gt_seabed, labels, count, resolution):
+    """Why M1b misses, per object, as an exact sum (volumes in m^3):
+
+        estimate - truth_hf = seabed_error + height_error - coverage_loss
+
+    truth_hf       the height-field volume of the footprint (gt seabed to gt top)
+    coverage_loss  the part of truth_hf in columns the map never occupied
+    height_error   in observed columns: map top instead of gt top, both over the gt seabed
+                   (depth noise, the sonar elevation ambiguity, pose error)
+    seabed_error   in observed columns: the map's own seabed instead of the gt seabed
+    Every height is clipped at 0 as in `height_volumes`, so the terms telescope exactly.
+    """
+    cell = resolution * resolution
+    seen = np.isfinite(map_top) & np.isfinite(map_seabed)
+    stand = lambda bed, top: np.clip(np.nan_to_num(bed - top, nan=0.0), 0.0, None)
+    est, on_gt_bed, truth = stand(map_seabed, map_top), stand(gt_seabed, map_top), stand(gt_seabed, gt_top)
+    terms = {k: [] for k in ('estimate', 'truth_hf', 'coverage_loss', 'height_error', 'seabed_error',
+                             'observed_fraction')}
+    for k in range(1, count + 1):
+        f = labels == k
+        o, u = f & seen, f & ~seen
+        terms['estimate'].append(float(est[o].sum() * cell))
+        terms['truth_hf'].append(float(truth[f].sum() * cell))
+        terms['coverage_loss'].append(float(truth[u].sum() * cell))
+        terms['height_error'].append(float((on_gt_bed[o] - truth[o]).sum() * cell))
+        terms['seabed_error'].append(float((est[o] - on_gt_bed[o]).sum() * cell))
+        terms['observed_fraction'].append(float(o.sum() / max(1, f.sum())))
+    return terms
+
+
 def voxel_volumes(occupied, key_min, resolution, labels, count, seabed):
     """M1a (PLAN wording): volume of the occupied voxels above the seabed in each footprint."""
     nz = occupied.shape[2]
