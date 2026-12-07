@@ -38,15 +38,18 @@ All notable changes to this project will be documented in this file.
     `scripts/run_v2_7_scenario.sh`(하드코딩 경로 → `SCENARIO_DIR`/`KAIST_BAG`·`LIG_BAG`·`WS_SETUP`),
     `scripts/analyze_tilt_icp_error.py`(docstring 을 main 투영에 맞게 정정)
 
-  **들이지 않은 것.** `sonar.slant_correction: floor` — main 의 기본 `sonar.projection: altitude`
-  와 바닥 해가 있는 격자 313,192 칸에서 최대 차 1.27e-13 m 로 같다
+  **들이지 않은 것.** `sonar.slant_correction: floor` — 피처 점군에서는 main 의 기본
+  `sonar.projection: altitude` 와 바닥 해가 있는 격자 313,192 칸에서 최대 차 1.27e-13 m 로 같다
   (`test_floor_projection_equivalence.py`). `[SSM-STATS]` 카운터 — `[INSTR] counters` 가 같은 것을
   센다(large_transform/low_overlap 분리와 동기화 전 raw 메시지 수만 빠진다).
 
   **그의 v2.7 런과 같은 수치를 기대하지 말 것.** 알고리즘 값은 main 의 `slam.yaml` +
   `real_bag_overrides.yaml` 이다. 그의 config 와 다른 키: `fft_localization.use_dr_rotation`
   (그 true / main false), `max_rotation_error`(0.0873 / 0.1745), DFT refinement(on / off), main 에만
-  있는 FFT 파라미터(`rotation_candidates` 등). v2.7 bag 이 빌드 머신에 없어 런타임 검증은 못 했고
+  있는 FFT 파라미터(`rotation_candidates` 등). 투영도 FFT 에서 갈린다 — main 의 `sonar.projection:
+  altitude` 는 FFT 직교 영상에도 sqrt(r²−h²)(고도가 없으면 r/cos(tilt))를 쓰지만
+  (`localization_fft.py`), 그의 `floor` 는 피처에만 걸렸고 FFT 는 r·cos(tilt) 그대로였다.
+  v2.7 bag 이 빌드 머신에 없어 런타임 검증은 못 했고
   노드 기동·파라미터 반영까지만 확인했다
 
 - **FFT 회전을 후보 K 개 중에서 병진 상관으로 고른다** (`exp/tilt30-localization`):
