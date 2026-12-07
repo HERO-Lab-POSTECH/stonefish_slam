@@ -39,6 +39,12 @@ All notable changes to this project will be documented in this file.
     인자를 넣고 항법 증분은 위치만 묶는다. 절대 방위의 오차는 묶인 백색이라 두 키프레임 차의 분산이
     간격과 무관한 2σ² 인데, 증분(랜덤워크)으로 넣으면 치우친 ICP 가 방위를 끌고 간다(시험: 120 키프레임,
     ICP 치우침 0.3°/키프레임에서 증분 모형 27° 대 단항 0.3°)
+  - `stonefish_slam/eval/nav_bias.py` — 평가 조건: 기록된 추측항법 궤적에 실기 규격의 계통 오차(DVL 축척
+    0.2 % · 방위 0.25° · 방위 표류 0.5°/h)를 오프라인으로 넣는다. Stonefish 잡음은 백색뿐이라 시뮬 추측항법이
+    실기보다 덜 표류하기 때문이다. 방위 0.25° 는 일정 편향(`constant`)과 방위에 따른 한 주기 지자기
+    편차(`deviation`) 두 모드로 나눈다 — 왕복 경로에서 앞의 것은 다리끼리 상쇄되고 뒤의 것은 경로 길이에
+    비례해 쌓인다. 실현값은 시드로 고정해 갈래마다 같은 오차로 그래프를 다시 푼다
+    (`python3 -m stonefish_slam.eval.nav_bias BAG --mode deviation --out-dir D`). 추정기에는 들어가지 않는다
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
