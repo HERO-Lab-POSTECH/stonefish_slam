@@ -415,9 +415,14 @@ class LoopClosure:
         factors = self.fg.isam.getFactorsUnsafe()
         for n in range(self.dumped_factors, factors.size()):
             f = factors.at(n)
-            if f is None or not hasattr(f, 'measured'):
+            if f is None:
                 continue
-            m = f.measured()
+            if hasattr(f, 'measured'):    # BetweenFactor
+                m = f.measured()
+            elif hasattr(f, 'prior'):     # PriorFactor
+                m = f.prior()
+            else:
+                continue
             if not isinstance(m, gtsam.Pose2):  # landmark factors are not part of the dump
                 continue
             keys = [gtsam.Symbol(k).index() for k in f.keys()]
