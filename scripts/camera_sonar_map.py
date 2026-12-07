@@ -225,6 +225,10 @@ def build(args):
     gt = Trajectory(odom[:, 0], np.array([matrix_from(r[1:4], r[4:8]) for r in odom]))
     if args.slam_bag:
         kf_times, kf_poses, dr = read_slam_bag(args.slam_bag)
+        if args.keyframes:      # an offline re-solve of the same record: its keyframes, the record's dead reckoning
+            kf = np.loadtxt(args.keyframes, ndmin=2)
+            kf_times = kf[:, 0]
+            kf_poses = np.array([transform((x, y, z), (0.0, 0.0, yaw)) for _, x, y, z, yaw in kf])
     elif args.poses == 'gt' and args.frames != 'keyframes':
         kf_times, kf_poses, dr = np.empty(0), np.empty((0, 4, 4)), None
     else:
@@ -639,6 +643,8 @@ def main(argv=None):
     b.add_argument('--data', required=True)
     b.add_argument('--slam-bag', help='SLAM record (/stonefish_slam/slam/traj, /dead_reck/odom); '
                                       'not needed for --poses gt at a fixed --frames rate')
+    b.add_argument('--keyframes', help='offline keyframe trajectory (rows t x y z yaw, any SE(2) frame) to use instead '
+                                       "of the record's /slam/traj; the record still supplies the dead reckoning")
     b.add_argument('--scn', required=True, help='robot .scn with the camera <origin>s (bluerov2.scn)')
     b.add_argument('--slam-yaml', required=True)
     b.add_argument('--method-yaml', required=True, help='config/mapping/method_<update_method>.yaml')
