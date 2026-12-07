@@ -213,3 +213,68 @@ def test_no_ground_truth_on_the_run_path():
     code = re.sub(r'(""".*?"""|#[^\n]*)', '', src, flags=re.S)
     for pat in (r'odometry', r'vehicle_synced', r'create_subscription', r'ground_truth', r'\bgt_', r'\bgt\b'):
         assert not re.search(pat, code), pat
+
+
+# ----------------------------------------------------------------------------- end to end
+class _KF:
+    """Minimal keyframe: the fields FactorGraph / Localization / LoopClosure read."""
+
+    def __init__(self, Keyframe, t, pose, points):
+        self._K = Keyframe
+        self.time, self.pose, self.dr_pose, self.points = float(t), pose, pose, points
+        self.cov, self.constraints = None, []
+        self.transf_points = Keyframe.transform_points(points, pose)
+
+    def update(self, new_pose, new_cov=None):
+        self.pose = new_pose
+        self.transf_points = self._K.transform_points(self.points, new_pose)
+        if new_cov is not None:
+            self.cov = new_cov
+
+
+def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
+    """Synthetic floor features, a two-lane lawnmower with drifting odometry: every loop the
+    module inserts must be within 0.5 m / 3 deg of the true relative pose."""
+    loc_mod = load_localization
+    types_mod = sys.modules['stonefish_slam.core.types']
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    rng = np.random.default_rng(7)
+    h, tilt, vfov, hfov = 5.0, np.radians(30), np.radians(20), np.radians(130)
+    band = lc.footprint_band(h, tilt, vfov, 0.5, 40.0)
+    landmarks = rng.uniform([-15, -18], [50, 22], size=(1800, 2))
+    truth = _lawnmower()
+    fg = fg_mod.FactorGraph()
+    odom_sig = np.array([0.1, 0.1, 0.01])
+    m = gtsam.noiseModel.Diagonal.Sigmas(odom_sig)
+    fg.set_noise_models(prior_model=gtsam.noiseModel.Diagonal.Sigmas(np.array([0.01, 0.01, 0.001])),
+                        odom_model=m, icp_odom_model=m)
+    loc = loc_mod.Localization(fg)
+    loc.icp_odom_sigmas = list(odom_sig)
+    sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, cov_samples=20,
+                         log=lambda s: None)
+    dr = dr_prev = truth[0]
+    for k, p in enumerate(truth):
+        if k:  # odometry with a heading bias: the drift a loop must undo
+            inc = truth[k - 1].between(p)
+            dr = dr.compose(gtsam.Pose2(inc.x(), inc.y(), inc.theta() + 0.004))
+        c, s = np.cos(p.theta()), np.sin(p.theta())
+        d = landmarks - [p.x(), p.y()]
+        local = np.c_[c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]]
+        keep = lc.in_footprint(local, band, hfov / 2)
+        pts = (local[keep] + rng.normal(scale=0.05, size=(keep.sum(), 2))).astype(np.float32)
+        if not fg.keyframes:
+            kf = _KF(types_mod.Keyframe, k, dr, pts)
+            fg.add_prior_factor(kf)
+        else:  # as slam.py: last optimised pose composed with the odometry increment
+            kf = _KF(types_mod.Keyframe, k, fg.keyframes[-1].pose.compose(dr_prev.between(dr)), pts)
+            fg.add_odometry_factor(kf)
+        dr_prev = dr
+        fg.update_graph(kf)
+        mod.on_keyframe(attempt=k >= 18, altitude=h)
+    assert mod.counters['error'] == 0
+    assert mod.counters['inserted'] >= 2
+    for s_key, cons in enumerate(fg.keyframes):
+        for t_key, z in cons.constraints:
+            e = truth[t_key].between(truth[s_key]).between(z)
+            assert np.hypot(e.x(), e.y()) <= 0.5 and abs(e.theta()) <= np.radians(3)
