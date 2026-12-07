@@ -47,6 +47,15 @@ All notable changes to this project will be documented in this file.
     (왕복 경로에서 다리마다 부호가 바뀌어 경로 길이에 비례해 쌓인다). 실현값은 시드로 고정해 갈래마다 같은
     오차로 그래프를 다시 푼다(`python3 -m stonefish_slam.eval.nav_bias BAG --mode deviation --out-dir D`).
     추정기에는 들어가지 않는다
+  - **추측항법 → SLAM 공분산 배선 (동작 변경, 융합 경로)** — `core/nav_covariance.py`: 추측항법이 걸음마다
+    수평 위치 공분산을 표준 선형 전파로 쌓는다. DVL 표본이 유효하면 그 속도 공분산(메시지가 주면 그 값,
+    0 이면 규격 `dvl_velocity_spec`), 유효하지 않으면(메시지 공분산 −1 · 비유한 · 범위 초과 — 노드는 마지막
+    유효 속도를 유지) 거의 등속 모형(Bar-Shalom 외 2001, 6 장)으로 속도 오차가 랜덤워크
+    (`dvl_hold_acceleration_density`)로 자라고, 절대 방위 백색 오차(`imu_heading_sigma`)가 걸음 변위를 옆으로
+    돌린다. `/dead_reck/odom` 의 pose.covariance(x · y, yaw)로 내고, slam 융합 경로는 키프레임 증분의 위치
+    공분산을 P(t_j) − P(t_i) 를 앞 키프레임 좌표로 돌린 값으로 쓴다 — 보고가 없으면(`/lig_nav`) q 랜덤워크.
+    DVL 이 끊기면 그래프가 항법을 덜 믿게 된다. 유지 밀도는 정답 없이 기록에서 정한다
+    (`eval.noise_calibration.velocity_hold_density`), DVL 끊김 시험 조건 `eval.nav_bias.apply_dvl_outage`
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다

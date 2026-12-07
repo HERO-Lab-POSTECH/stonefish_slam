@@ -130,6 +130,31 @@ def apply_nav_bias(traj: np.ndarray, bias: Dict[str, float]) -> np.ndarray:
     return out
 
 
+def apply_dvl_outage(traj: np.ndarray, t_start: float, length: float):
+    """The trajectory dead reckoning produces when the DVL is invalid over (t_start, t_start + length]
+    (lost bottom lock): the node keeps the last valid body velocity (core/dead_reckoning.py) while
+    the IMU heading keeps updating; afterwards the recorded steps resume from the displaced
+    position. The same condition as the camera lane's offline test (resolve_with_camera.dvl_outage).
+
+    Returns:
+        rows (t, x, y, z, yaw), and the per-step flag "DVL valid" (length len(rows) - 1).
+    """
+    tr = unique_sorted(traj)
+    t, psi = tr[:, 0], tr[:, 4]
+    d = np.diff(tr[:, 1:3], axis=0)
+    dt = np.diff(t)
+    c, s = np.cos(psi[:-1]), np.sin(psi[:-1])
+    body = np.stack([c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]], 1)
+    inside = (t[1:] > t_start) & (t[1:] <= t_start + length)
+    if np.any(inside):
+        j = max(int(np.argmax(inside)) - 1, 0)          # last step before the outage
+        body[inside] = body[j] / dt[j] * dt[inside, None]
+    step = np.stack([c * body[:, 0] - s * body[:, 1], s * body[:, 0] + c * body[:, 1]], 1)
+    out = tr.copy()
+    out[1:, 1:3] = tr[0, 1:3] + np.cumsum(step, axis=0)
+    return out, ~inside
+
+
 def _pose_at(traj: np.ndarray, t: float) -> np.ndarray:
     return np.array([np.interp(t, traj[:, 0], traj[:, 1]), np.interp(t, traj[:, 0], traj[:, 2]),
                      np.interp(t, traj[:, 0], np.unwrap(traj[:, 4]))])

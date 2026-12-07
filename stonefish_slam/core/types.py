@@ -130,6 +130,7 @@ class Keyframe(object):
 
         self.dr_pose3 = dr_pose3  # dead reckoning 3d pose
         self.dr_pose = pose322(dr_pose3)  # dead reckoning 2d pose
+        self.dr_cov = None  # dead reckoning x, y position covariance (2x2) if the navigation reports one
 
         self.pose3 = dr_pose3  # estimated 3d pose (will be updated later)
         self.pose = pose322(dr_pose3)  # estimated 2d pose

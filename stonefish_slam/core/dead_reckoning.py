@@ -16,6 +16,7 @@ import geometry_msgs.msg
 
 # stonefish_slam imports
 from stonefish_slam.core.depth import P_ATM_PA, dvl_body_rotation, pressure_to_depth
+from stonefish_slam.core.nav_covariance import DeadReckoningCovariance, velocity_cov_body
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory
 
@@ -78,6 +79,18 @@ class DeadReckoningNode(Node):
         # What the pressure sensor reads at the surface (sensor datasheet / simulator model):
         # 'absolute' = the atmosphere (the FluidPressure message definition), 'gauge' = 0.
         self.declare_parameter('pressure_reference', 'absolute')
+        # Horizontal position covariance, propagated per step (core/nav_covariance.py) and
+        # published in pose.covariance (x, y block; yaw = imu_heading_sigma^2; the other entries
+        # are not estimated and stay 0). The SLAM fusion path takes the keyframe increment's
+        # covariance from it, so a DVL dropout (held velocity) shows up as growing uncertainty.
+        #   dvl_velocity_spec [scale, offset m/s]: sigma = scale |v| + offset per axis, used only
+        #       when the DVL message carries no covariance (all zeros = unknown, msg convention)
+        #   dvl_hold_acceleration_density (m^2/s^3): random walk of the true velocity away from
+        #       the held one while the DVL is invalid
+        #   imu_heading_sigma (rad): white error of the absolute heading
+        self.declare_parameter('dvl_velocity_spec', [0.0, 0.0])
+        self.declare_parameter('dvl_hold_acceleration_density', 0.0)
+        self.declare_parameter('imu_heading_sigma', 0.0)
 
         # Get parameters
         self.vehicle_name = self.get_parameter('vehicle_name').get_parameter_value().string_value
@@ -96,6 +109,14 @@ class DeadReckoningNode(Node):
         if reference not in ('absolute', 'gauge'):
             raise ValueError(f"pressure_reference={reference!r}: expected absolute | gauge")
         self.pressure_reference_pa = P_ATM_PA if reference == 'absolute' else 0.0
+        spec = list(self.get_parameter('dvl_velocity_spec').get_parameter_value().double_array_value)
+        if len(spec) != 2 or min(spec) < 0.0:
+            raise ValueError(f"dvl_velocity_spec needs [scale >= 0, offset >= 0], got {spec}")
+        self.dvl_velocity_spec = spec
+        self.nav_cov = DeadReckoningCovariance(
+            self.get_parameter('dvl_hold_acceleration_density').get_parameter_value().double_value,
+            self.get_parameter('imu_heading_sigma').get_parameter_value().double_value)
+        self.dvl_velocity_cov = None   # body x, y covariance of the DVL sample in use
 
         # QoS profile
         qos = QoSProfile(
@@ -213,10 +234,11 @@ class DeadReckoningNode(Node):
         vel = self.dvl_rot @ np.array([dvl_msg.velocity.x, dvl_msg.velocity.y, dvl_msg.velocity.z])
 
         # package the odom message and publish it
-        self.send_odometry(vel, rot, dvl_msg.header.stamp, curr_depth)
+        self.send_odometry(vel, rot, dvl_msg.header.stamp, curr_depth, dvl_msg.velocity_covariance)
 
 
-    def send_odometry(self, vel: np.array, rot: gtsam.Rot3, dvl_time, depth: float) -> None:
+    def send_odometry(self, vel: np.array, rot: gtsam.Rot3, dvl_time, depth: float,
+                      dvl_covariance=None) -> None:
         """Package the odometry given all the DVL, rotation matrix, and depth
 
         Args:
@@ -224,13 +246,20 @@ class DeadReckoningNode(Node):
             rot (gtsam.Rot3): the rotation matrix of the vehicle
             dvl_time: the time stamp for the DVL message (builtin_interfaces.msg.Time)
             depth (float): vehicle depth
+            dvl_covariance: the DVL message's velocity_covariance (sensor frame, row major);
+                None or zeros = unknown, -1 = invalid measurement
         """
 
         # Convert ROS2 time to seconds
         current_time_sec = dvl_time.sec + dvl_time.nanosec / 1e9
 
-        # if the DVL message has any velocity above the max threshold do some error handling
-        if np.any(np.abs(vel) > self.dvl_max_velocity):
+        sample_cov, valid = velocity_cov_body(
+            np.zeros(9) if dvl_covariance is None else dvl_covariance, self.dvl_rot, vel,
+            *self.dvl_velocity_spec)
+        # an invalid DVL sample (msg covariance -1, non-finite) or one above the max velocity:
+        # keep the last valid velocity
+        if not valid or np.any(np.abs(vel) > self.dvl_max_velocity):
+            valid = False
             if self.pose:
                 if self.prev_time is not None:
                     prev_time_sec = self.prev_time.sec + self.prev_time.nanosec / 1e9
@@ -246,6 +275,7 @@ class DeadReckoningNode(Node):
                 return
         else:
             self.dvl_error_timer = 0.0
+            self.dvl_velocity_cov = sample_cov
 
         if self.pose:
             # figure out how far we moved in the body frame using the DVL message
@@ -264,6 +294,8 @@ class DeadReckoningNode(Node):
                 self.pose.x(), self.pose.y(), self.pose.rotation().yaw()
             )
             point = pose2.transformFrom(local_point)
+            self.nav_cov.step(dt, pose2.theta(), np.array([point[0] - pose2.x(), point[1] - pose2.y()]),
+                              self.dvl_velocity_cov, valid and self.dvl_velocity_cov is not None)
 
             self.pose = gtsam.Pose3(
                 rot, gtsam.Point3(point[0], point[1], depth)
@@ -326,6 +358,10 @@ class DeadReckoningNode(Node):
 
         # pose in odom frame
         odom_msg.pose.pose = g2r(self.pose)
+        cov = np.zeros((6, 6))
+        cov[:2, :2] = self.nav_cov.position_covariance()
+        cov[5, 5] = self.nav_cov.sigma_psi ** 2
+        odom_msg.pose.covariance = cov.ravel().tolist()
 
         # twist in local frame
         odom_msg.child_frame_id = "base_link"

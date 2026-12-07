@@ -181,6 +181,34 @@ def calibrate(recs: List[dict], ref_increments: Optional[List[np.ndarray]] = Non
     return out
 
 
+def velocity_hold_density(nav: np.ndarray, lags=(1, 2, 5, 10, 20, 30, 45, 60), step: float = 0.2) -> float:
+    """Acceleration density q_a (m^2/s^3) of the held-velocity model (core/nav_covariance.py), from a
+    dead-reckoning trajectory alone -- no reference needed.
+
+    The body velocity of dead reckoning (its own step displacement rotated into the step's
+    heading) is resampled every `step` s; for a random walk with density q the change over a lag
+    tau has variance q tau per axis. The value is the smallest q that covers the measured change
+    D(tau) = mean (v(t + tau) - v(t))^2 at every lag and on both axes: max D(tau) / tau.
+
+    Args:
+        nav: rows (t, x, y, z, yaw), sorted by time.
+    """
+    t, psi = nav[:, 0], nav[:, 4]
+    d = np.diff(nav[:, 1:3], axis=0)
+    dt = np.diff(t)
+    c, s = np.cos(psi[:-1]), np.sin(psi[:-1])
+    vb = np.stack([c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]], 1) / dt[:, None]
+    tm = 0.5 * (t[1:] + t[:-1])
+    grid = np.arange(tm[0], tm[-1], step)
+    v = np.stack([np.interp(grid, tm, vb[:, 0]), np.interp(grid, tm, vb[:, 1])], 1)
+    q = 0.0
+    for tau in lags:
+        k = int(round(tau / step))
+        if 0 < k < len(v):
+            q = max(q, float(np.max(np.mean((v[k:] - v[:-k]) ** 2, axis=0))) / (k * step))
+    return q
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('kf_log', help='file holding the node log (only `[INSTR] kf` lines are read)')

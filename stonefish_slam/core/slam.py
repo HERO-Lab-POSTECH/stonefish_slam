@@ -24,6 +24,7 @@ from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_con
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
+from stonefish_slam.core.nav_covariance import increment_position_covariance
 from stonefish_slam.core.scan_match_covariance import (
     icp_hessian_covariance, icp_point_to_line_covariance, outlier_params_from_icp_yaml,
     random_walk_covariance, position_only_precisions)
@@ -1565,6 +1566,10 @@ class SLAMNode(Node):
         frame = Keyframe(False, time, dr_pose3)
         # is_keyframe() 의 모션블러 조건이 twist 를 읽으므로 판정 **전에** 채운다.
         frame.twist = odom_msg.twist.twist
+        # Navigation's own x, y position covariance (core/nav_covariance.py); all zeros = not
+        # reported (e.g. /lig_nav), and the q random walk stands in.
+        nav_cov = np.asarray(odom_msg.pose.covariance, dtype=float).reshape(6, 6)[:2, :2]
+        frame.dr_cov = nav_cov if np.any(nav_cov != 0.0) else None
 
         # Check if valid points (feature extraction may return empty on skip frames)
         if len(points) == 0 or (len(points) > 0 and np.isnan(points[0, 0])):
@@ -2249,6 +2254,14 @@ class SLAMNode(Node):
             return None
         import gtsam
         cov = random_walk_covariance(self.odom_noise_density, dt)
+        # A navigation that reports its covariance gives the increment's position covariance
+        # directly: P(t_j) - P(t_i) in the previous keyframe's frame. It grows over a DVL
+        # dropout, so the graph stops trusting the held velocity there; q is the model for a
+        # navigation that reports none.
+        reported = increment_position_covariance(
+            self.fg.current_keyframe.dr_cov, keyframe.dr_cov, self.fg.current_keyframe.dr_pose.theta())
+        if reported is not None:
+            cov[:2, :2] = reported
         if self.odom_heading_sigma > 0.0:
             # The heading of an absolute-heading navigation (AHRS, INS) enters once per
             # keyframe as a unary factor (_add_heading_factor); the increment's heading is

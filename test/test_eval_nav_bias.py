@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 
 from stonefish_slam.eval.nav_bias import (
-    DVL_SCALE, HEADING_BOUND, HEADING_DRIFT, apply_nav_bias, biased_increment, realisations)
+    DVL_SCALE, HEADING_BOUND, HEADING_DRIFT, apply_dvl_outage, apply_nav_bias, biased_increment,
+    realisations)
 from stonefish_slam.eval.noise_calibration import se2_between
 from stonefish_slam.eval.trajectory import wrap_angle
 
@@ -99,6 +100,25 @@ def test_biased_course_follows_the_biased_heading():
     course = np.arctan2(np.diff(out[:, 2]), np.diff(out[:, 1]))
     assert np.allclose(wrap_angle(course - out[:-1, 4]), 0.0, atol=1e-9)
     assert np.array_equal(out[:, 3], tr[:, 3])
+
+
+def test_dvl_outage_keeps_the_last_valid_body_velocity():
+    # constant speed on a constant turn: holding the body velocity changes nothing
+    t = np.arange(0.0, 200.0, 0.2)
+    yaw = 0.01 * t
+    x = np.cumsum(np.r_[0.0, 0.375 * 0.2 * np.cos(yaw[:-1])])
+    y = np.cumsum(np.r_[0.0, 0.375 * 0.2 * np.sin(yaw[:-1])])
+    tr = np.stack([t, x, y, np.zeros_like(t), yaw], 1)
+    out, valid = apply_dvl_outage(tr, 50.0, 30.0)
+    assert np.allclose(out, tr, atol=1e-9)
+    assert valid.sum() == len(t) - 1 - 150 and not valid[(t[1:] > 50.0) & (t[1:] <= 80.0)].any()
+    # the vehicle halves its speed inside the outage: the held velocity overshoots by v/2 * 30 s
+    sp = np.where((t[:-1] >= 50.0) & (t[:-1] < 80.0), 0.1875, 0.375)
+    st = straight(1.0, len(t))
+    st[:, 0] = t
+    st[:, 1] = np.r_[0.0, np.cumsum(sp * 0.2)]
+    out, _ = apply_dvl_outage(st, 50.0, 30.0)
+    assert out[-1, 1] - st[-1, 1] == pytest.approx(0.1875 * 30.0, rel=1e-6)
 
 
 def test_biased_increment_adds_only_the_injected_error():
