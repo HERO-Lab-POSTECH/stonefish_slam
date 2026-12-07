@@ -24,6 +24,7 @@
 # Env: SCENARIO_DIR (holds kaist_v2.7/ and lig_v2.7/) or KAIST_BAG + LIG_BAG (bag directories),
 #      WS_SETUP (default: <workspace>/install/setup.bash, found from this script's place),
 #      START_OFFSET, PLAY_SECONDS, RATE, RVIZ, RECORD,
+#      RECORD_STORAGE (sqlite3 | mcap, default sqlite3),
 #      EFFECTIVE_RANGE (m, 0 = full range), MAP_FUSION_2D (ema|max),
 #      MAPPING_POSE_SOURCE (slam|odom),
 #      OVERRIDE_CONFIG (comma-separated profiles),
@@ -57,15 +58,24 @@ PLAY_SECONDS="${PLAY_SECONDS:-650}"   # 59200 -> end (~525 s) + margin
 RATE="${RATE:-1.0}"
 RVIZ="${RVIZ:-false}"
 RECORD="${RECORD:-}"                  # non-empty = record results to this NEW bag dir
+RECORD_STORAGE="${RECORD_STORAGE:-sqlite3}"
 READY_TIMEOUT="${READY_TIMEOUT:-120}"
 SHARE="$(ros2 pkg prefix --share stonefish_slam)" || exit 1
 OVERRIDE_CONFIG="${OVERRIDE_CONFIG:-$SHARE/config/real_bag_overrides.yaml,$SHARE/config/v2_7_scenario_overrides.yaml}"
 ros2 pkg prefix nav_interfaces >/dev/null 2>&1 \
     || die "nav_interfaces is not in the sourced workspace — /lig_nav can be neither played nor read"
 
-if [ -n "$RECORD" ] && [ -e "$RECORD" ]; then
-    echo "[run] RECORD=$RECORD already exists — move it away or pick another name" >&2
-    exit 2
+if [ -n "$RECORD" ]; then
+    if [ -e "$RECORD" ]; then
+        echo "[run] RECORD=$RECORD already exists — move it away or pick another name" >&2
+        exit 2
+    fi
+    case "$RECORD_STORAGE" in
+        sqlite3) ;;
+        mcap) ros2 pkg prefix rosbag2_storage_mcap >/dev/null 2>&1 \
+                  || die "RECORD_STORAGE=mcap, but rosbag2_storage_mcap is not installed — use sqlite3" ;;
+        *) die "RECORD_STORAGE=$RECORD_STORAGE — sqlite3 or mcap" ;;
+    esac
 fi
 
 LOG_DIR="${LOG_DIR:-$(mktemp -d /tmp/run_v2_7.XXXXXX)}"
@@ -164,15 +174,21 @@ done
 group_alive "$ACC_PGID" || die "traj_2d_error_accumulator exited at start"
 
 if [ -n "$RECORD" ]; then
-    echo "[run] recording -> $RECORD"
-    start_group ros2 bag record -s mcap -o "$RECORD" \
+    echo "[run] recording ($RECORD_STORAGE) -> $RECORD"
+    start_group ros2 bag record -s "$RECORD_STORAGE" -o "$RECORD" \
         /stonefish_slam/slam/odom \
         /stonefish_slam/slam/pose \
         /stonefish_slam/mapping/map_2d_image \
         /stonefish_slam/mapping/map_3d_octomap \
         /vehicle_synced/dynamics/odometry \
         /lig_nav
-    sleep 3
+    RECORD_PGID=$LAST_PGID
+    for ((i = 0; ; i++)); do   # the recorder makes the bag directory once its storage is open
+        [ -d "$RECORD" ] && break
+        group_alive "$RECORD_PGID" || die "ros2 bag record exited at start"
+        ((i < 30)) || die "ros2 bag record has not created $RECORD after 15s"
+        sleep 0.5
+    done
 fi
 
 echo "[run] play LIG(--clock) + kaist sensors from offset $START_OFFSET (rate $RATE)"
@@ -208,4 +224,9 @@ for ((i = 0; i < 30; i++)); do sleep 0.5; done   # bash runs a trap only between
 node_died && die "a node of the launch died during the run — $LAUNCH_LOG"
 group_alive "$LAUNCH_PGID" || die "the launch exited during the run — $LAUNCH_LOG"
 group_alive "$ACC_PGID" || die "traj_2d_error_accumulator exited during the run"
+if [ -n "$RECORD" ]; then
+    stop_group "$RECORD_PGID"      # SIGINT first: the recorder writes metadata.yaml on the way out
+    [ -f "$RECORD/metadata.yaml" ] || die "$RECORD has no metadata.yaml — the recording was not closed"
+    echo "[run] recorded $RECORD"
+fi
 echo "[run] DONE"
