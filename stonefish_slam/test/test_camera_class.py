@@ -134,6 +134,22 @@ def test_projection_sigma_terms(load_module):
     assert s == pytest.approx(417.0 * np.hypot(0.01, np.radians(0.5)))
 
 
+def test_platt_calibration(load_module):
+    m = _mod(load_module)
+    maps = np.zeros((2, 1, 3))
+    maps[1] = [[0.0, 0.5, 0.9]]
+    maps[0] = 1.0 - maps[1]
+    near_identity = m.calibrate_class_map(maps, [1.0], [0.0])
+    np.testing.assert_allclose(near_identity, maps, atol=1e-4)
+    out = m.calibrate_class_map(maps, [0.5], [0.2])
+    z = 0.5 * np.log(0.9 / 0.1) + 0.2
+    assert out[1, 0, 2] == pytest.approx(1 / (1 + np.exp(-z)))
+    assert out[1, 0, 1] == pytest.approx(1 / (1 + np.exp(-0.2)))
+    np.testing.assert_allclose(out.sum(0), 1.0)
+    with pytest.raises(ValueError):
+        m.calibrate_class_map(maps, [1.0, 1.0], [0.0])
+
+
 def test_labels_follow_the_keyframe_convention(load_module):
     m = _mod(load_module)
     p = np.array([[0.9, 0.1], [0.3, 0.7]])

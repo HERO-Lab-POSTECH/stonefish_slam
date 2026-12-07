@@ -25,7 +25,8 @@ from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage, Image
 
-from stonefish_slam.core.camera_class import class_map_from_instances, encode_class_map
+from stonefish_slam.core.camera_class import (
+    calibrate_class_map, class_map_from_instances, encode_class_map)
 
 
 class CameraSemanticNode(Node):
@@ -43,6 +44,10 @@ class CameraSemanticNode(Node):
         d('device', '')                     # '' = ultralytics default (GPU if visible)
         d('min_score', 0.05)
         d('output_scale', 0.5)
+        # Platt calibration per class, fitted on a held-out split (fit_calibration.py).
+        # [1.0] / [0.0] = identity = raw scores.
+        d('calibration_a', [1.0])
+        d('calibration_b', [0.0])
         g = lambda k: self.get_parameter(k).value  # noqa: E731
         images, outs = list(g('image_topics')), list(g('class_map_topics'))
         if len(images) != len(outs):
@@ -57,6 +62,9 @@ class CameraSemanticNode(Node):
         self.min_score = float(g('min_score'))
         self.scale = float(g('output_scale'))
         self.compressed = bool(g('compressed'))
+        self.cal_a = [float(v) for v in g('calibration_a')]
+        self.cal_b = [float(v) for v in g('calibration_b')]
+        self.calibrate = any(v != 1.0 for v in self.cal_a) or any(v != 0.0 for v in self.cal_b)
         qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
                          reliability=ReliabilityPolicy.RELIABLE)
         msg_type = CompressedImage if self.compressed else Image
@@ -68,7 +76,8 @@ class CameraSemanticNode(Node):
             self.subs.append(self.create_subscription(
                 msg_type, src, lambda m, p=pub: self._on_image(m, p), qos))
         self.n_frames = 0
-        self.get_logger().info(f"camera_semantic: {images} -> {outs}, weights={g('weights')}")
+        self.get_logger().info(f"camera_semantic: {images} -> {outs}, weights={g('weights')}, "
+                               f"calibration a={self.cal_a} b={self.cal_b}")
 
     def _decode(self, msg) -> np.ndarray:
         if self.compressed:
@@ -92,7 +101,8 @@ class CameraSemanticNode(Node):
                 mask = np.zeros((h, w), np.uint8)
                 cv2.fillPoly(mask, [np.int32(np.round(poly * self.scale))], 1)
                 instances.append((int(cls), float(score), mask))
-        return class_map_from_instances(h, w, self.num_classes, instances)
+        maps = class_map_from_instances(h, w, self.num_classes, instances)
+        return calibrate_class_map(maps, self.cal_a, self.cal_b) if self.calibrate else maps
 
     def _on_image(self, msg, pub) -> None:
         maps = self.class_map(self._decode(msg))

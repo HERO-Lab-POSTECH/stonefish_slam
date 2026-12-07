@@ -245,6 +245,26 @@ def class_map_from_instances(height: int, width: int, n_classes: int, instances)
     return out / np.maximum(out.sum(0, keepdims=True), 1e-12)
 
 
+def calibrate_class_map(maps: np.ndarray, a, b) -> np.ndarray:
+    """Per-class Platt calibration of a class map: p'_c = sigmoid(a_c * logit(p_c) + b_c).
+
+    Detector scores are not calibrated probabilities; (a_c, b_c) are fitted on a
+    held-out split (tools/camera_class_offline/fit_calibration.py). Background is
+    rebuilt the way the noisy-OR builds it, prod_c (1 - p'_c), then each pixel is
+    normalised. Probabilities are clipped to [1e-4, 1 - 1e-4] before the logit.
+    """
+    a = np.atleast_1d(np.asarray(a, np.float64))
+    b = np.atleast_1d(np.asarray(b, np.float64))
+    if len(a) != maps.shape[0] - 1 or len(b) != maps.shape[0] - 1:
+        raise ValueError("one (a, b) pair per detector class")
+    p = np.clip(maps[1:], 1e-4, 1 - 1e-4)
+    z = a[:, None, None] * np.log(p / (1 - p)) + b[:, None, None]
+    out = np.empty_like(maps, dtype=np.float64)
+    out[1:] = 1.0 / (1.0 + np.exp(-z))
+    out[0] = np.prod(1.0 - out[1:], axis=0)
+    return out / out.sum(0, keepdims=True)
+
+
 def encode_class_map(maps: np.ndarray) -> bytes:
     """(C, h, w) probabilities -> `8UC<C>` bytes (round(p * 255))."""
     a = np.clip(np.rint(np.transpose(maps, (1, 2, 0)) * 255.0), 0, 255).astype(np.uint8)
