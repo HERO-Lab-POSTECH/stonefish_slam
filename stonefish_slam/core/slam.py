@@ -190,6 +190,7 @@ class SLAMNode(Node):
         self.declare_parameter('loop.confidence', 0.99)
         self.declare_parameter('loop.pcm_window', 10)
         self.declare_parameter('loop.cov_samples', 30)
+        self.declare_parameter('loop.dump_path', '')  # '' = off; LoopClosure.dump
 
         # Mapping parameters (slam.yaml: mapping section)
         self.declare_parameter('mapping_2d.map_2d_resolution', 0.2)
@@ -528,6 +529,7 @@ class SLAMNode(Node):
                 pcm_window=self.get_parameter('loop.pcm_window').value,
                 source_frames=self.localization.nssm_params.source_frames,
                 cov_samples=self.get_parameter('loop.cov_samples').value,
+                dump_path=self.get_parameter('loop.dump_path').value,
                 log=self.get_logger().info)
         self.get_logger().info(f"Loop closure method: "
                                f"{'probabilistic' if self.loop_closure else 'legacy'}")

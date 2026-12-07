@@ -129,6 +129,7 @@
                              # 0.99 = the PCM operating point (Mangelson et al., ICRA 2018)
       pcm_window: 10         # verified candidates kept for PCM — compute bound of the max-clique search
       cov_samples: 30        # multi-start ICP runs for the loop covariance (= nssm.cov_samples default)
+      dump_path: ''          # file to append keyframes + factors to, for scripts/loop_closure_offline.py
     pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
 
     # ==================== FFT localization (rotation/translation seed for ICP) ====================

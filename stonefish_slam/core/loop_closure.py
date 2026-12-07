@@ -212,11 +212,16 @@ class LoopClosure:
         source_frames: keyframes aggregated into each side's cloud.
         cov_samples: multi-start ICP runs for the sample covariance.
         log: callable for one-line instrumentation (the node passes get_logger().info).
+        dump_path: if set, every keyframe (stamp, odometry pose, points, altitude) and every
+            factor pushed to ISAM2 is appended to this file (pickle records), so the graph can
+            be rebuilt offline and loop-closure variants compared on identical input
+            (scripts/loop_closure_offline.py).
     """
 
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
                  min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
-                 cov_samples: int = 30, log: Optional[Callable[[str], None]] = None):
+                 cov_samples: int = 30, log: Optional[Callable[[str], None]] = None,
+                 dump_path: str = ''):
         self.fg = fg
         self.loc = localization
         self.half_fov = 0.5 * sonar['horizontal_fov']
@@ -234,6 +239,9 @@ class LoopClosure:
         self.pending = []     # keys whose footprint the vehicle has not left yet
         self.left = []        # keys it has left (eligible targets), ascending
         self.observed_upto = -1
+        self.dump_path = dump_path
+        self.dumped_keys = 0
+        self.dumped_factors = 0
         self.counters = {k: 0 for k in (
             'attempted', 'no_candidate', 'init_fail', 'icp_fail', 'gate_reject',
             'verified', 'inserted', 'pcm_runs', 'marginals_fallback', 'error')}
@@ -385,12 +393,45 @@ class LoopClosure:
         """
         try:
             return self._on_keyframe(attempt, altitude)
-        except (np.linalg.LinAlgError, ValueError, RuntimeError) as e:
+        except (np.linalg.LinAlgError, ValueError, RuntimeError, OSError) as e:
             self.counters['error'] += 1
             self.log(f"[LOOP] error {type(e).__name__}: {e}")
             return False
 
+    def dump(self, altitude) -> None:
+        """Append new keyframes and new ISAM2 factors to dump_path (no-op when unset)."""
+        if not self.dump_path:
+            return
+        import pickle
+        recs = []
+        kfs = self.fg.keyframes
+        for k in range(self.dumped_keys, len(kfs)):
+            kf = kfs[k]
+            dr = getattr(kf, 'dr_pose', kf.pose)
+            recs.append(('keyframe', k, _stamp(kf.time), (dr.x(), dr.y(), dr.theta()),
+                         (kf.pose.x(), kf.pose.y(), kf.pose.theta()),
+                         np.asarray(kf.points, np.float32), altitude))
+        self.dumped_keys = len(kfs)
+        factors = self.fg.isam.getFactorsUnsafe()
+        for n in range(self.dumped_factors, factors.size()):
+            f = factors.at(n)
+            if f is None or not hasattr(f, 'measured'):
+                continue
+            m = f.measured()
+            if not isinstance(m, gtsam.Pose2):  # landmark factors are not part of the dump
+                continue
+            keys = [gtsam.Symbol(k).index() for k in f.keys()]
+            nm = f.noiseModel()
+            robust = isinstance(nm, gtsam.noiseModel.Robust)
+            cov = None if robust else np.asarray(nm.covariance())
+            recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
+        self.dumped_factors = factors.size()
+        with open(self.dump_path, 'ab') as fh:
+            for r in recs:
+                pickle.dump(r, fh)
+
     def _on_keyframe(self, attempt: bool, altitude) -> bool:
+        self.dump(altitude)
         self.observe(altitude)
         if not attempt or not self.fg.keyframes:
             return False

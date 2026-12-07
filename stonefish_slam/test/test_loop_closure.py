@@ -278,3 +278,32 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
         for t_key, z in cons.constraints:
             e = truth[t_key].between(truth[s_key]).between(z)
             assert np.hypot(e.x(), e.y()) <= 0.5 and abs(e.theta()) <= np.radians(3)
+
+
+def test_dump_records_every_keyframe_and_pose_factor(lc, load_localization, tmp_path):
+    """The dump is what scripts/loop_closure_offline.py rebuilds the graph from."""
+    import pickle
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()[:6]
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.points = np.zeros((4, 2), np.float32)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    path = tmp_path / 'dump.pkl'
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, dump_path=str(path))
+    mod.dump(altitude=5.0)
+    mod.dump(altitude=5.0)  # nothing new: no duplicates
+    recs = []
+    with open(path, 'rb') as fh:
+        while True:
+            try:
+                recs.append(pickle.load(fh))
+            except EOFError:
+                break
+    kfs = [r for r in recs if r[0] == 'keyframe']
+    facs = [r for r in recs if r[0] == 'factor']
+    assert [r[1] for r in kfs] == list(range(6))
+    assert sorted(r[1] for r in facs) == ['BetweenFactorPose2'] * 5 + ['PriorFactorPose2']
+    between = [r for r in facs if r[1] == 'BetweenFactorPose2']
+    assert all(np.allclose(r[4], np.diag([0.05, 0.05, 0.005]) ** 2) for r in between)
