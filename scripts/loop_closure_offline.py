@@ -14,7 +14,10 @@ usage:
 
 OUT.npz: t (keyframe stamps), pose (final x, y, theta per keyframe), online_pose (pose the run
 had when the keyframe was dumped). No ground truth is read; score OUT.npz separately.
-Loop factors found in the dump (robust) are dropped — the point is to rerun loop closure.
+Loop factors of the dumped run (robust, keys not consecutive) are dropped — the point is to rerun
+loop closure. A robust sequential factor (ssm.icp_robust_c) is rebuilt with its Cauchy kernel; dumps
+written before the kernel was recorded kept no covariance for robust factors, so there every robust
+factor is dropped.
 """
 import argparse
 import pickle
@@ -89,11 +92,12 @@ def main():
     a = ap.parse_args()
 
     kfs, factors = load(a.dump)
-    by_key = {}
+    by_key, dropped = {}, 0
     for f in factors:
         _, kind, keys, meas, cov, robust = f
-        if robust:
-            continue  # loop factors of the dumped run
+        if robust and (cov is None or abs(keys[-1] - keys[0]) != 1):
+            dropped += 1  # loop factors of the dumped run
+            continue
         by_key.setdefault(max(keys), []).append(f)
 
     sig = lambda s: np.array([float(v) for v in s.split(',')])  # noqa: E731
@@ -124,8 +128,10 @@ def main():
         init = gtsam.Pose2(*pose) if not fg.keyframes else \
             fg.keyframes[-1].pose.compose(gtsam.Pose2(*kfs[k - 1][3]).between(gtsam.Pose2(*dr)))
         kf = _Keyframe(t, gtsam.Pose2(*dr), init, points)
-        for _, kind, keys, meas, cov, _ in by_key.get(key, []):
+        for _, kind, keys, meas, cov, robust in by_key.get(key, []):
             model = gtsam.noiseModel.Gaussian.Covariance(cov)
+            if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
+                model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
             if kind == 'PriorFactorPose2':
                 fg.graph.add(gtsam.PriorFactorPose2(X(keys[0]), gtsam.Pose2(*meas), model))
             elif a.base == 'dump':
@@ -144,7 +150,7 @@ def main():
                   for k in range(len(fg.keyframes))])
     np.savez(a.out, t=np.array([kfs[k][2] for k in sorted(kfs)]), pose=P, online_pose=np.array(online),
              counters=str(lc.counters if lc else {}))
-    print('keyframes', len(P), 'counters', lc.counters if lc else {})
+    print('keyframes', len(P), 'dropped_robust_factors', dropped, 'counters', lc.counters if lc else {})
 
 
 if __name__ == '__main__':

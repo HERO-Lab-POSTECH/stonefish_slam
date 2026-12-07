@@ -394,3 +394,16 @@ def test_dump_records_every_keyframe_and_pose_factor(lc, load_localization, tmp_
     assert sorted(r[1] for r in facs) == ['BetweenFactorPose2'] * 5 + ['PriorFactorPose2']
     between = [r for r in facs if r[1] == 'BetweenFactorPose2']
     assert all(np.allclose(r[4], np.diag([0.05, 0.05, 0.005]) ** 2) for r in between)
+
+
+def test_robust_parts_reads_back_the_base_covariance_and_cauchy_constant(lc):
+    """A fused run's sequential factors carry a Cauchy kernel (ssm.icp_robust_c); the python
+    wrapper exposes neither the base noise nor the constant, and the dump needs both so the
+    offline rebuild is the same graph."""
+    C = np.array([[0.04, 0.01, 0.0], [0.01, 0.09, 0.001], [0.0, 0.001, 0.0004]])
+    rob = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(2.3849),
+                                         gtsam.noiseModel.Gaussian.Covariance(C))
+    f = gtsam.BetweenFactorPose2(lc.X(3), lc.X(4), gtsam.Pose2(1.0, 0.5, 0.2), rob)
+    cov, c = lc.robust_parts(f)
+    assert np.allclose(cov, C, rtol=1e-6, atol=1e-10)
+    assert c == pytest.approx(2.3849, rel=1e-6)

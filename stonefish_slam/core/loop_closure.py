@@ -47,7 +47,7 @@ from typing import Callable, Optional
 
 import gtsam
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import brentq, minimize
 from scipy.spatial import cKDTree
 from scipy.stats import chi2
 
@@ -200,6 +200,28 @@ def mahalanobis2(e: np.ndarray, cov: np.ndarray) -> float:
         return float(e @ np.linalg.solve(cov, e))
     except np.linalg.LinAlgError:
         return float('inf')
+
+
+def robust_parts(factor):
+    """(base covariance, Cauchy constant) of a robust BetweenFactorPose2.
+
+    The python wrapper exposes neither, so both are read back through the factor itself:
+    linearised at its own measurement the Cauchy weight is 1 and the information block of the
+    second key is the base information; at a one-sigma offset error() = c^2/2 log(1 + e^2/c^2)
+    is solved for c. Cauchy is the only kernel the SLAM node puts on pose factors.
+    """
+    k0, k1 = factor.keys()
+    m = factor.measured()
+    v = gtsam.Values()
+    v.insert(k0, gtsam.Pose2())
+    v.insert(k1, m)
+    cov = np.linalg.inv(np.asarray(factor.linearize(v).information())[3:6, 3:6])
+    cov = 0.5 * (cov + cov.T)
+    v.update(k1, m.compose(gtsam.Pose2.Expmap(np.sqrt(np.diag(cov)))))
+    e = np.asarray(factor.unwhitenedError(v))
+    e2, err = float(e @ np.linalg.solve(cov, e)), float(factor.error(v))
+    c = brentq(lambda c: 0.5 * c * c * np.log1p(e2 / (c * c)) - err, 1e-3, 1e3)
+    return cov, float(c)
 
 
 def _stamp(t) -> float:
@@ -523,8 +545,10 @@ class LoopClosure:
                 continue
             keys = [gtsam.Symbol(k).index() for k in f.keys()]
             nm = f.noiseModel()
-            robust = isinstance(nm, gtsam.noiseModel.Robust)
-            cov = None if robust else np.asarray(nm.covariance())
+            if isinstance(nm, gtsam.noiseModel.Robust):
+                cov, robust = robust_parts(f)
+            else:
+                cov, robust = np.asarray(nm.covariance()), False
             recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
         self.dumped_factors = factors.size()
         with open(self.dump_path, 'ab') as fh:
