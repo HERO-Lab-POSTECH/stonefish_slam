@@ -21,12 +21,19 @@
 #     (slam.launch.py evaluate:=true would look for /bluerov2/odometry)
 # Needs nav_interfaces (stonefish_sim repo) built in the sourced workspace.
 #
-# Env: SCENARIO_DIR (holds kaist_v2.7/ and lig_v2.7/) or KAIST_BAG + LIG_BAG,
+# Env: SCENARIO_DIR (holds kaist_v2.7/ and lig_v2.7/) or KAIST_BAG + LIG_BAG (bag directories),
 #      WS_SETUP (default: <workspace>/install/setup.bash, found from this script's place),
 #      START_OFFSET, PLAY_SECONDS, RATE, RVIZ, RECORD,
 #      EFFECTIVE_RANGE (m, 0 = full range), MAP_FUSION_2D (ema|max),
-#      MAPPING_POSE_SOURCE (slam|odom), OVERRIDE_CONFIG (comma-separated profiles)
+#      MAPPING_POSE_SOURCE (slam|odom),
+#      OVERRIDE_CONFIG (comma-separated profiles),
+#      LOG_DIR (launch.log goes here; default a new /tmp/run_v2_7.* dir),
+#      READY_TIMEOUT (s to wait for the SLAM node, default 120),
+#      STOP_TIMEOUT (s to wait after SIGINT before SIGTERM, default 20)
+# Exit status 0 = the window was played and every node was still up at its end.
 set -o pipefail
+
+die() { echo "[run] $*" >&2; exit 1; }
 
 WS_SETUP="${WS_SETUP:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/install/setup.bash}"
 KAIST_BAG="${KAIST_BAG:-${SCENARIO_DIR:+$SCENARIO_DIR/kaist_v2.7}}"
@@ -36,6 +43,12 @@ if [ -z "$KAIST_BAG" ] || [ -z "$LIG_BAG" ]; then
     echo "   or: KAIST_BAG=<kaist_v2.7 bag> LIG_BAG=<lig_v2.7 bag> $0" >&2
     exit 2
 fi
+# Check the inputs before anything starts: a wrong path must not cost a node start-up.
+for bag in "$KAIST_BAG" "$LIG_BAG"; do
+    [ -f "$bag/metadata.yaml" ] \
+        || { echo "[run] $bag is not a rosbag2 bag directory (no metadata.yaml)" >&2; exit 2; }
+done
+[ -f "$WS_SETUP" ] || { echo "[run] WS_SETUP=$WS_SETUP not found" >&2; exit 2; }
 source /opt/ros/humble/setup.bash
 source "$WS_SETUP"
 
@@ -44,13 +57,21 @@ PLAY_SECONDS="${PLAY_SECONDS:-650}"   # 59200 -> end (~525 s) + margin
 RATE="${RATE:-1.0}"
 RVIZ="${RVIZ:-false}"
 RECORD="${RECORD:-}"                  # non-empty = record results to this NEW bag dir
+READY_TIMEOUT="${READY_TIMEOUT:-120}"
 SHARE="$(ros2 pkg prefix --share stonefish_slam)" || exit 1
 OVERRIDE_CONFIG="${OVERRIDE_CONFIG:-$SHARE/config/real_bag_overrides.yaml,$SHARE/config/v2_7_scenario_overrides.yaml}"
+ros2 pkg prefix nav_interfaces >/dev/null 2>&1 \
+    || die "nav_interfaces is not in the sourced workspace — /lig_nav can be neither played nor read"
 
 if [ -n "$RECORD" ] && [ -e "$RECORD" ]; then
     echo "[run] RECORD=$RECORD already exists — move it away or pick another name" >&2
     exit 2
 fi
+
+LOG_DIR="${LOG_DIR:-$(mktemp -d /tmp/run_v2_7.XXXXXX)}"
+mkdir -p "$LOG_DIR" || die "cannot create LOG_DIR=$LOG_DIR"
+export LAUNCH_LOG="$LOG_DIR/launch.log"
+: > "$LAUNCH_LOG" || die "cannot write $LAUNCH_LOG"   # an old log must not answer the readiness check
 
 # Every background job runs in its own session / process group (setsid) and is
 # stopped as a group: SIGINT (what `ros2 launch` and `ros2 bag` shut down cleanly
@@ -104,8 +125,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "[run] stonefish_slam — sim time, rviz=$RVIZ"
-start_group ros2 launch stonefish_slam slam.launch.py \
+# `ros2 launch` keeps running when one of its nodes dies; it says so in the log.
+node_died() { grep -q ': process has died' "$LAUNCH_LOG"; }
+
+echo "[run] stonefish_slam — sim time, rviz=$RVIZ, log $LAUNCH_LOG"
+# tee ignores SIGINT so that it keeps copying launch's shutdown output until EOF.
+start_group bash -c 'ros2 launch "$@" 2>&1 | (trap "" INT; exec tee "$LAUNCH_LOG")' launch \
+    stonefish_slam slam.launch.py \
     vehicle_name:=bluerov2 \
     mode:=slam \
     use_sim_time:=true \
@@ -118,13 +144,24 @@ start_group ros2 launch stonefish_slam slam.launch.py \
     map_fusion_2d:="${MAP_FUSION_2D:-ema}" \
     mapping_pose_source:="${MAPPING_POSE_SOURCE:-slam}" \
     evaluate:=false
+LAUNCH_PGID=$LAST_PGID
 start_group ros2 run stonefish_slam traj_2d_error_accumulator --ros-args \
     -p use_sim_time:=true \
     -p ground_truth_topic:=/vehicle_synced/dynamics/odometry \
     -p align_first_pose:=true \
     -p queue_size:=2000   # 20 s of 100 Hz GT: the SLAM pose of a frame comes out seconds later
+ACC_PGID=$LAST_PGID
 
-echo "[run] waiting 12s for the node to come up..."; sleep 12
+echo "[run] waiting up to ${READY_TIMEOUT}s for the SLAM node..."
+for ((i = 0; ; i++)); do
+    grep -q 'SLAM node is initialized' "$LAUNCH_LOG" && break
+    if node_died || ! group_alive "$LAUNCH_PGID"; then
+        die "the launch failed before the SLAM node came up — $LAUNCH_LOG"
+    fi
+    ((i < READY_TIMEOUT * 2)) || die "the SLAM node is not up after ${READY_TIMEOUT}s — $LAUNCH_LOG"
+    sleep 0.5
+done
+group_alive "$ACC_PGID" || die "traj_2d_error_accumulator exited at start"
 
 if [ -n "$RECORD" ]; then
     echo "[run] recording -> $RECORD"
@@ -143,11 +180,32 @@ echo "[run] play LIG(--clock) + kaist sensors from offset $START_OFFSET (rate $R
 # 별도 프로세스 그룹에서) SIGTTIN 으로 정지(T state)되는 것을 막는다.
 start_group ros2 bag play "$LIG_BAG" --storage sqlite3 --disable-keyboard-controls \
     --start-offset "$START_OFFSET" --rate "$RATE" --clock 100
+LIG_PID=$LAST_PGID
 start_group timeout --foreground "$PLAY_SECONDS" \
     ros2 bag play "$KAIST_BAG" --storage sqlite3 --disable-keyboard-controls \
     --start-offset "$START_OFFSET" --rate "$RATE"
-wait "$LAST_PGID"
+KAIST_PID=$LAST_PGID
+
+# Wait for the kaist player; the LIG player (the /clock source) must not fail meanwhile.
+waiting=("$LIG_PID" "$KAIST_PID")
+while :; do
+    wait -n -p who "${waiting[@]}"; rc=$?
+    if [ "$who" = "$LIG_PID" ]; then
+        [ "$rc" -eq 0 ] || die "the LIG player failed (rc $rc)"
+        waiting=("$KAIST_PID")
+        continue
+    fi
+    case $rc in
+        0) ;;        # the bag ended
+        124) ;;      # PLAY_SECONDS reached (timeout)
+        *) die "the kaist player failed (rc $rc)" ;;
+    esac
+    break
+done
 
 echo "[run] draining 15s"
 for ((i = 0; i < 30; i++)); do sleep 0.5; done   # bash runs a trap only between commands
+node_died && die "a node of the launch died during the run — $LAUNCH_LOG"
+group_alive "$LAUNCH_PGID" || die "the launch exited during the run — $LAUNCH_LOG"
+group_alive "$ACC_PGID" || die "traj_2d_error_accumulator exited during the run"
 echo "[run] DONE"
