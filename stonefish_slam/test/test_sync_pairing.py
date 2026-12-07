@@ -1,4 +1,10 @@
-"""sonar + odom pairing: the synchronizer settings the v2.7 profile ships with.
+"""sonar + odom pairing: the synchronizer settings, and what replaced it for LIGnav.
+
+`odom_type: lignav` no longer goes through the synchronizer: core/lignav.py
+SonarNavPairer interpolates the navigation at the sonar stamp (test_lignav.py), and
+the two parameters below keep a meaning there (widest sample spacing, frames held).
+The synchronizer is still what `odom_type: odometry` uses, and what this file
+drives: the rest of this docstring is about it.
 
 `message_filters.ApproximateTimeSynchronizer` (Python, Humble) pairs greedily on
 every arrival: the new message takes the closest stamp still queued on the other
@@ -126,3 +132,19 @@ def test_odometry_history_holds_a_full_sync_queue():
     sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     assert "odom_qos_profile" in ast.dump(sub.value)
+
+
+def test_lignav_pairs_by_interpolation_not_by_the_synchronizer():
+    """The LIGnav branch builds a SonarNavPairer from the two parameters and feeds it from both streams."""
+    tree = _slam_tree()
+    func = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == "_init_subscribers_and_publishers")
+    gate = next(n for n in ast.walk(func) if isinstance(n, ast.If)
+                and "odom_type" in ast.dump(n.test) and "lignav" in ast.dump(n.test)
+                and any("SonarNavPairer" in ast.dump(b) for b in n.body))
+    body = ast.dump(ast.Module(body=gate.body, type_ignores=[]))
+    for needle in ("SonarNavPairer", "feature_odom_sync_max_delay", "sync_queue_size",
+                   "_lignav_sonar_callback", "_lignav_nav_callback"):
+        assert needle in body, f"{needle} is not wired in the LIGnav branch"
+    assert "ApproximateTimeSynchronizer" not in body
+    assert "ApproximateTimeSynchronizer" in ast.dump(ast.Module(body=gate.orelse, type_ignores=[]))

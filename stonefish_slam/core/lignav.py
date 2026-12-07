@@ -1,25 +1,40 @@
 """nav_interfaces/LIGnav → pose (the /lig_nav input of the v2.7 scenario).
 
-LIGnav is dead reckoning in a **local frame** whose origin is wherever the
-navigator started. By default SLAM uses it in that frame as is: no ground truth
-anywhere in the estimation path, which is the only mode that carries over to
-tank and sea runs. Evaluation then aligns the first pose (scripts/
+LIGnav is dead reckoning, and its frame is **not** a local frame whose origin is
+where the navigator started: on the v2.7 bags its axes are world_ned's (yaw offset
+to ground truth 0.04–0.07 deg) and its position is world_ned plus the drift the
+dead reckoning has accumulated. A run that starts at bag time 59200 needs a
+first-pose shift of (+4.63, -0.67) m to land on ground truth, and over the earlier
+520 s replay the raw /lig_nav was 6.93 m from ground truth (ATE rmse, yaw 0.04 deg)
+against 0.53 m once the first pose is aligned (review-port.md #3,
+replays/2026-12-07_v27/metrics.json). So by default SLAM uses it as it comes:
+no ground truth anywhere in the estimation path, which is the only mode that
+carries over to tank and sea runs. Evaluation aligns the first pose (scripts/
 run_v2_7_scenario.sh runs traj_2d_error_accumulator with align_first_pose).
 
 `LIGnavAnchor` is the **privileged, opt-in** alternative from 김민종's colcon_ws2
-(08-26~27 work, received 2026-12-07): pin the local frame to world_ned with a
+(08-26~27 work, received 2026-12-07): pin the /lig_nav frame to world_ned with a
 fixed transform T0 = W(t0) · L(t0)⁻¹ taken from ground truth, after which
-world = T0 · L(t). Relative motion is preserved exactly — only the frame moves.
-It exists for evaluation and multi-institution integration, never for runs
-that would not have ground truth. Ground truth is buffered and **interpolated at
-the LIGnav stamp** t0 rather than taking whichever ground-truth message arrived
-last, which can be seconds off when two bags are played side by side.
+world = T0 · L(t). Relative motion is preserved exactly. What that really does is
+**erase the dead-reckoning drift accumulated up to t0 with ground truth** — the
+5–7 m above, for a run that starts mid-mission — which is a privilege no tank or
+sea run has. It exists for evaluation and multi-institution integration only.
+Ground truth is buffered and **interpolated at the LIGnav stamp** t0 rather than
+taking whichever ground-truth message arrived last, which can be seconds off when
+two bags are played side by side.
+
+`SonarNavPairer` gives every sonar frame the navigation pose **at the sonar's own
+stamp**, interpolated between the two LIGnav samples around it (translation
+linear, rotation slerp) — the same interpolation the anchor uses for ground
+truth. The greedy ApproximateTimeSynchronizer it replaces for LIGnav paired at
+the slop edge, so the dead reckoning of every keyframe was 40–50 ms old.
 
 Pure gtsam + numpy, testable without rclpy (test/test_lignav.py); the ROS
 message assembly is in `core/slam.py`.
 """
+from bisect import bisect_left
 from collections import deque
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import gtsam
 import numpy as np
@@ -48,14 +63,14 @@ def euler_to_quaternion(roll: float, pitch: float, yaw: float) -> Tuple[float, f
 
 
 def lignav_local_pose3(msg) -> gtsam.Pose3:
-    """Position and attitude of a LIGnav message as a local-frame Pose3.
+    """Position and attitude of a LIGnav message as a Pose3 (the LIGnav frame).
 
     Args:
         msg: ``nav_interfaces/LIGnav`` — reads ``position.{x,y,z}`` and
             ``attitude.{roll,pitch,yaw}`` (rad).
 
     Returns:
-        gtsam.Pose3: the pose in the LIGnav local frame.
+        gtsam.Pose3: the pose in the LIGnav frame.
     """
     w, x, y, z = euler_to_quaternion(float(msg.attitude.roll),
                                      float(msg.attitude.pitch),
@@ -72,8 +87,140 @@ def _pose_gap(a: gtsam.Pose3, b: gtsam.Pose3) -> Tuple[float, float]:
             float(np.degrees(np.linalg.norm(gtsam.Rot3.Logmap(d.rotation())))))
 
 
+class PoseBuffer(object):
+    """Pose3 history keyed by stamp, interpolated at any stamp it brackets.
+
+    Translation is interpolated linearly, rotation by slerp, between the two
+    samples around the stamp. Each sample can carry a payload (the message it
+    came from). Samples older than `buffer_s` before the newest are dropped.
+    """
+
+    def __init__(self, buffer_s: float = 30.0):
+        self._items = []                      # (stamp_ns, Pose3, payload), increasing stamps
+        self._buffer_ns = int(buffer_s * 1e9)
+
+    def add(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> bool:
+        """Append one sample. Out-of-order (or repeated) stamps are ignored.
+
+        Returns:
+            bool: whether the sample was kept.
+        """
+        if self._items and stamp_ns <= self._items[-1][0]:
+            return False
+        self._items.append((stamp_ns, pose3, payload))
+        drop = 0
+        while self._items[drop][0] < stamp_ns - self._buffer_ns:
+            drop += 1
+        if drop:
+            del self._items[:drop]
+        return True
+
+    def span(self) -> Optional[Tuple[int, int]]:
+        """(oldest, newest) stamp in ns, or None while empty."""
+        return (self._items[0][0], self._items[-1][0]) if self._items else None
+
+    def newest(self):
+        """The newest ``(stamp_ns, pose3, payload)`` sample (the buffer must not be empty)."""
+        return self._items[-1]
+
+    def at(self, stamp_ns: int):
+        """The pose interpolated at `stamp_ns`.
+
+        Returns:
+            ``(pose3, before, after, alpha)`` — `before` / `after` are the
+            bracketing ``(stamp_ns, pose3, payload)`` samples, ``alpha`` the
+            fraction of the way from `before` to `after` — or None when the stamp
+            is not between two buffered samples.
+        """
+        if len(self._items) < 2 or not self._items[0][0] <= stamp_ns <= self._items[-1][0]:
+            return None
+        i = min(max(bisect_left(self._items, stamp_ns, key=lambda s: s[0]), 1), len(self._items) - 1)
+        before, after = self._items[i - 1], self._items[i]
+        alpha = (stamp_ns - before[0]) / (after[0] - before[0])
+        trans = ((1.0 - alpha) * np.asarray(before[1].translation())
+                 + alpha * np.asarray(after[1].translation()))
+        pose = gtsam.Pose3(before[1].rotation().slerp(alpha, after[1].rotation()), gtsam.Point3(*trans))
+        return pose, before, after, alpha
+
+
+class SonarNavPairer(object):
+    """Gives each sonar frame the navigation pose at the sonar's own stamp.
+
+    The sonar and navigation streams come from two players (or two sensors), so
+    either can lead the other. Navigation samples are buffered; a sonar frame
+    waits until a navigation sample at or after its stamp has arrived, then is
+    emitted with the pose interpolated at its stamp. Frames are emitted in
+    arrival order.
+
+    A frame is dropped, and counted in `stats`, when its stamp is older than the
+    oldest buffered sample (`dropped_old`), when the two samples around it are
+    more than `max_gap_s` apart — a navigation dropout, interpolating across it
+    would invent a path (`dropped_gap`) — or when more than `max_pending` frames
+    wait for navigation (`dropped_overflow`, the oldest goes).
+    """
+
+    def __init__(self, emit: Callable, max_gap_s: float, max_pending: int, buffer_s: float = 30.0):
+        """
+        Args:
+            emit: ``emit(sonar_msg, pose3, nearest_payload)`` — the pose at the
+                sonar stamp and the payload of the nearer navigation sample.
+            max_gap_s (float): widest allowed spacing of the two samples around a frame
+            max_pending (int): most frames held while waiting for navigation
+            buffer_s (float): navigation history kept
+        """
+        self._emit = emit
+        self._max_gap_ns = int(max_gap_s * 1e9)
+        self._max_pending = max_pending
+        self._poses = PoseBuffer(buffer_s)
+        self._pending = deque()               # (stamp_ns, sonar_msg)
+        self.stats = {'emitted': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
+                      'gap_max_s': 0.0, 'nearest_abs_sum_s': 0.0, 'nearest_abs_max_s': 0.0}
+
+    @property
+    def pending(self) -> int:
+        """Sonar frames waiting for a navigation sample after their stamp."""
+        return len(self._pending)
+
+    def add_nav(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> None:
+        """One navigation sample; emits every waiting frame it completes."""
+        if self._poses.add(stamp_ns, pose3, payload):
+            self._flush()
+
+    def add_sonar(self, stamp_ns: int, sonar_msg) -> None:
+        """One sonar frame; emitted now if navigation already reaches its stamp."""
+        self._pending.append((stamp_ns, sonar_msg))
+        while len(self._pending) > self._max_pending:
+            self._pending.popleft()
+            self.stats['dropped_overflow'] += 1
+        self._flush()
+
+    def _flush(self) -> None:
+        span = self._poses.span()
+        while self._pending and span is not None:
+            stamp_ns, sonar_msg = self._pending[0]
+            if stamp_ns > span[1]:
+                return                         # navigation has not reached this frame yet
+            self._pending.popleft()
+            found = self._poses.at(stamp_ns) if stamp_ns >= span[0] else None
+            if found is None:
+                self.stats['dropped_old'] += 1
+                continue
+            pose, before, after, alpha = found
+            gap_ns = after[0] - before[0]
+            if gap_ns > self._max_gap_ns:
+                self.stats['dropped_gap'] += 1
+                continue
+            s = self.stats
+            nearest = min(stamp_ns - before[0], after[0] - stamp_ns) * 1e-9
+            s['emitted'] += 1
+            s['gap_max_s'] = max(s['gap_max_s'], gap_ns * 1e-9)
+            s['nearest_abs_sum_s'] += nearest
+            s['nearest_abs_max_s'] = max(s['nearest_abs_max_s'], nearest)
+            self._emit(sonar_msg, pose, (before if alpha <= 0.5 else after)[2])
+
+
 class LIGnavAnchor(object):
-    """PRIVILEGED: world_ned ← LIGnav local frame, fixed once from ground truth.
+    """PRIVILEGED: world_ned ← LIGnav frame, fixed once from ground truth.
 
     Evaluation and multi-institution integration only — see the module docstring.
     Ground truth is kept for `buffer_s` seconds of stamps; the transform is fixed
@@ -82,9 +229,8 @@ class LIGnavAnchor(object):
     """
 
     def __init__(self, buffer_s: float = 30.0):
-        self._gt = deque()                    # (stamp_ns, gtsam.Pose3), increasing stamps
-        self._buffer_ns = int(buffer_s * 1e9)
-        self.T0 = None                        # gtsam.Pose3, world_ned <- LIGnav local frame
+        self._gt = PoseBuffer(buffer_s)       # ground-truth poses, world_ned
+        self.T0 = None                        # gtsam.Pose3, world_ned <- LIGnav frame
         self.residual = None                  # dict, set when T0 is fixed (see ground_truth_at)
 
     def add_ground_truth(self, stamp_ns: int, pose3: gtsam.Pose3) -> None:
@@ -94,11 +240,7 @@ class LIGnavAnchor(object):
             stamp_ns (int): header stamp, ns
             pose3 (gtsam.Pose3): ground-truth pose
         """
-        if self._gt and stamp_ns <= self._gt[-1][0]:
-            return
-        self._gt.append((stamp_ns, pose3))
-        while self._gt[0][0] < stamp_ns - self._buffer_ns:
-            self._gt.popleft()
+        self._gt.add(stamp_ns, pose3)
 
     def ground_truth_at(self, stamp_ns: int):
         """Ground truth interpolated at `stamp_ns`, with how far that is from the samples.
@@ -117,28 +259,24 @@ class LIGnavAnchor(object):
             (``nearest_*``) and the newest buffered sample (``latest_*`` — what
             anchoring on the last-received ground truth would have used).
         """
-        if len(self._gt) < 2 or not self._gt[0][0] <= stamp_ns <= self._gt[-1][0]:
+        found = self._gt.at(stamp_ns)
+        if found is None:
             return None
-        for (t0, p0), (t1, p1) in zip(self._gt, list(self._gt)[1:]):
-            if t0 <= stamp_ns <= t1:
-                break
-        alpha = (stamp_ns - t0) / (t1 - t0)
-        trans = (1.0 - alpha) * np.asarray(p0.translation()) + alpha * np.asarray(p1.translation())
-        pose = gtsam.Pose3(p0.rotation().slerp(alpha, p1.rotation()), gtsam.Point3(*trans))
-        nearest = p0 if alpha <= 0.5 else p1
+        pose, before, after, alpha = found
+        nearest = before[1] if alpha <= 0.5 else after[1]
         n_trans, n_rot = _pose_gap(pose, nearest)
-        l_trans, l_rot = _pose_gap(pose, self._gt[-1][1])
+        l_trans, l_rot = _pose_gap(pose, self._gt.newest()[1])
         return pose, {
-            'dt_prev_s': (stamp_ns - t0) * 1e-9, 'dt_next_s': (t1 - stamp_ns) * 1e-9,
+            'dt_prev_s': (stamp_ns - before[0]) * 1e-9, 'dt_next_s': (after[0] - stamp_ns) * 1e-9,
             'nearest_trans_m': n_trans, 'nearest_rot_deg': n_rot,
             'latest_trans_m': l_trans, 'latest_rot_deg': l_rot,
         }
 
     def to_world(self, local: gtsam.Pose3, stamp_ns: int) -> Optional[gtsam.Pose3]:
-        """Map a local-frame pose to world_ned, fixing the anchor on first use.
+        """Map a LIGnav-frame pose to world_ned, fixing the anchor on first use.
 
         Args:
-            local (gtsam.Pose3): pose in the LIGnav local frame
+            local (gtsam.Pose3): pose in the LIGnav frame
             stamp_ns (int): its stamp, ns
 
         Returns:

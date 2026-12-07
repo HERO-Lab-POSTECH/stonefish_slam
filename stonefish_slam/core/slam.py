@@ -21,7 +21,7 @@ from stonefish_slam.utils.io import CodeTimer
 from stonefish_slam.utils.conversions import X, g2n, g2r, n2g, n2r, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_constraints
 from stonefish_slam.core.factor_graph import FactorGraph
-from stonefish_slam.core.lignav import LIGnavAnchor, lignav_local_pose3
+from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
@@ -90,10 +90,12 @@ class SLAMNode(Node):
         self.declare_parameter('sonar_compressed', False)  # True: subscribe CompressedImage
         # Message type on odom_topic. 'odometry' = nav_msgs/Odometry (simulator,
         # girona500 real bag); 'lignav' = nav_interfaces/LIGnav (/lig_nav of the
-        # v2.7 scenario: dead reckoning in its own local frame — core/lignav.py).
+        # v2.7 scenario: dead reckoning in world_ned's axes with the drift it has
+        # accumulated, not a frame that starts at the origin — core/lignav.py).
         self.declare_parameter('odom_type', 'odometry')
-        # PRIVILEGED, opt-in: pin the LIGnav local frame to world_ned with ground
-        # truth interpolated at the LIGnav stamp. Evaluation and multi-institution
+        # PRIVILEGED, opt-in: erase the drift /lig_nav has accumulated by the first
+        # frame (5-7 m on the v2.7 bags) by pinning it to ground truth interpolated
+        # at the LIGnav stamp. Evaluation and multi-institution
         # integration only — tank and sea runs have no ground truth, so nothing in
         # the estimation path may need it. '' = off: /lig_nav stays in its own
         # frame and no frame waits for ground truth.
@@ -341,6 +343,9 @@ class SLAMNode(Node):
         # sonar − odom header-stamp offset of every synchronized pair (s). Its own
         # `[INSTR] sync` line: the counters line format is the A/B baseline.
         self.sync_stats = {'pairs': 0, 'abs_sum': 0.0, 'abs_max': 0.0, 'last': 0.0}
+        # odom_type 'lignav' pairs by interpolating the navigation at the sonar stamp
+        # (core/lignav.py SonarNavPairer) instead of the synchronizer. None otherwise.
+        self.lignav_pairer = None
 
         # Mapping initialization (configured in init_node)
         self.mapper = None
@@ -768,7 +773,7 @@ class SLAMNode(Node):
             else:
                 self.lignav_anchor = None
                 self.get_logger().info(
-                    f"odom_type=lignav: {odom_topic} used in its own local frame "
+                    f"odom_type=lignav: {odom_topic} used as it is, drift included "
                     f"(no ground truth in the estimation path)")
         else:
             raise ValueError(f"Invalid odom_type: {self.odom_type!r} (odometry | lignav)")
@@ -797,18 +802,36 @@ class SLAMNode(Node):
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
         self.get_logger().info(f"Subscribing to altitude topic: {altitude_topic}")
 
-        # Define sync policy: sonar image + odometry (2-way synchronization)
-        self.time_sync = ApproximateTimeSynchronizer(
-            [self.sonar_sub, self.odom_sub],
-            self.sync_queue_size,
-            self.feature_odom_sync_max_delay
-        )
-        self.time_sync.registerCallback(self.slam_callback_integrated)
-        self.get_logger().info("Using 2-way synchronizer (sonar + odom) with integrated feature extraction")
+        if self.odom_type == 'lignav':
+            # LIGnav is 100 Hz dead reckoning, so the pose AT the sonar stamp can be
+            # had by interpolation. The greedy synchronizer pairs with the first
+            # message inside the slop instead — at its edge when the sonar arrives
+            # first — which made the dead reckoning of every keyframe 40-50 ms old.
+            # Here `sync_max_delay` is the widest spacing of the two LIGnav samples
+            # around a frame (a dropout is not interpolated across) and
+            # `sync_queue_size` the most sonar frames held while the navigation
+            # stream is behind. Subscriber callbacks run in registration order.
+            self.lignav_pairer = SonarNavPairer(
+                self._lignav_paired, self.feature_odom_sync_max_delay, self.sync_queue_size)
+            self.sonar_sub.registerCallback(self._lignav_sonar_callback)
+            self.odom_sub.registerCallback(self._lignav_nav_callback)
+            self.get_logger().info(
+                "odom_type=lignav: sonar frames get the LIGnav pose interpolated at their own "
+                f"stamp (max sample spacing {self.feature_odom_sync_max_delay}, "
+                f"max {self.sync_queue_size} frames waiting)")
+        else:
+            # Define sync policy: sonar image + odometry (2-way synchronization)
+            self.time_sync = ApproximateTimeSynchronizer(
+                [self.sonar_sub, self.odom_sub],
+                self.sync_queue_size,
+                self.feature_odom_sync_max_delay
+            )
+            self.time_sync.registerCallback(self.slam_callback_integrated)
+            self.get_logger().info("Using 2-way synchronizer (sonar + odom) with integrated feature extraction")
 
-        self.get_logger().info(
-            f"Created time synchronizer with max delay: {self.feature_odom_sync_max_delay}, "
-            f"queue size: {self.sync_queue_size}")
+            self.get_logger().info(
+                f"Created time synchronizer with max delay: {self.feature_odom_sync_max_delay}, "
+                f"queue size: {self.sync_queue_size}")
 
         # pose publisher
         self.pose_pub = self.create_publisher(
@@ -1326,38 +1349,67 @@ class SLAMNode(Node):
         """
         s = self.sync_stats
         mean = s['abs_sum'] / s['pairs'] if s['pairs'] else float('nan')
+        extra = ""
+        if self.lignav_pairer is not None:
+            # dt is 0 by construction (the pose is at the sonar stamp). What is left:
+            # the distance to the nearest LIGnav sample and the sample spacing.
+            p = self.lignav_pairer
+            st = p.stats
+            near_mean = st['nearest_abs_sum_s'] / st['emitted'] if st['emitted'] else float('nan')
+            extra = (f" interp=1 nearest_mean={near_mean:.4f} nearest_max={st['nearest_abs_max_s']:.4f} "
+                     f"gap_max={st['gap_max_s']:.4f} pending={p.pending} "
+                     f"dropped_old={st['dropped_old']} dropped_gap={st['dropped_gap']} "
+                     f"dropped_overflow={st['dropped_overflow']}")
         self.get_logger().info(
             f"[INSTR] sync dt={s['last']:+.4f} abs_mean={mean:.4f} abs_max={s['abs_max']:.4f} "
-            f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} queue={self.sync_queue_size}")
+            f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} queue={self.sync_queue_size}"
+            + extra)
 
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
         """Buffers ground truth (world_ned) for the privileged LIGnav anchor."""
         self.lignav_anchor.add_ground_truth(_stamp_to_ns(msg.header.stamp), r2g(msg.pose.pose))
 
-    def _lignav_to_world_odom(self, msg):
-        """LIGnav (local-frame dead reckoning) -> Odometry.
+    def _lignav_sonar_callback(self, sonar_msg) -> None:
+        """Sonar frame -> the LIGnav pairer (waits there until navigation reaches its stamp)."""
+        self.lignav_pairer.add_sonar(_stamp_to_ns(sonar_msg.header.stamp), sonar_msg)
+
+    def _lignav_nav_callback(self, msg) -> None:
+        """LIGnav sample -> the pairer, which emits every sonar frame it completes."""
+        self.lignav_pairer.add_nav(_stamp_to_ns(msg.header.stamp), lignav_local_pose3(msg), msg)
+
+    def _lignav_paired(self, sonar_msg, local, nav_msg) -> None:
+        """A sonar frame with the LIGnav pose at its own stamp -> the SLAM callback."""
+        odom_msg = self._lignav_to_world_odom(local, sonar_msg.header.stamp, nav_msg)
+        if odom_msg is not None:
+            self.slam_callback_integrated(sonar_msg, odom_msg)
+
+    def _lignav_to_world_odom(self, local, stamp, nav_msg):
+        """LIGnav pose (dead reckoning) -> Odometry.
 
         Without `lignav_gt_anchor_topic` (default) the pose stays in the LIGnav
-        local frame and every frame is used. With it (privileged), the anchor
+        frame as it is and every frame is used. With it (privileged), the anchor
         T0 = W(t0) * L(t0)^-1 is fixed from ground truth interpolated at the
-        first usable LIGnav stamp t0; after that world = T0 * L(t), so relative
+        first usable stamp t0; after that world = T0 * L(t), so relative
         DR motion is kept exactly (core/lignav.py).
 
         Args:
-            msg (nav_interfaces.msg.LIGnav): the synchronized DR message.
+            local (gtsam.Pose3): the LIGnav pose at `stamp` (interpolated).
+            stamp (builtin_interfaces.msg.Time): the sonar frame's stamp.
+            nav_msg (nav_interfaces.msg.LIGnav): the LIGnav sample nearest to
+                `stamp`; its header frame and velocity are used.
 
         Returns:
-            Odometry carrying the LIGnav header and body-frame linear velocity
-            (angular velocity stays zero: LIGnav has none), or None — anchor on
-            only — while no ground truth brackets the stamp yet; the caller
-            skips that frame.
+            Odometry stamped `stamp`, with the body-frame linear velocity of
+            `nav_msg` (angular velocity stays zero: LIGnav has none, so the
+            `keyframe_max_angular_vel` blur gate cannot act on this input), or
+            None — anchor on only — while no ground truth brackets the stamp
+            yet; the caller skips that frame.
         """
-        local = lignav_local_pose3(msg)
         if self.lignav_anchor is None:
             world = local
         else:
             anchored = self.lignav_anchor.T0 is not None
-            world = self.lignav_anchor.to_world(local, _stamp_to_ns(msg.header.stamp))
+            world = self.lignav_anchor.to_world(local, _stamp_to_ns(stamp))
             if world is None:
                 self.get_logger().warn(
                     "LIGnav: no ground truth around this stamp yet for the anchor — skipping frame",
@@ -1371,11 +1423,12 @@ class SLAMNode(Node):
                     f"nearest sample {r['nearest_trans_m']:.3f} m / {r['nearest_rot_deg']:.2f} deg, "
                     f"vs latest received {r['latest_trans_m']:.3f} m / {r['latest_rot_deg']:.2f} deg")
         odom = Odometry()
-        odom.header = msg.header
+        odom.header.stamp = stamp
+        odom.header.frame_id = nav_msg.header.frame_id
         odom.pose.pose = g2r(world)
-        odom.twist.twist.linear.x = float(msg.velocity_vehicle.vx)
-        odom.twist.twist.linear.y = float(msg.velocity_vehicle.vy)
-        odom.twist.twist.linear.z = float(msg.velocity_vehicle.vz)
+        odom.twist.twist.linear.x = float(nav_msg.velocity_vehicle.vx)
+        odom.twist.twist.linear.y = float(nav_msg.velocity_vehicle.vy)
+        odom.twist.twist.linear.z = float(nav_msg.velocity_vehicle.vz)
         return odom
 
     def slam_callback_integrated(self, sonar_msg, odom_msg: Odometry) -> None:
@@ -1387,17 +1440,10 @@ class SLAMNode(Node):
         Args:
             sonar_msg (Image | CompressedImage): Sonar image message (polar
                 coordinates); type follows the sonar_compressed parameter
-            odom_msg (Odometry | LIGnav): Dead reckoning; type follows the
-                odom_type parameter
+            odom_msg (Odometry): Dead reckoning. odom_type 'lignav' arrives here as
+                an Odometry too, stamped like the sonar frame (_lignav_paired).
         """
         self._note_sync_offset(sonar_msg.header.stamp, odom_msg.header.stamp)
-
-        # v2.7: LIGnav (local-frame DR) -> Odometry. Only the privileged anchor
-        # (lignav_gt_anchor_topic) can skip a frame, while it waits for ground truth.
-        if self.odom_type == 'lignav':
-            odom_msg = self._lignav_to_world_odom(odom_msg)
-            if odom_msg is None:
-                return
 
         # 1. Extract features internally using FeatureExtraction module
         # (ICP, mapping, keyframe 판단 등에 모두 필요 - 항상 수행)

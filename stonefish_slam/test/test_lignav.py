@@ -1,4 +1,4 @@
-"""LIGnav (local-frame dead reckoning) → world_ned: the conversion /lig_nav goes through.
+"""LIGnav (dead reckoning) → pose, and the pairing with sonar: what /lig_nav goes through.
 
 `odom_type: lignav` feeds every SLAM frame through `core/lignav.py`, and the v2.7
 bags that exercise it are not on the build machine — this file is the only
@@ -11,6 +11,9 @@ check the conversion gets. Two contracts:
    last — and leaves relative motion untouched.
 
 test_lignav_gt_anchor_off.py pins that the anchor is off by default.
+
+SonarNavPairer (the end of this file) gives each sonar frame the navigation pose
+at the sonar's own stamp, whichever stream arrives first.
 
 core/lignav.py imports gtsam and numpy only, so it path-loads with load_module.
 """
@@ -112,3 +115,107 @@ def test_ground_truth_buffer_drops_old_and_out_of_order_samples(lignav):
     anchor.add_ground_truth(SEC, GT_B)                    # out of order: ignored
     assert anchor.ground_truth_at(SEC // 2) is None, "older than the 1 s buffer"
     assert anchor.ground_truth_at(25 * SEC // 10)[0].equals(GT_A, 1e-12)
+
+
+# ---- SonarNavPairer: the pose at the sonar's own stamp -------------------------------
+
+V, W = 0.6, 0.2        # m/s along x, rad/s of yaw: one axis, so slerp is exact
+
+
+def _nav_pose(t_s):
+    """The vehicle's true pose at time t_s (constant velocity, constant yaw rate)."""
+    return gtsam.Pose3(gtsam.Rot3.Ypr(W * t_s, 0.0, 0.0), gtsam.Point3(V * t_s, 0.5 * t_s, -3.0))
+
+
+def _run(lignav, arrivals, max_gap_s=0.05, max_pending=1000):
+    """Feed ('nav' | 'sonar', stamp_ns) events in arrival order; return (emitted, pairer).
+
+    `emitted` holds (sonar stamp, pose at that stamp, payload of the nearer nav sample).
+    """
+    emitted = []
+    pairer = lignav.SonarNavPairer(
+        lambda sonar, pose, payload: emitted.append((sonar, pose, payload)),
+        max_gap_s=max_gap_s, max_pending=max_pending)
+    for kind, stamp in arrivals:
+        if kind == 'nav':
+            pairer.add_nav(stamp, _nav_pose(stamp * 1e-9), payload=stamp)
+        else:
+            pairer.add_sonar(stamp, stamp)
+    return emitted, pairer
+
+
+def test_pose_buffer_interpolates_translation_linearly_and_rotation_by_slerp(lignav):
+    buf = lignav.PoseBuffer()
+    buf.add(10 * SEC, _nav_pose(10.0))
+    buf.add(10 * SEC + SEC // 10, _nav_pose(10.1))
+    pose, before, after, alpha = buf.at(10 * SEC + SEC // 40)          # a quarter of the way
+    assert alpha == pytest.approx(0.25)
+    assert pose.equals(_nav_pose(10.025), 1e-9)
+    assert (before[0], after[0]) == (10 * SEC, 10 * SEC + SEC // 10)
+    assert buf.at(9 * SEC) is None and buf.at(11 * SEC) is None, "no extrapolation"
+    assert buf.add(10 * SEC, _nav_pose(10.0)) is False, "repeated stamp"
+
+
+@pytest.mark.parametrize("nav_first", [True, False])
+def test_each_frame_gets_the_exact_pose_at_its_own_stamp(lignav, nav_first):
+    """100 Hz navigation, 9 Hz sonar off the navigation grid — either stream may arrive first.
+
+    The greedy synchronizer hands back the first sample inside the slop (up to the
+    slop away); interpolation is exact for constant velocity.
+    """
+    nav = [int((20.0 + 0.01 * i) * 1e9) for i in range(300)]                 # 3 s
+    sonar = [int((20.0 + 0.0037 + k / 9.0) * 1e9) for k in range(20)]
+    lead_nav, lead_sonar = (0.0, 0.7) if nav_first else (0.7, 0.0)           # arrival delay, s
+    events = ([(t * 1e-9 + lead_nav, 'nav', t) for t in nav]
+              + [(t * 1e-9 + lead_sonar, 'sonar', t) for t in sonar])
+    emitted, pairer = _run(lignav, [(kind, stamp) for _, kind, stamp in sorted(events)])
+
+    assert [e[0] for e in emitted] == sonar, "every frame, in order"
+    for sonar_stamp, pose, _ in emitted:
+        assert pose.equals(_nav_pose(sonar_stamp * 1e-9), 1e-9)
+    off_grid = [min(((s - nav[0]) * 1e-9) % 0.01, 0.01 - ((s - nav[0]) * 1e-9) % 0.01) for s in sonar]
+    assert max(off_grid) * V > 1e-3, "the nearest sample alone would already be exact enough"
+    assert pairer.stats['emitted'] == len(sonar) and pairer.pending == 0
+    assert pairer.stats['gap_max_s'] == pytest.approx(0.01)
+    assert pairer.stats['nearest_abs_max_s'] <= 0.005 + 1e-9
+
+
+def test_a_frame_waits_until_navigation_reaches_its_stamp(lignav):
+    emitted, pairer = _run(lignav, [
+        ('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 100), ('sonar', 10 * SEC + SEC // 50)])
+    assert emitted == [] and pairer.pending == 1, "navigation stops before the sonar stamp"
+    pairer.add_nav(10 * SEC + SEC * 3 // 100, _nav_pose(10.03), payload=0)
+    assert len(emitted) == 1 and pairer.pending == 0
+    assert emitted[0][1].equals(_nav_pose(10.02), 1e-9)
+
+
+def test_payload_is_the_nearer_sample(lignav):
+    emitted, _ = _run(lignav, [
+        ('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 100),
+        ('sonar', 10 * SEC + SEC // 400), ('sonar', 10 * SEC + SEC * 3 // 400)])
+    assert [e[2] for e in emitted] == [10 * SEC, 10 * SEC + SEC // 100]
+
+
+def test_frames_older_than_the_navigation_history_are_dropped_and_counted(lignav):
+    emitted, pairer = _run(lignav, [
+        ('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 100), ('sonar', 9 * SEC)])
+    assert emitted == [] and pairer.stats['dropped_old'] == 1 and pairer.pending == 0
+
+
+def test_no_interpolation_across_a_navigation_dropout(lignav):
+    """Samples 0.2 s apart (max_gap 0.05): a frame between them is dropped, not invented."""
+    emitted, pairer = _run(lignav, [
+        ('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 5), ('sonar', 10 * SEC + SEC // 10),
+        ('nav', 10 * SEC + SEC // 5 + SEC // 100), ('sonar', 10 * SEC + SEC // 5 + SEC // 200)])
+    assert [e[0] for e in emitted] == [10 * SEC + SEC // 5 + SEC // 200]
+    assert pairer.stats['dropped_gap'] == 1 and pairer.stats['gap_max_s'] == pytest.approx(0.01)
+
+
+def test_waiting_frames_are_bounded_oldest_dropped_first(lignav):
+    frames = [10 * SEC + SEC // 2 + k * SEC // 10 for k in range(5)]            # 10.5 … 10.9 s
+    arrivals = [('nav', 10 * SEC), ('nav', 10 * SEC + SEC // 100)] + [('sonar', t) for t in frames]
+    emitted, pairer = _run(lignav, arrivals, max_pending=3)
+    assert pairer.pending == 3 and pairer.stats['dropped_overflow'] == 2
+    for i in range(2, 101):                                                     # navigation catches up
+        pairer.add_nav(10 * SEC + i * SEC // 100, _nav_pose(10.0 + 0.01 * i))
+    assert [e[0] for e in emitted] == frames[2:], "the two oldest were dropped"

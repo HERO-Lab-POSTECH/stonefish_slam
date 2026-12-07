@@ -9,22 +9,32 @@
 # not his config — CHANGELOG lists the keys where his run differed.
 /**:
   ros__parameters:
-    # /lig_nav in these bags is nav_interfaces/LIGnav (local-frame DR), not Odometry as in
-    # the girona500 bag real_bag_overrides.yaml was tuned on. It is used in its own local
-    # frame: no ground truth in the estimation path, as on tank and sea runs. Evaluation
-    # aligns the first pose (run_v2_7_scenario.sh: traj_2d_error_accumulator
-    # align_first_pose). The privileged ground-truth anchor of 김민종's run stays available
-    # for evaluation/integration only: lignav_gt_anchor_topic: '/vehicle_synced/dynamics/odometry'.
+    # /lig_nav in these bags is nav_interfaces/LIGnav (dead reckoning), not Odometry as in
+    # the girona500 bag real_bag_overrides.yaml was tuned on. Its axes are world_ned's but
+    # its position carries the drift accumulated before the first frame (6.93 m ATE rmse to
+    # ground truth over 520 s from bag time 59200, 0.53 m once the first pose is aligned).
+    # It is used as it is: no ground truth in the estimation path, as on tank and sea runs.
+    # Evaluation aligns the first pose (run_v2_7_scenario.sh: traj_2d_error_accumulator
+    # align_first_pose). The privileged ground-truth anchor of 김민종's run — which erases that
+    # drift with ground truth — stays available for evaluation/integration only:
+    # lignav_gt_anchor_topic: '/vehicle_synced/dynamics/odometry'.
     odom_type: 'lignav'
     altitude_topic: '/vehicle_synced/navigator/altitude'      # input of sonar.projection: altitude
     # kaist and lig are played by two `ros2 bag play` processes, so one stream can lead the
     # other by seconds (the 63 GB kaist bag seeks slowly; the bags' starts differ by 0.3 s).
-    # The synchronizer pairs greedily: slop bounds the worst offset, and the odometry queue
-    # must still hold the exact partner (/lig_nav is 100 Hz, FLS ~9 Hz). Simulated with the
-    # installed message_filters class (test/test_sync_pairing.py): 20 / 2.0 paired 0.79 s apart
-    # at a 1 s odometry lead and paired 6 % of frames at 3 s; 100 / 0.5 drifted to 0.39 s at
-    # 1.4 s; 1000 / 0.05 paired every frame within 5 ms (odometry ahead, leads up to 8 s) or
-    # 50 ms (sonar ahead). 1000 odometry messages = 10 s.
+    # /lig_nav is 100 Hz, FLS ~9 Hz, so every sonar frame gets the /lig_nav pose interpolated
+    # at its own stamp (core/lignav.py SonarNavPairer: translation linear, rotation slerp)
+    # instead of a synchronizer pair. The ApproximateTimeSynchronizer paired with the first
+    # message inside its slop — at the slop edge when the sonar came first, so the dead
+    # reckoning of every keyframe was 40-50 ms old (real replay, 120 s: abs_mean 0.0405 s).
+    # sync_max_delay is here the widest spacing of the two /lig_nav samples around a frame
+    # (100 Hz = 0.01 s; 0.05 tolerates a few dropped samples, a longer dropout drops the frame
+    # instead of inventing a path). sync_queue_size is the most sonar frames held while
+    # /lig_nav is behind, and the odometry history depth: a keyframe blocks the executor for
+    # a while and 20 messages of 100 Hz are only 0.2 s. The two bags are played by two
+    # `ros2 bag play` processes, so either stream can lead by seconds (the 63 GB kaist bag
+    # seeks slowly; the bags' starts differ by 0.3 s); 1000 messages = 10 s of /lig_nav.
+    # The odom_type: odometry path keeps the synchronizer (test/test_sync_pairing.py).
     sync_queue_size: 1000
     sync_max_delay: 0.05
     # His run script passed nssm_enable:=false; main's launch has no such argument.
