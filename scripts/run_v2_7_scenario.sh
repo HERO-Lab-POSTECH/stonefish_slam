@@ -58,7 +58,9 @@ fi
 # Humble's `ros2 launch` / `ros2 run` do not forward SIGTERM, so killing only the
 # job's own pid left slam_node, the static TF publisher and the accumulator running.
 # Run this as a script (not sourced, no job control) so setsid needs no fork and
-# $! is the group id.
+# $! is the group id. Without job control bash starts `&` jobs with SIGINT ignored,
+# and `ros2 run` passes that on to its node, so the SIGINT would not reach it:
+# env --default-signal=INT gives every job the default SIGINT back.
 STOP_TIMEOUT="${STOP_TIMEOUT:-20}"    # s to wait after SIGINT before escalating
 PGIDS=()
 
@@ -67,7 +69,7 @@ group_alive() {  # is any non-zombie process left in process group $1?
 }
 
 start_group() {  # run "$@" in a new process group; its id lands in LAST_PGID
-    setsid "$@" &
+    setsid env --default-signal=INT "$@" &
     LAST_PGID=$!
     PGIDS+=("$LAST_PGID")
     local i
@@ -145,5 +147,6 @@ start_group timeout --foreground "$PLAY_SECONDS" \
     --start-offset "$START_OFFSET" --rate "$RATE"
 wait "$LAST_PGID"
 
-echo "[run] draining 15s"; sleep 15
+echo "[run] draining 15s"
+for ((i = 0; i < 30; i++)); do sleep 0.5; done   # bash runs a trap only between commands
 echo "[run] DONE"
