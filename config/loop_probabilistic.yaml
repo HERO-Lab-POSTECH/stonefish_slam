@@ -3,7 +3,11 @@
 #   OVERRIDE_CONFIG=<share>/config/real_bag_overrides.yaml,<share>/config/v2_7_scenario_overrides.yaml,<share>/config/loop_probabilistic.yaml
 # It undoes the v2.7 profile's nssm.enable: false and does not use nssm.cov_samples
 # (0 on real bags, which leaves PCM without covariances — see tracks/loop.md §1.2).
+# nssm.try_interval 1: an attempt costs 1.9 s on one core (v2.7 dump, 119 attempts, the first
+# one draws the whole null pool), under the ~4.4 s keyframe interval. real_bag_overrides' 5 was
+# set for the legacy multi-start ICP; with it the v2.7 dump closes no loop (23 attempts, 0 in).
 /**:
   ros__parameters:
     nssm.enable: true
+    nssm.try_interval: 1
     loop.method: 'probabilistic'
