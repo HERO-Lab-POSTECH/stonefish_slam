@@ -91,6 +91,12 @@ def main():
                     help='JSON list of camera loop measurements {src_t, tgt_t, z: [x, y, theta], cov: 3x3}, '
                          'z = pose of the src keyframe in the tgt keyframe frame (as LoopClosure), looked up '
                          'by the two keyframe stamps; a missing pair = no camera measurement')
+    ap.add_argument('--nav-bias', default='',
+                    help='MODE:K — put realisation K of the eval-loc nav_bias MODE (constant | deviation, n 4, '
+                         'seed 0) into the dumped navigation: odometry increments, heading priors, start prior '
+                         'and initial values (fused graph: sequential ICP factors are the robust ones). Needs --nav-dr')
+    ap.add_argument('--nav-dr', default='', help='npz with the run\'s recorded dead reckoning, key dead_reck__odom '
+                                                 '(rows t x y z yaw)')
     ap.add_argument('--camera-footprint', default='',
                     help='JSON {keyframes: {key: {stamp, band: [range_min, range_max, bearing_min, bearing_max]}}}, '
                          'the per-keyframe camera footprint (keyframe frame), looked up by stamp: the camera '
@@ -111,6 +117,34 @@ def main():
             dropped += 1  # loop factors of the dumped run
             continue
         by_key.setdefault(max(keys), []).append(f)
+
+    # Navigation as the graph sees it: the dumped keyframe poses, or the same with a bias realisation
+    ks = sorted(kfs)
+    assert all(kfs[k][1] == k for k in ks), 'dump keyframes indexed by their graph key'
+    tk = {k: kfs[k][2] for k in ks}
+    nav = {k: tuple(kfs[k][3]) for k in ks}
+    bias_inc = bias_yaw = None
+    if a.nav_bias:
+        from stonefish_slam.eval import nav_bias as nb  # feat/eval-localization (this branch stacks on it)
+        if a.base == 'dump':  # the only non-robust sequential factor of a key must be its navigation increment
+            for fs in by_key.values():
+                n = sum(1 for f in fs if f[1] != 'PriorFactorPose2' and not f[5] and abs(f[2][-1] - f[2][0]) == 1)
+                assert n <= 1, 'non-robust sequential factors besides navigation: use --base odometry'
+        mode, kk = a.nav_bias.split(':')
+        traj_dr = np.asarray(np.load(a.nav_dr)['dead_reck__odom'], float)
+        traj_b = nb.apply_nav_bias(traj_dr, nb.realisations(mode, 4, seed=0)[int(kk)])
+        bias_yaw = lambda t: float(nb.wrap_angle(nb._pose_at(traj_b, t)[2] - nb._pose_at(traj_dr, t)[2]))  # noqa: E731
+        bias_inc = lambda z, t0, t1: tuple(nb.biased_increment(z, traj_dr, traj_b, t0, t1))  # noqa: E731
+        gap = max(np.hypot(*(np.asarray(kfs[k][3][:2]) - nb._pose_at(traj_dr, tk[k])[:2])) for k in ks)
+        print('nav_bias', a.nav_bias, nb.realisations(mode, 4, seed=0)[int(kk)],
+              'max |keyframe DR - nav-dr| %.3f m' % gap, flush=True)
+        x0, y0, th0 = nav[ks[0]]
+        nav = {ks[0]: (x0, y0, th0 + bias_yaw(tk[ks[0]]))}
+        for a_, b_ in zip(ks[:-1], ks[1:]):
+            z = gtsam.Pose2(*kfs[a_][3]).between(gtsam.Pose2(*kfs[b_][3]))
+            zb = gtsam.Pose2(*bias_inc((z.x(), z.y(), z.theta()), tk[a_], tk[b_]))
+            p = gtsam.Pose2(*nav[a_]).compose(zb)
+            nav[b_] = (p.x(), p.y(), p.theta())
 
     sig = lambda s: np.array([float(v) for v in s.split(',')])  # noqa: E731
     fg = FactorGraph()
@@ -149,12 +183,13 @@ def main():
                          camera_band=camera_band,
                          log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
 
-    online = []
+    online, causal = [], []  # causal = each keyframe's estimate right after its own update (real time)
     for k in sorted(kfs):
         key, t, dr, pose, points, alt = kfs[k][1:7]  # [7] = sonar image (newer dumps)
         assert key == len(fg.keyframes), f'keyframe {key} out of order'
-        init = gtsam.Pose2(*pose) if not fg.keyframes else \
-            fg.keyframes[-1].pose.compose(gtsam.Pose2(*kfs[k - 1][3]).between(gtsam.Pose2(*dr)))
+        dr = nav[k]
+        init = (gtsam.Pose2(*pose) if bias_inc is None else gtsam.Pose2(*dr)) if not fg.keyframes else \
+            fg.keyframes[-1].pose.compose(gtsam.Pose2(*nav[k - 1]).between(gtsam.Pose2(*dr)))
         kf = _Keyframe(t, gtsam.Pose2(*dr), init, points)
         for _, kind, keys, meas, cov, robust in by_key.get(key, []):
             # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma)
@@ -162,23 +197,31 @@ def main():
                 gtsam.noiseModel.Gaussian.Covariance(cov)
             if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
                 model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
+            if bias_inc is not None and kind == 'PriorFactorPose2':
+                # start prior -> the biased start; heading-only priors -> the biased heading
+                meas = nav[keys[0]] if keys[0] == 0 else (meas[0], meas[1], meas[2] + bias_yaw(tk[keys[0]]))
+            elif bias_inc is not None and not robust and abs(keys[-1] - keys[0]) == 1:
+                meas = bias_inc(meas, tk[min(keys)], tk[max(keys)])  # a navigation increment
             if kind == 'PriorFactorPose2':
                 fg.graph.add(gtsam.PriorFactorPose2(X(keys[0]), gtsam.Pose2(*meas), model))
             elif a.base == 'dump':
                 fg.graph.add(gtsam.BetweenFactorPose2(X(keys[0]), X(keys[1]), gtsam.Pose2(*meas), model))
         if a.base == 'odometry' and key > 0:
             fg.graph.add(gtsam.BetweenFactorPose2(
-                X(key - 1), X(key), gtsam.Pose2(*kfs[k - 1][3]).between(gtsam.Pose2(*dr)), fg.odom_model))
+                X(key - 1), X(key), gtsam.Pose2(*nav[k - 1]).between(gtsam.Pose2(*dr)), fg.odom_model))
         fg.values.insert(X(key), init)
         fg.update_graph(kf)
         online.append(pose)
         if lc is not None:
             lc.on_keyframe(attempt=(fg.current_key % a.try_interval == 0), altitude=alt)
+        p = fg.keyframes[-1].pose
+        causal.append((p.x(), p.y(), p.theta()))
 
     est = fg.isam.calculateEstimate()
     P = np.array([[est.atPose2(X(k)).x(), est.atPose2(X(k)).y(), est.atPose2(X(k)).theta()]
                   for k in range(len(fg.keyframes))])
     np.savez(a.out, t=np.array([kfs[k][2] for k in sorted(kfs)]), pose=P, online_pose=np.array(online),
+             nav_pose=np.array([nav[k] for k in sorted(kfs)]), causal_pose=np.array(causal), nav_bias=a.nav_bias,
              counters=str(lc.counters if lc else {}))
     print('keyframes', len(P), 'dropped_robust_factors', dropped, 'counters', lc.counters if lc else {})
     if a.camera_log_pairs:
