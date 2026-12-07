@@ -20,9 +20,10 @@ def yaw_from_quaternion(q) -> float:
 def first_pose_alignment(gt, slam):
     """SE(2) transform that puts the first SLAM pose on the first ground-truth pose.
 
-    For a SLAM run whose odometry lives in its own local frame (e.g. /lig_nav
-    without the ground-truth anchor): evaluation, not estimation, removes the
-    frame offset. Ground truth is used here and only here.
+    For a SLAM run whose odometry is offset from ground truth (e.g. /lig_nav
+    without the ground-truth anchor: world_ned axes, but the drift it had
+    accumulated by the first frame): evaluation, not estimation, removes that
+    offset. Ground truth is used here and only here.
 
     Args:
         gt (tuple): (x, y, yaw) of the first matched ground-truth pose

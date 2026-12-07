@@ -3,8 +3,8 @@
 Operator constraint (2026-12-07): tank and sea runs are coming, so ground truth
 may be used for evaluation only. For `odom_type: lignav` that means the
 world_ned anchor of 김민종's run is privileged and opt-in
-(`lignav_gt_anchor_topic`, default ''), and with it off /lig_nav is used in its
-own local frame: no ground-truth subscription, no frame skipped waiting for one.
+(`lignav_gt_anchor_topic`, default ''), and with it off /lig_nav is used as it is:
+no ground-truth subscription, no frame skipped waiting for one.
 Evaluation then removes the frame offset by aligning the first pose
 (`traj_2d_error_accumulator` `align_first_pose`).
 

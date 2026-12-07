@@ -9,18 +9,22 @@ All notable changes to this project will be documented in this file.
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 전부 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`):
-  - `odom_type: odometry | lignav` — v2.7 bag 의 `/lig_nav`(nav_interfaces/LIGnav, 로컬 프레임 DR)를
-    **그 로컬 프레임 그대로** 받는다(`core/lignav.py`). 추정 경로에 GT 가 없다 — 수조·실해역 런과 같은
-    조건. 평가는 첫 pose 를 맞춘다(`traj_2d_error_accumulator` 의 `align_first_pose`). 원본이 쓰던
+  - `odom_type: odometry | lignav` — v2.7 bag 의 `/lig_nav`(nav_interfaces/LIGnav, DR)를
+    **있는 그대로** 받는다(`core/lignav.py`). `/lig_nav` 는 원점이 출발점인 로컬 프레임이 아니라
+    축은 world_ned(GT 와 yaw 차 0.04°)이고 위치에 DR 드리프트가 얹힌 것이다 — 520 s 재생에서 GT
+    와 정렬 없이 6.93 m(ATE rmse), 첫 pose 를 맞추면 0.53 m. 추정 경로에 GT 가 없다 — 수조·실해역
+    런과 같은 조건. 평가는 첫 pose 를 맞춘다(`traj_2d_error_accumulator` 의 `align_first_pose`). 원본이 쓰던
     GT 로 world_ned 에 고정하는 앵커는 **특권 옵트인** `lignav_gt_anchor_topic`(기본 '' = 끔, 평가·
-    기관 간 통합 전용)으로 남기고, 마지막에 받은 GT 가 아니라 LIGnav stamp 에서 보간한 GT 로 고정하며
+    기관 간 통합 전용)으로 남긴다. 이 앵커가 실제로 하는 일은 프레임 고정이 아니라 **첫 프레임까지
+    쌓인 DR 드리프트(5–7 m)를 GT 로 지우는 것**이다 — 그래서 특권이다. 마지막에 받은 GT 가 아니라 LIGnav stamp 에서 보간한 GT 로 고정하며
     잔차(가까운 표본·마지막 표본 대비)를 로그로 낸다. girona500 bag 의 `/lig_nav` 는 Odometry 라 둘 다
     남는다. nav_interfaces 는 lignav 일 때만 지연 import, package.xml 에 exec_depend
   - `sync_max_delay`·`sync_queue_size`(기본 0.5·20 = 옛 하드코딩), `altitude_topic`(기본
     `/{vehicle}/altitude`). 동기화기는 도착 즉시 slop 안의 가장 가까운 stamp 와 짝을 지으므로, 원본의
     slop 2.0 은 한 스트림이 앞설 때 0.5–1.5 s 떨어진 짝을 만들었다. v2.7 프로파일은 1000 · 0.05
     (설치된 message_filters 로 시뮬레이션, `test_sync_pairing.py`). 실제 짝 시각차는 키프레임마다
-    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). odom 구독의 DDS 히스토리 깊이도
+    `[INSTR] sync` 줄로 나간다(`[INSTR] counters` 형식은 그대로). `odom_type: lignav` 는
+    동기화기를 쓰지 않는다 — 아래 Changed 의 보간 짝짓기. odom 구독의 DDS 히스토리 깊이도
     `max(20, sync_queue_size)` — 키프레임을 처리하는 동안 executor 가 멈추면 100 Hz odom 이 깊이 20
     에서 밀려나 그동안 쌓인 소나 프레임이 짝을 잃었다(가짜 bag 20 s: 짝 8 → 40). 기본값에선 20 그대로
   - `mapping.pose_source: slam | odom` — odom 이면 2D/3D 지도만 원시 DR pose 로 만든다
@@ -50,11 +54,12 @@ All notable changes to this project will be documented in this file.
   **그의 v2.7 런과 같은 수치를 기대하지 말 것.** 알고리즘 값은 main 의 `slam.yaml` +
   `real_bag_overrides.yaml` 이다. 그의 config 와 다른 키: `fft_localization.use_dr_rotation`
   (그 true / main false), `max_rotation_error`(0.0873 / 0.1745), DFT refinement(on / off), main 에만
-  있는 FFT 파라미터(`rotation_candidates` 등). 투영도 FFT 에서 갈린다 — main 의 `sonar.projection:
+  있는 FFT 파라미터(`rotation_candidates` 등), `mapping_2d.map_2d_resolution`(그 0.1 / main 0.2 — 그의
+  지도와 견줄 때 바로 드러나는 차이), `min_pcm`(3 / 4 — v2.7 프로파일은 nssm 이 꺼져 있어 영향 없음). 투영도 FFT 에서 갈린다 — main 의 `sonar.projection:
   altitude` 는 FFT 직교 영상에도 sqrt(r²−h²)(고도가 없으면 r/cos(tilt))를 쓰지만
   (`localization_fft.py`), 그의 `floor` 는 피처에만 걸렸고 FFT 는 r·cos(tilt) 그대로였다.
-  v2.7 bag 이 빌드 머신에 없어 런타임 검증은 못 했고
-  노드 기동·파라미터 반영까지만 확인했다
+  v2.7 bag 은 같은 호스트에 있다(12-07 20:00 부터). 수정 전 이식본은 520 s 구간을 두 번, 이 브랜치는
+  독립 검토의 120 s 구간(59200–59320 s)을 실 bag 으로 끝까지 재생했다(종료 0, 남은 프로세스 0).
 
 - **FFT 회전을 후보 K 개 중에서 병진 상관으로 고른다** (`exp/tilt30-localization`):
   `fft_localization.rotation_candidates` 신설, 기본 9. 극좌표 위상상관면의 전역 최대만
@@ -91,6 +96,25 @@ All notable changes to this project will be documented in this file.
   탐색을 건너뛴다. 근거·측정 전문은 `.hq/community/posts/finding/019`.
 
 ### Changed
+
+- **`odom_type: lignav` 는 소나 stamp 시각의 항법 자세를 보간해 짝을 짓는다**
+  (`core/lignav.py` `SonarNavPairer`, 독립 검토 #2). 동기화기는 slop 안에 처음 들어온 odom 과 짝을
+  지어, 소나가 먼저 오면 짝이 slop 끝(50 ms)에 붙었다 — 키프레임마다 DR 이 40–50 ms 늦었다(실 재생
+  120 s 의 `[INSTR] sync` abs_mean 0.0405 s, 마지막 줄 dt=+0.0500). 이제 소나 프레임은 stamp 를 감싸는
+  `/lig_nav` 두 표본 사이를 보간한 자세(위치 선형, 회전 slerp — GT 앵커의 보간과 같은 코드,
+  `PoseBuffer`)를 받는다. `sync_max_delay` 는 감싸는 두 표본의 최대 간격(끊김 건너 보간하지 않고
+  그 프레임을 버려 센다), `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
+  `[INSTR] sync` 줄은 같은 필드에 `interp=1 nearest_mean nearest_max gap_max pending dropped_*` 를
+  덧붙인다. `odom_type: odometry` 는 동기화기 그대로. 시험: `test_lignav.py`(보간 정확도 · 도착 순서 ·
+  끊김 · 상한), `test_sync_pairing.py`(배선)
+- **`run_v2_7_scenario.sh` 정리 도중 신호** — 정리 중 두 번째 INT/TERM 이 스크립트를 죽여 남은 그룹에
+  SIGTERM·SIGKILL 이 가지 않던 것을 고쳤다(`trap '' INT TERM`, 독립 검토 #1,
+  `test_run_v2_7_scenario_signals.py`)
+- **유효 거리 시험 빈칸 메움** — `_apply_effective_range` 의 `set_parameters` 와 콜백의 영상 자르기를
+  slam.py 소스 그대로 실행해 확인한다(`test_effective_range.py`, 독립 검토 #4)
+- 문서: `keyframe_max_angular_vel` 은 `odom_type: lignav` 에서 켜도 무력하다(LIGnav 에 각속도가 없어
+  `twist.angular` 가 늘 0) — `slam.yaml` · `_lignav_to_world_odom` 에 적었다. CONVENTIONS §2.7 에
+  `v2_7_scenario_overrides.yaml` 과 `override_config` 쉼표 겹치기를 더했다
 
 - `slam.launch.py` 의 `override_config` 가 쉼표로 여러 프로파일을 받는다(왼쪽부터 쌓여 뒤가
   이긴다, 경로 하나는 전과 같다) — 같은 bag 계열인 v2.7 프로파일이 real_bag 프로파일의 값을
