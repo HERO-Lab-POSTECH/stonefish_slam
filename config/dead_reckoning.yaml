@@ -11,6 +11,14 @@ dead_reckoning_node:
     imu_pose: [0.0, 0.0, 0.0, -1.5708, 0.0, 0.0]  # roll = -90 degrees
     # imu_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
+    # DVL mounting, rotation base_link <- DVL frame as [roll, pitch, yaw] rad. The DVL reports
+    # velocity in its own frame. This is the simulator's mounting: stonefish_description
+    # bluerov2.scn <sensor name="dvl"> <origin rpy="3.14 0.0 0.0"> (facing down), which flips the
+    # y and z velocity axes — measured on the 2026-09-03 tilt30-shallow bag: DVL vs ground-truth
+    # body twist gain x +1.000, y -1.000, z -1.000. test_dead_reckoning_dvl_mount.py holds this
+    # value to the .scn. A real vehicle sets its own mounting here.
+    dvl_mount_rpy: [3.14, 0.0, 0.0]
+
     # keyframe spacing for the dead reckoning system
     keyframe_duration: 1.0
     keyframe_translation: 4.0

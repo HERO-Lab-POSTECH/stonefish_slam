@@ -15,7 +15,7 @@ from stonefish_msgs.msg import DVL
 import geometry_msgs.msg
 
 # stonefish_slam imports
-from stonefish_slam.core.depth import pressure_to_depth
+from stonefish_slam.core.depth import dvl_body_rotation, pressure_to_depth
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory
 
@@ -69,6 +69,12 @@ class DeadReckoningNode(Node):
         # default simulator launch, and tank / sea runs have no ground truth.
         # Evaluation reads ground truth from the recorded bag instead.
         self.declare_parameter('gt_compare_topic', '')
+        # DVL mounting: rotation base_link <- DVL sensor frame as [roll, pitch, yaw] (rad),
+        # composed Rz(yaw) Ry(pitch) Rx(roll) like the simulator's <origin rpy>. The DVL
+        # reports velocity in its own frame; the dead-reckoning step needs it in the body
+        # frame. config/dead_reckoning.yaml carries the simulator's mounting (bluerov2.scn)
+        # and a test holds the two together; a real vehicle sets its own.
+        self.declare_parameter('dvl_mount_rpy', [0.0, 0.0, 0.0])
 
         # Get parameters
         self.vehicle_name = self.get_parameter('vehicle_name').get_parameter_value().string_value
@@ -79,6 +85,10 @@ class DeadReckoningNode(Node):
         self.keyframe_duration = self.get_parameter('keyframe_duration').get_parameter_value().double_value
         self.keyframe_translation = self.get_parameter('keyframe_translation').get_parameter_value().double_value
         self.keyframe_rotation = self.get_parameter('keyframe_rotation').get_parameter_value().double_value
+        mount = list(self.get_parameter('dvl_mount_rpy').get_parameter_value().double_array_value)
+        if len(mount) != 3:
+            raise ValueError(f"dvl_mount_rpy needs [roll, pitch, yaw], got {mount}")
+        self.dvl_rot = dvl_body_rotation(*mount)
 
         # QoS profile
         qos = QoSProfile(
@@ -190,8 +200,8 @@ class DeadReckoningNode(Node):
         # Get a rotation matrix
         rot = gtsam.Rot3.Ypr(rot.yaw()-self.imu_yaw0, rot.pitch(), np.radians(90)+rot.roll())
 
-        # parse the DVL message into an array of velocities
-        vel = np.array([dvl_msg.velocity.x, dvl_msg.velocity.y, dvl_msg.velocity.z])
+        # DVL velocity, sensor frame -> body frame (dvl_mount_rpy)
+        vel = self.dvl_rot @ np.array([dvl_msg.velocity.x, dvl_msg.velocity.y, dvl_msg.velocity.z])
 
         # package the odom message and publish it
         self.send_odometry(vel, rot, dvl_msg.header.stamp, curr_depth)
