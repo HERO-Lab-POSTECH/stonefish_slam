@@ -85,7 +85,7 @@ All notable changes to this project will be documented in this file.
   - 키프레임마다: 왼쪽 영상의 ORB 낱말 가방(낱말장 `config/camera_vocabulary.npz` — eval-a-r1 + eval-b-r1 영상으로 학습,
     `scripts/train_camera_vocabulary.py`) → 카메라 자국을 차량이 떠난 키프레임 가운데 기대 겹침이 0 인 것(귀무 전용)과
     나머지(후보 전용) 각각에서 점수 상위 `loop.camera.top_k`(5) → 조감도(DVL 고도의 수평 바닥에 항법 자세의 롤 · 피치로
-    펼친 왼쪽 영상) ORB 점의 2-D RANSAC 과 강체 재맞춤 → 후보의 강체 인라이어 수를 귀무 뽑기(쌍마다 한 번)의 인라이어
+    펼친 왼쪽 영상) ORB 점의 2-D RANSAC(닮음)과 강체 재맞춤 → 후보의 RANSAC 인라이어 수를 귀무 뽑기(쌍마다 한 번)의 같은
     수에 견줘 p ≤ α = (1 − `loop.confidence`)/top_k = 0.002 → 소나와 같은 χ² 관문 · 삽입(`add_icp_factor`, robust),
     PCM 은 카메라 후보 제 창(크기 `loop.pcm_window`)과 소나 창을 함께 본다. 풀이 최소(1/α − 1 = 499)에 닿기 전
     후보는 소나처럼 PCM 밖에서 기다렸다가 다시 검정한다. PCM 독립 세기에서 카메라 루프와 소나 루프는 자료를 공유하지
@@ -145,8 +145,9 @@ All notable changes to this project will be documented in this file.
        `tools/camera_vo_offline/loop_pairs_offline.py` 는 호출자가 있어 남김(`tau_from_gyro.py` · `footprint_offline.py`
        가 읽고 그 출력을 `resolve_with_camera` · `icp_seed_offline` 이 씀) — 독스트링만 `_measure` 로 고침.
     5. **상수 유도**: α = (1 − `loop.confidence`)/top_k(`loop.camera.alpha` 와 오프라인 `--camera-alpha` 삭제),
-       인라이어 관문 √χ²₂(`loop.confidence`) × σ_g, 인라이어 수 · 공분산의 점은 닮음 RANSAC 이 아니라 강체 재맞춤의
-       관문 안 점. 시험 `test_levels_derive_from_the_loop_confidence` · `test_inliers_are_the_rigid_fits_not_the_similarity_ransacs`.
+       인라이어 관문 √χ²₂(`loop.confidence`) × σ_g, 자세와 공분산의 점은 닮음 RANSAC 인라이어가 아니라 강체 재맞춤의
+       관문 안 점(검토 지시 그대로). 유의 검정 통계량은 RANSAC 인라이어 수 그대로. 시험
+       `test_levels_derive_from_the_loop_confidence` · `test_covariance_points_are_the_rigid_fits_the_count_the_ransacs`.
     6. **오래된 영상**: 키프레임에 고른 영상이 영상 주기(버퍼 시각 간격 중앙)보다 멀면 쓰지 않는다(`cam_input_stale`).
        버퍼는 키프레임 때도 자른다. 카메라 자국 부채꼴은 영상 시각이 아니라 키프레임 틀(D 로 옮김). `[LOOPCAM] … stage=time`
        줄에 `dt_img`. 시험 `test_stale_or_pruned_images_are_not_used` · `test_footprint_sector_is_in_the_keyframe_frame`.
@@ -157,13 +158,21 @@ All notable changes to this project will be documented in this file.
     - **이 고침의 대가**: 귀무가 키프레임당 top_k(5) 개씩만 찬다(전에는 모자라는 동안 모든 쌍을 뽑았다). 최소 499 에
       약 100 키프레임 뒤에 닿는다. 눈금 녹화 셋 중 eval-a-r1(131 키프레임, 귀무 626)만 차고 a-r2(87, 408) · b-r1(57)은
       못 찬다. 그래서 공분산 배율은 a-r1 하나로 다시 맞췄다.
-    - **결과(오프라인, 떼어 둔 잔디깎기 r1 · r2, deviation 실현 0, 같은 덤프 · 같은 채점, 고치기 전 → 뒤)**: 소나만(A)
-      판은 두 녹화 모두 통합 판과 `[LOOP]` 줄이 같다. 소나 + 카메라(B) 매끈 평균 r1 0.117 → 0.140 m · r2 0.239 → 0.210 m,
-      끝 0.292 → 0.293 · 0.430 → 0.367 m(소나만 0.216 · 0.242 / 0.580 · 0.553 m), 넣은 카메라 루프 26 → 50 · 17 → 39.
-      **정답 대비 1 m 넘게 틀린 루프 0 → 5 · 0 → 4(라벨 모호 1 → 1 · 0 → 2)** — 모두 실제 재방문(정답 겹침 0.5–0.74)에서
-      한 원천 키프레임의 이웃 표적 여럿으로, 1.0–2.2 m · 회전 5–18° 어긋났으나 제 공분산(σθ 6–9°) 안이라 χ² 관문
-      (d² 1.6–6.6)과 PCM 을 지났다. 카메라의 임계 인라이어 수가 180 → 87 로 내려가 고치기 전에는 귀무 안이던 정합
-      (인라이어 95–172)이 통과한다. **소나 모듈과 같은 채택 기준(명백 틀림 0)을 이 판은 통과하지 못한다** — 병합 판단은 lead.
+    - **결과(오프라인, 떼어 둔 잔디깎기 r1 · r2, deviation 실현 0, 같은 덤프 · 같은 채점)**: 소나만(A) 판은 두 녹화 모두
+      통합 판과 `[LOOP]` 줄이 같다. 소나 + 카메라(B), 고치기 전 → 이 판: 매끈 평균 r1 0.117 → 0.148 m · r2 0.239 → 0.217 m,
+      끝 0.292 → 0.358 · 0.430 → 0.414 m(소나만 0.216 · 0.242 / 0.580 · 0.553 m, 편향 DR 0.235 · 0.315 / 0.727 · 0.768 m),
+      넣은 카메라 루프 26 → 28 · 17 → 23, 카메라 루프 오차 중앙 r1 0.26 m · r2 0.55 m. **정답 대비 1 m 넘게 틀린 루프
+      0 → 2 · 0 → 0**(라벨 모호 1 → 0 · 0 → 0): r1 의 224 → 110 · 111(1.04 m · 6.9°, 1.24 m · 5.7°), 실제 재방문에서
+      한 원천 키프레임의 이웃 표적 둘. 고치기 전 판은 224 → 110 을 닮음 RANSAC 인라이어로 낸 자세로 넣어 1 m 안이었다.
+    - **이 판은 오늘 병합하지 않는다**(lead 결정 12-08): 소나 모듈과 같은 채택 기준(명백 틀림 0)에서 r1 의 2 개는 실패다.
+      고치기 전의 0 은 검토가 찾은 결함 둘에 기대 있었다(lead 판단). 하나씩 되돌린 실험(아래)에서 어느 하나만 되돌린
+      판도 0 이 아니다.
+    - **통계량까지 강체 인라이어 수로 바꾼 첫 판(62f8557)은 지시보다 넓었다**: 임계 인라이어 수가 180 → 87 로 내려가 명백
+      틀림 5 · 4(모호 1 · 2), 카메라 루프 50 · 39. 고침 하나씩 되돌린 실험(관문 · 강체 세기 · 귀무 뽑기 · α · 창)에서
+      강체 세기만 그 증가를 되돌렸다(1 · 0). lead 가 결과 전에 쓰인 지시 그대로인 이 판(통계량 = RANSAC 인라이어 수)을
+      골랐다. 실험 기록 krit tracks/camera-loop.md §8.1.
+    - **잔디깎기 r1 · r2 는 떼어 둔 판정 녹화인데 이 실험에서 그 정답을 보았다** — 이 녹화로는 더 맞추지 않는다. 다음 진단
+      · 설계는 eval-a · eval-b 로만(krit tracks/camera-loop.md §9).
     - 기존 카메라 끝-끝 시험 둘(`test_end_to_end_camera_closes_loops_the_sonar_cannot` ·
       `test_camera_candidates_wait_for_the_camera_null`)은 고친 뒤 카메라 루프 0 으로 실패했다: 가짜 카메라의 자국(12 m)이
       카메라 창이 덮는 이동(10 m)보다 길어 2 의 고침으로 창 안 루프가 모두 한 측정이 되었고, 가짜의 수준(0.05)이 귀무

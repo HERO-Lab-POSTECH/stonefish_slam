@@ -71,7 +71,7 @@ def test_birds_eye_registration_recovers_the_relative_pose(cpr):
     fb = g.features(img_b, h, Rb)
     z, n, inl = cpr.register(fb, fa, gate=0.1)
     e = gtsam.Pose2(*A).between(gtsam.Pose2(*B)).between(gtsam.Pose2(*z))
-    assert n > 100 and len(inl) == n
+    assert n > 100 and abs(len(inl) - n) <= 0.05 * n   # a rigid pair: the rigid refit keeps the RANSAC set
     assert np.hypot(e.x(), e.y()) < 0.05 and abs(e.theta()) < np.radians(0.5), (z, n)
     # the floor points lie where the camera sees the floor (the module's measured footprint)
     assert 1.5 < np.percentile(fb[0][:, 0], 5) and np.percentile(fb[0][:, 0], 95) < 14.5
@@ -229,17 +229,19 @@ def test_levels_derive_from_the_loop_confidence(cpr):
     assert rec.gate == pytest.approx(np.sqrt(chi2.ppf(0.99, 2)) * 0.5)
 
 
-def test_inliers_are_the_rigid_fits_not_the_similarity_ransacs(cpr):
-    """Review #5: floor points 3 % larger in one image fit a similarity well, a rigid transform not:
-    the count and the points the covariance uses are those within the gate of a rigid fit (the
-    refit on them moves the transform a little, so their residuals stay near the gate, not under it)."""
+def test_covariance_points_are_the_rigid_fits_the_count_the_ransacs(cpr):
+    """Review #5 (as written: the covariance's n from the rigid refit's inliers): floor points 3 %
+    larger in one image fit a similarity well, a rigid transform not. The count — the significance
+    statistic — stays the RANSAC inlier count; the points the pose and covariance use are those
+    within the gate of a rigid fit (the refit on them moves the transform a little, so their residuals
+    stay near the gate, not under it)."""
     rng = np.random.default_rng(6)
     n = 300
     A = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
     des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
     B = 1.03 * A + [0.5, 0.2] + rng.normal(scale=0.01, size=A.shape)
     z, k, inl = cpr.register((A, des), (B, des), gate=0.1)
-    assert z is not None and 3 <= k < 0.8 * n and len(inl) == k
+    assert z is not None and k >= 0.95 * n and 3 <= len(inl) < 0.8 * n
     c, s = np.cos(z[2]), np.sin(z[2])
     idx = [int(np.flatnonzero((A == p).all(1))[0]) for p in inl]
     res = np.hypot(*(B[idx] - np.c_[z[0] + c * inl[:, 0] - s * inl[:, 1], z[1] + s * inl[:, 0] + c * inl[:, 1]]).T)

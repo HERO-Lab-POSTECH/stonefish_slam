@@ -9,9 +9,10 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
    The ``top_k`` best-scoring keyframes of a set are verified (``top_k`` is a compute bound).
 2. **Registration** — the left image remapped onto the level floor at the altitude and turned by the
    roll and pitch (a bird's-eye image, ``GroundImage``); ORB on it gives floor points in metres, body
-   frame. A 2-D rigid fit on cross-checked matches: RANSAC, then a rigid (Kabsch) refit, whose
-   inliers — residual within the gate — are the registration's inliers and the refit's points. The
-   gate is sqrt(chi2_2(confidence)) x ``ground_sigma``, the loop module's level. ``ground_sigma`` is
+   frame. A 2-D rigid fit on cross-checked matches: RANSAC (similarity model), whose inlier count is
+   the significance statistic (3), then a rigid (Kabsch) refit whose own inliers — residual within
+   the gate — give the pose and the covariance's points (4). The gate is
+   sqrt(chi2_2(confidence)) x ``ground_sigma``, the loop module's level. ``ground_sigma`` is
    the floor-point noise, fitted without ground truth: consecutive keyframes, their dead-reckoning
    relative pose, Gaussian + uniform mixture by EM (``ground_residuals`` / ``em_sigma``).
 3. **Significance** — the inlier count against an empirical null. The loop module splits the
@@ -192,7 +193,8 @@ def register(fi, fj, gate: float):
     Cross-checked matches, RANSAC (similarity model, ``gate`` m; maxIters 2000 and confidence 0.999
     are computation settings) for the initial set, a rigid (Kabsch) refit on it, then the rigid
     model's own inliers — matches with residual <= ``gate`` — and the refit on those.
-    Returns (x, y, theta) or None, the inlier count of the rigid refit, and its source points.
+    Returns (x, y, theta) or None; the RANSAC inlier count — the significance statistic, the same
+    count for null draws and candidates; and the rigid refit's inlier source points (the covariance's).
     """
     if fi is None or fj is None:
         return None, 0, None
@@ -206,15 +208,15 @@ def register(fi, fj, gate: float):
     if M is None:
         return None, 0, None
     inl = inl.ravel().astype(bool)
-    if inl.sum() < 3:
-        return None, int(inl.sum()), None
+    n_ransac = int(inl.sum())
+    if n_ransac < 3:
+        return None, n_ransac, None
     R, t = _kabsch(a[inl], b[inl])
     inl = np.hypot(*(b - (a @ R.T + t)).T) <= gate
-    n = int(inl.sum())
-    if n < 3:
-        return None, n, None
+    if inl.sum() < 3:
+        return None, n_ransac, None
     R, t = _kabsch(a[inl], b[inl])
-    return np.array([t[0], t[1], np.arctan2(R[1, 0], R[0, 0])]), n, a[inl]
+    return np.array([t[0], t[1], np.arctan2(R[1, 0], R[0, 0])]), n_ransac, a[inl]
 
 
 def rigid_information(A: np.ndarray) -> np.ndarray:
