@@ -8,6 +8,8 @@ Based on: "Fourier-based Registration for Robust Forward-looking Sonar Mosaicing
 Completely independent module - no ROS2 or ICP dependencies.
 """
 
+import functools
+import os
 import numpy as np
 from scipy.interpolate import interp1d
 import scipy.fft as _sfft
@@ -15,6 +17,55 @@ from typing import Tuple, Dict, Any, Optional
 import warnings
 
 from stonefish_slam.utils.sonar import OculusProperty
+
+
+def usable_cpu_count(cgroup_root: str = '/sys/fs/cgroup', proc_cgroup: str = '/proc/self/cgroup',
+                     affinity: Optional[int] = None) -> int:
+    """CPUs this process can keep busy at once: its CPU affinity, capped by a CFS quota.
+
+    The worker count of every scipy.fft call here. `workers=-1` means `os.cpu_count()`, every CPU
+    of the host. Held to fewer by a CPU quota (`docker run --cpus=N`, a systemd CPUQuota), that many
+    threads spend the quota early in each period and the kernel then stops every thread of the
+    group — the navigation output and the middleware threads too — until the next period. Offline at
+    1 CPU (krit tracks/throughput.md) the FFT seed took twice as long with the host's 28 threads as
+    with one, the numbers bit for bit the same (pocketfft gives each 1-D transform to one thread).
+
+    The quota is the cgroup v2 `cpu.max` of this process's cgroup and of each ancestor, the smallest
+    one, rounded down (a fractional CPU is left to the other threads), one at least.
+    ponytail: cgroup v1 (`cpu.cfs_quota_us`) is not read — there the affinity alone counts, as
+    before this function; read the v1 cpu controller's quota if a v1 host runs the node under one.
+
+    Args:
+        cgroup_root: where the cgroup v2 hierarchy is mounted.
+        proc_cgroup: this process's cgroup membership (`0::<path>` on cgroup v2).
+        affinity: CPUs in the affinity mask; None reads `os.sched_getaffinity(0)`.
+
+    Returns:
+        int: the worker count, >= 1.
+    """
+    n = len(os.sched_getaffinity(0)) if affinity is None else int(affinity)
+    try:
+        with open(proc_cgroup) as f:
+            path = next((line[3:].strip() for line in f if line.startswith('0::')), None)
+    except OSError:
+        path = None
+    if path is not None:
+        parts = [p for p in path.split('/') if p]
+        for depth in range(len(parts), -1, -1):
+            try:
+                with open(os.path.join(cgroup_root, *parts[:depth], 'cpu.max')) as f:
+                    quota, period = f.read().split()[:2]
+                if quota != 'max':
+                    n = min(n, int(quota) // int(period))
+            except (OSError, ValueError, ZeroDivisionError):
+                continue
+    return max(1, n)
+
+
+@functools.lru_cache(maxsize=None)
+def _fft_workers() -> int:
+    """`usable_cpu_count()`, read once per process."""
+    return usable_cpu_count()
 
 
 class FFTLocalizer:
@@ -77,7 +128,8 @@ class FFTLocalizer:
         self.verbose = verbose
 
         if self.verbose:
-            print(f"[FFTLocalizer] Initialized with verbose=True, tilt={oculus.tilt_angle_deg}°", flush=True)
+            print(f"[FFTLocalizer] Initialized with verbose=True, tilt={oculus.tilt_angle_deg}°, "
+                  f"fft workers={_fft_workers()}", flush=True)
 
         # Rotation erosion mask parameters
         self.rot_erosion_iterations = rot_erosion_iterations
@@ -456,7 +508,7 @@ class FFTLocalizer:
         v[:, -1] += u[:, 0] - u[:, -1]    # Right col: left - right
 
         # Step 2: Solve Poisson equation via FFT
-        v_fft = _sfft.fft2(v, workers=-1)
+        v_fft = _sfft.fft2(v, workers=_fft_workers())
 
         q = np.arange(M).reshape(M, 1)
         r = np.arange(N).reshape(1, N)
@@ -467,7 +519,7 @@ class FFTLocalizer:
         s_fft[0, 0] = 0  # DC component is zero
 
         # Step 3: Periodic = original - smooth
-        s = np.real(_sfft.ifft2(s_fft, workers=-1))
+        s = np.real(_sfft.ifft2(s_fft, workers=_fft_workers()))
         return u - s
 
     def compute_phase_correlation(self,
@@ -500,11 +552,12 @@ class FFTLocalizer:
         # Compute 2D FFT (no fftshift - standard phase correlation)
         # scipy.fft 는 numpy.fft 와 같은 결과를 내면서 스레드를 쓴다 — 1028x1422
         # 에서 49.9 → 3.9 ms (실측 2026-09-02). 회전 후보 K 개마다 도는 변환이라
-        # 이 한 줄이 K=9 의 온라인 성립 여부를 갈랐다.
+        # 이 한 줄이 K=9 의 온라인 성립 여부를 갈랐다. 스레드 수는 이 프로세스가 쓸 수
+        # 있는 CPU 수다(`usable_cpu_count` — 호스트 CPU 수만큼 띄우면 CPU 몫에서 느려진다).
         # f1 이 주어지면 img1 의 변환을 건너뛴다. 회전 후보 K 개를 시험하는 동안
         # img1 쪽은 한 번도 바뀌지 않으므로 K-1 회가 순수 낭비다.
-        F1 = _sfft.fft2(img1, workers=-1) if f1 is None else f1
-        F2 = _sfft.fft2(img2, workers=-1)
+        F1 = _sfft.fft2(img1, workers=_fft_workers()) if f1 is None else f1
+        F2 = _sfft.fft2(img2, workers=_fft_workers())
 
         # Compute cross power spectrum
         cross_power = F1 * np.conj(F2)
@@ -519,7 +572,7 @@ class FFTLocalizer:
 
         # Inverse FFT to get PCM
         # fftshift applied AFTER ifft2 for peak detection at center
-        pcm = _sfft.ifft2(cross_power_spectrum, workers=-1)
+        pcm = _sfft.ifft2(cross_power_spectrum, workers=_fft_workers())
         pcm = np.abs(pcm)
         pcm = np.fft.fftshift(pcm)
 
@@ -1091,7 +1144,7 @@ class FFTLocalizer:
         n1 = self._trans_prep(p1)
         return {
             'img1_norm': n1,
-            'f1': _sfft.fft2(n1, workers=-1),
+            'f1': _sfft.fft2(n1, workers=_fft_workers()),
             'img2_padded': p2,
             'center': (h - 1 + pad, w // 2 + pad),
         }
