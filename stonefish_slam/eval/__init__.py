@@ -9,5 +9,6 @@ so they load without rclpy; only `bag_io` needs rosbag2_py.
     bag_io      trajectories straight from bag topics
     noise_calibration  navigation density q and ICP covariance scale from the
                 `[INSTR] kf` log, with or without a reference trajectory
+    map_reference  scene mesh -> height field · seabed · object volumes, M1a · M1b (camera-sonar map lane)
     python3 -m stonefish_slam.eval --help    command line
 """
