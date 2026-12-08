@@ -54,7 +54,7 @@ All notable changes to this project will be documented in this file.
   `odom_type: odometry` 이면 함께 만들어지며, 영상이 오지 않으면 아무것도 하지 않는다(소나만으로 돈다).
   - 키프레임마다: 왼쪽 영상의 ORB 낱말 가방(낱말장 `config/camera_vocabulary.npz` — eval-a-r1 + eval-b-r1 영상으로 학습,
     `scripts/train_camera_vocabulary.py`) → 카메라 자국을 차량이 떠난 키프레임 중 점수 상위 `loop.camera.top_k`(5) →
-    조감도(DVL 고도의 수평 바닥에 추측항법 자세의 롤 · 피치로 펼친 왼쪽 영상) ORB 점의 2-D 강체 RANSAC → 인라이어 수를
+    조감도(DVL 고도의 수평 바닥에 항법 자세의 롤 · 피치로 펼친 왼쪽 영상) ORB 점의 2-D 강체 RANSAC → 인라이어 수를
     경험 귀무(그래프 사전에서 카메라 자국 기대 겹침이 0 인 키프레임과의 같은 정합, 쌍마다 한 번)에 견줘
     p ≤ `loop.camera.alpha`(0.001) → 소나와 같은 χ² 관문 · PCM 창 · 삽입(`add_icp_factor`, robust). 풀이 최소
     (1/α − 1 = 999)에 닿기 전 후보는 소나처럼 PCM 밖에서 기다렸다가 다시 검정한다. PCM 독립 세기에서 카메라 루프와
@@ -77,14 +77,25 @@ All notable changes to this project will be documented in this file.
     `--camera-calibrate`. 새 도구 `scripts/camera_keyframes_offline.py`(덤프 키프레임마다 카메라 입력) ·
     `scripts/camera_bag.py`. 계수 `cam_null_warmup` · `cam_no_structure` · `cam_input_*`(`[INSTR] loop`), 키프레임마다
     `[LOOPCAM] key=… stage=time` 한 줄.
-  - 알려진 한계: 키프레임 콜백 안에서 동기로 돈다 — 키프레임당 카메라 시도 중앙 0.6 s, 귀무 준비 중(첫 약 50
-    키프레임) 최대 3 s(오프라인 1 코어, 서버 부하 40–50, 키프레임 간격 약 2.1 s). 작업 스레드로 옮기는 것은 다음 일.
+  - 영상의 자세 · 시각: 영상 시각의 롤 · 피치와 D(키프레임 → 영상 시각)는 노드의 항법 짝짓기 기록
+    (`SonarNavPairer.pose_at`, 새)에서 읽는다 — 키프레임이 짝지어진 바로 그 추측항법 표본. 입력이 따로 추측항법을
+    구독하면 키프레임 처리와 같은 기본 콜백 그룹이라 밀려서 라이브 재생 첫 시도에서 키프레임 110 개 중 95 개가 자세를
+    못 찾았다(이 판에서 166 중 0).
+  - 라이브 재생(잔디깎기 r1 · r2 편향 bag, 스테레오 재생, 한 판씩): 정답 대비 평균 위치 오차(앞 30 s 창 SE(2) 맞춤)
+    0.209 · 0.177 m(같은 런의 추측항법 0.280 · 0.240 m), 끝 0.331 · 0.422 m(0.695 · 0.654 m). 넣은 루프 소나 11 · 18,
+    카메라 2 · 1, 정답 대비 틀린 루프 0. 한 판씩이라 효과로 읽지 않는다.
+  - 알려진 한계: 키프레임 콜백 안에서 동기로 돈다 — 키프레임당 카메라(항목 + 시도) 라이브 중앙 0.37 s, p90
+    0.84–1.0 s, 귀무 준비 중(첫 약 50 키프레임) 중앙 0.7–0.8 s(오프라인 1 코어에서는 중앙 0.6 s, 최대 3 s). 라이브
+    재생에서 키프레임이 162 · 160 개로, 같은 bag 의 소나만 라이브(274 · 286)의 0.6 배였다(키프레임 간격 중앙 4.3 s 대
+    2.2 s, 앞단 처리 1.8 s 대 1.2 s, 시작 시 서버 부하 45 대 13 — 카메라 몫과 부하 몫을 가르지 않음). 작업 스레드로
+    옮기는 것은 다음 일.
     σ_g 가 장면마다 다르다(A/B 0.45–0.68 m, 잔디깎기 0.34–0.40 m). 같은 방향 재방문만 닫는다(교차 · 반대 방향은 조감도
     정합이 못 맞춘다). 영상 시각 어긋남(`camera_vo.time_offset`)은 쓰지 않는다(약 1–2 cm). 키프레임 항목을 모두
     기억한다(키프레임당 약 85 kB).
   - 시험: `test_camera_place_recognition.py` 8(그린 바닥 영상으로 조감도 정합 · D 옮김 · 검색, 귀무 산술 · 뽑기, 공분산
     몬테카를로, EM · 배율 맞춤, 낱말장), `test_loop_closure.py` 의 카메라 시험 둘을 새 원천으로 바꿈,
-    `test_loop_enable_wiring.py` 하나(만들어지는 자리 · 키프레임 공급 순서 · 파라미터 · 낱말장 파일). 전체 492 통과 · 4 건너뜀(light).
+    `test_loop_enable_wiring.py` 하나(만들어지는 자리 · 키프레임 공급 순서 · 파라미터 · 낱말장 파일), 영상 고르기 ·
+    `pose_at` 둘. 전체 497 통과 · 4 건너뜀(light, 통합 판 3844472 위).
 
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
