@@ -276,52 +276,6 @@ class Keyframe(object):
         return points.dot(H[:3, :3].T) + H[:3, 3]
 
 
-class DeadReckoningPoseView(object):
-    """Read-only Keyframe view whose ``pose``/``pose3`` are the dead reckoning ones.
-
-    The mappers (``core/mapping_2d.py``, ``core/mapping_3d.py``) read ``kf.pose`` and
-    ``kf.pose3``, i.e. the factor graph estimate. Wrapping a keyframe in this view hands
-    them the raw odometry pose instead, while the keyframe itself -- and therefore
-    localization, the published pose and the trajectory -- stays untouched. This is
-    what ``mapping.pose_source: 'odom'`` selects.
-
-    Every other attribute (``image``, ``sonar_time``, ``time``, ``key`` ...) is
-    delegated to the wrapped keyframe, so ``hasattr`` checks in the mappers behave the
-    same as on a real :class:`Keyframe`.
-    """
-
-    __slots__ = ('_keyframe',)
-
-    def __init__(self, keyframe: Keyframe):
-        """Class constructor
-
-        Args:
-            keyframe (Keyframe): the keyframe to expose with its dead reckoning pose
-        """
-        self._keyframe = keyframe
-
-    @property
-    def pose(self) -> gtsam.Pose2:
-        """gtsam.Pose2: dead reckoning 2d pose of the wrapped keyframe"""
-        return self._keyframe.dr_pose
-
-    @property
-    def pose3(self) -> gtsam.Pose3:
-        """gtsam.Pose3: dead reckoning 3d pose of the wrapped keyframe"""
-        return self._keyframe.dr_pose3
-
-    def __getattr__(self, name: str):
-        """Delegate every non-pose attribute to the wrapped keyframe
-
-        Args:
-            name (str): attribute name
-
-        Returns:
-            The attribute value on the wrapped keyframe
-        """
-        return getattr(object.__getattribute__(self, '_keyframe'), name)
-
-
 class InitializationResult(object):
     """Stores everything needed to attempt global ICP"""
 

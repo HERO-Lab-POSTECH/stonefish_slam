@@ -23,10 +23,7 @@
 # commands stay valid (stacking it changes nothing on the simulator).
 /**:
   ros__parameters:
-    ssm.fuse_odometry: true
-    ssm.icp_covariance: 'point_to_line'
     ssm.icp_covariance_scale: 970.7
     ssm.icp_robust_c: 2.3849
-    odom_covariance: 'random_walk'
     odom_noise_density: [1.12e-3, 1.0e-3, 6.17e-3]
     odom_heading_sigma: 4.36e-3

@@ -75,7 +75,6 @@ def make_mapper(load_module):
             m.range_min = 0.5
             m.p2c_cache = None
             m.intensity_threshold = THRESHOLD
-            m.fusion_mode = 'ema'
             m.sonar_tilt_rad = 0.0
             m.map_resolution = 0.1
             # 소나 범위(15 m)보다 훨씬 넓은 고정 경계 — _expand_map 미발동
@@ -172,47 +171,3 @@ def test_farthest_mapped_point_reaches_range_max(make_mapper):
     # 맵 격자 한 칸(0.1 m) 오차 허용 — map_row가 int로 잘린다.
     assert farthest_x == pytest.approx(expected, abs=m.map_resolution), \
         f'최원거리가 {farthest_x:.3f} m, range_max 부근({expected:.3f} m)이어야 한다'
-
-
-# --- fusion_mode='max' (김민종 v2.7 이식) ------------------------------------
-# max-hold 는 "셀이 지금까지의 가장 강한 관측을 유지한다". 같은 두 프레임을 EMA 로
-# 넣으면 255→178 은 약 213, 178→255 는 약 166 이 되므로 아래 기대값과 갈린다.
-
-def test_max_fusion_weak_pass_does_not_erode_a_strong_cell(make_mapper):
-    m = make_mapper()
-    m.fusion_mode = 'max'
-    m._accumulate_keyframe_into_map(_Pose(), _uniform_polar(255), sample_step=1)
-    m._accumulate_keyframe_into_map(_Pose(), _uniform_polar(178), sample_step=1)
-    assert m.global_map_accum.max() == pytest.approx(255.0, abs=0.01), \
-        '약한 재관측이 강한 셀을 깎았다 — max-hold 가 아니다'
-
-
-def test_max_fusion_strong_pass_overwrites_a_weak_cell(make_mapper):
-    m = make_mapper()
-    m.fusion_mode = 'max'
-    m._accumulate_keyframe_into_map(_Pose(), _uniform_polar(178), sample_step=1)
-    assert m.global_map_accum.max() == pytest.approx(_normalized(178.0), abs=0.1)
-    m._accumulate_keyframe_into_map(_Pose(), _uniform_polar(255), sample_step=1)
-    assert m.global_map_accum.max() == pytest.approx(255.0, abs=0.01)
-
-
-def test_unknown_fusion_mode_is_rejected(make_mapper):
-    mapper_cls = type(make_mapper())
-    with pytest.raises(ValueError):
-        mapper_cls(fusion_mode='median')
-
-
-def test_max_fusion_keeps_the_strongest_sample_within_one_frame(make_mapper):
-    """두 fan 픽셀(255 다음 120)을 같은 셀에 떨어뜨린다 — 셀은 255 를 가져야 한다.
-
-    fancy-index 대입(`map_flat[idx] = ...`)이면 마지막 샘플(120 → 32.9)이 남는다.
-    `np.maximum.at` 은 모든 샘플을 적용한다(P4_FLAGS 'fusion_mode max 의 프레임 내부 중복 셀').
-    """
-    m = make_mapper()
-    m.fusion_mode = 'max'
-    fan = np.array([[255], [120]], dtype=np.uint8)   # 행 0 이 먼저 쓰이고 행 1 이 덮는다
-    # 0.01 m 픽셀이면 두 행이 0.515 / 0.505 m — 0.1 m 셀 하나에 같이 떨어진다.
-    m.polar_to_cartesian_image = lambda img, rng, fov: (fan, 0.01)
-    m._accumulate_keyframe_into_map(_Pose(), fan, sample_step=1)
-    assert m.global_map_count.max() == 2, '전제: 두 샘플이 같은 셀이어야 한다'
-    assert m.global_map_accum.max() == pytest.approx(255.0, abs=0.01)

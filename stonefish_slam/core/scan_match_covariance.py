@@ -32,7 +32,7 @@ Navigation increment — random walk in time
 ------------------------------------------
 Dead reckoning integrates rates, so the error of the increment between two
 keyframes grows with the time between them: Cov = diag(q)^2 * dt, q per sqrt(s)
-from the navigation sensor's specification. Only with odom_covariance: random_walk.
+from the navigation sensor's specification.
 
 Pure numpy + scipy.
 """

@@ -29,7 +29,7 @@ from stonefish_slam.core.nav_covariance import agreement_d2, increment_position_
 from stonefish_slam.core.scan_match_covariance import (
     icp_hessian_covariance, icp_point_to_line_covariance, outlier_params_from_icp_yaml,
     random_walk_covariance, position_only_precisions)
-from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
+from stonefish_slam.core.types import Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
 from stonefish_slam.core.mapping_3d import SonarMapping3D
 from stonefish_slam.core.feature_extraction import FeatureExtraction
@@ -38,7 +38,6 @@ from stonefish_slam.core.semantic import (
     PendingSemantic, aligned_labels, detection_rows,
     labels_from_detections, landmark_pose_key_is_valid, pixel_to_bearing_range)
 from stonefish_slam.cpp import pcl
-from stonefish_slam.utils.sonar import crop_far_rows, effective_range_geometry
 from stonefish_slam.utils.topics import (
     LOCALIZATION_ODOM_TOPIC, SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
     SLAM_NS, SLAM_ODOM_TOPIC, SLAM_POSE_TOPIC, SLAM_TRAJ_TOPIC)
@@ -56,13 +55,6 @@ def _stamp_to_ns(stamp) -> int:
         exactly.
     """
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-
-
-# Which pose the 2D/3D mappers place every keyframe's sonar image at
-# (parameter `mapping.pose_source`, launch arg `mapping_pose_source`).
-MAPPING_POSE_SOURCE_SLAM = 'slam'  # factor graph estimate: kf.pose / kf.pose3
-MAPPING_POSE_SOURCE_ODOM = 'odom'  # raw odometry: kf.dr_pose / kf.dr_pose3
-MAPPING_POSE_SOURCES = (MAPPING_POSE_SOURCE_SLAM, MAPPING_POSE_SOURCE_ODOM)
 
 
 class SLAMNode(Node):
@@ -134,15 +126,6 @@ class SLAMNode(Node):
         # 경사거리 → 수평거리 투영. legacy | inv_cos_tilt | altitude
         # (core/feature_extraction.py:_project_range 가 규약의 정본)
         self.declare_parameter('sonar.projection', 'altitude')
-        # Effective range limit (m). 0 = use the full recorded range. Below
-        # sonar.range_max, the far rows of every polar image are cropped and
-        # sonar.num_bins / sonar.range_max shrink to match, so features, FFT and
-        # the 2D/3D maps all see a sonar with the shorter range. Motivation (v2.7
-        # bag): the 30-40 m band carries <2% of the feature pixels but plenty of
-        # low-intensity haze that pollutes the maps.
-        self.declare_parameter('sonar.effective_range_max', 0.0)
-        # Must run before FeatureExtraction and init_node read the sonar geometry.
-        self.sonar_crop_num_bins = self._apply_effective_range()
 
         # Feature extraction parameters (slam.yaml: feature section)
         self.declare_parameter('CFAR.Ntc', 20)
@@ -181,11 +164,8 @@ class SLAMNode(Node):
         self.declare_parameter('ssm.max_rotation', 0.5236)
         self.declare_parameter('ssm.target_frames', 3)
         # Fusion of navigation and scan matching (config/slam.yaml documents the values).
-        self.declare_parameter('ssm.fuse_odometry', False)
-        self.declare_parameter('ssm.icp_covariance', 'fixed')
         self.declare_parameter('ssm.icp_covariance_scale', 1.0)
         self.declare_parameter('ssm.icp_robust_c', 0.0)
-        self.declare_parameter('odom_covariance', 'fixed')
         self.declare_parameter('odom_noise_density', [0.0, 0.0, 0.0])
         # Absolute heading of the navigation input, rad 1 sigma; 0 = off (config/slam.yaml).
         self.declare_parameter('odom_heading_sigma', 0.0)
@@ -213,11 +193,6 @@ class SLAMNode(Node):
         self.declare_parameter('mapping_2d.map_size', [4000, 4000])
         self.declare_parameter('mapping_2d.map_update_interval', 1)
         self.declare_parameter('mapping_2d.intensity_threshold', 10)
-        # Cell fusion: 'ema' (default, smooth) or 'max' (max-hold, keeps strong targets)
-        self.declare_parameter('mapping_2d.fusion_mode', 'ema')
-        # Pose the maps are built on: 'slam' (factor graph) or 'odom' (raw DR).
-        # 'odom' only changes the maps -- localization keeps running as usual.
-        self.declare_parameter('mapping.pose_source', MAPPING_POSE_SOURCE_SLAM)
         self.declare_parameter('mapping_3d.map_3d_voxel_size', 0.2)
         self.declare_parameter('mapping_3d.min_probability', 0.6)
         self.declare_parameter('mapping_3d.log_odds_occupied', 2.0)
@@ -388,39 +363,6 @@ class SLAMNode(Node):
         # Initialize node parameters and subscribers/publishers
         self.init_node()
 
-    def _apply_effective_range(self):
-        """Shrinks the declared sonar geometry to sonar.effective_range_max.
-
-        Returns:
-            int | None: the row count every polar image is cropped to, or None
-            when the limit is off (the default) — then nothing is cropped anywhere.
-        """
-        effective = self.get_parameter('sonar.effective_range_max').value
-        range_min = self.get_parameter('sonar.range_min').value
-        range_max = self.get_parameter('sonar.range_max').value
-        num_bins = self.get_parameter('sonar.num_bins').value
-        geometry = effective_range_geometry(range_min, range_max, num_bins, effective)
-        if geometry is None:
-            if effective:
-                self.get_logger().warn(
-                    f"sonar.effective_range_max={effective} ignored: it must lie inside "
-                    f"({range_min}, {range_max}) m, crop at least one row and keep at least 2 bins")
-            return None
-        new_bins, new_range_max, crop = geometry
-        results = self.set_parameters([
-            Parameter('sonar.num_bins', value=new_bins),
-            Parameter('sonar.range_max', value=new_range_max),
-        ])
-        failed = [r.reason for r in results if not r.successful]
-        if failed:
-            # set_parameters reports a rejected value instead of raising. Going on
-            # would crop the images while every consumer keeps the old geometry.
-            raise RuntimeError(f"effective range: sonar geometry not updated: {failed}")
-        self.get_logger().info(
-            f"Effective sonar range: {new_range_max:.1f} m (cropping {crop} far rows, "
-            f"{num_bins} -> {new_bins} bins; recorded range was {range_max:.1f} m)")
-        return new_bins
-
     def init_node(self, ns="~") -> None:
         """Configures the SLAM node
 
@@ -519,35 +461,23 @@ class SLAMNode(Node):
             self.get_logger().info(f"SSM: {self.localization.ssm_params.enable}")
 
         # How navigation and scan matching enter the graph (see config/slam.yaml).
-        self.ssm_fuse_odometry = bool(self.get_parameter('ssm.fuse_odometry').value)
-        self.ssm_icp_covariance = self.get_parameter('ssm.icp_covariance').value
-        if self.ssm_icp_covariance not in ('fixed', 'point_to_point', 'point_to_line'):
-            raise ValueError(f"ssm.icp_covariance={self.ssm_icp_covariance!r}: "
-                             "expected fixed | point_to_point | point_to_line")
         self.ssm_icp_covariance_scale = float(self.get_parameter('ssm.icp_covariance_scale').value)
         if not self.ssm_icp_covariance_scale > 0.0:
             raise ValueError(f"ssm.icp_covariance_scale={self.ssm_icp_covariance_scale}: must be > 0")
         self.ssm_icp_robust_c = float(self.get_parameter('ssm.icp_robust_c').value)
         if self.ssm_icp_robust_c < 0.0:
             raise ValueError(f"ssm.icp_robust_c={self.ssm_icp_robust_c}: must be >= 0 (0 = off)")
-        self.odom_covariance = self.get_parameter('odom_covariance').value
         self.odom_noise_density = [float(v) for v in self.get_parameter('odom_noise_density').value]
-        if self.odom_covariance not in ('fixed', 'random_walk'):
-            raise ValueError(f"odom_covariance={self.odom_covariance!r}: expected fixed | random_walk")
-        if self.odom_covariance == 'random_walk' and (
-                len(self.odom_noise_density) != 3 or min(self.odom_noise_density) <= 0.0):
-            raise ValueError("odom_covariance: random_walk needs odom_noise_density = three positive "
+        if len(self.odom_noise_density) != 3 or min(self.odom_noise_density) <= 0.0:
+            raise ValueError("odom_noise_density needs three positive "
                              f"values [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)], got {self.odom_noise_density}")
         self.odom_heading_sigma = float(self.get_parameter('odom_heading_sigma').value)
         if self.odom_heading_sigma < 0.0:
             raise ValueError(f"odom_heading_sigma={self.odom_heading_sigma}: must be >= 0 (0 = off)")
-        if self.odom_heading_sigma > 0.0 and self.odom_covariance != 'random_walk':
-            raise ValueError("odom_heading_sigma > 0 needs odom_covariance: random_walk "
-                             "(the increment then carries position only)")
         self.get_logger().info(
-            f"SSM fusion: fuse_odometry={self.ssm_fuse_odometry} icp_covariance={self.ssm_icp_covariance} "
+            f"SSM fusion: icp_covariance=point_to_line "
             f"x{self.ssm_icp_covariance_scale} robust_c={self.ssm_icp_robust_c} "
-            f"odom_covariance={self.odom_covariance} odom_noise_density={self.odom_noise_density} "
+            f"odom_noise_density={self.odom_noise_density} "
             f"odom_heading_sigma={self.odom_heading_sigma}")
 
         # non sequential scan matching parameters (NSSM) aka loop closures (loaded from slam.yaml)
@@ -578,16 +508,6 @@ class SLAMNode(Node):
         # ===== 3D Mapping Parameters ===== (slam.yaml: mapping_3d)
         # ===== Mapping Enable Flags ===== (slam.yaml)
 
-        self.mapping_pose_source = self.get_parameter('mapping.pose_source').value
-        if self.mapping_pose_source not in MAPPING_POSE_SOURCES:
-            raise ValueError(
-                f"Invalid mapping.pose_source: {self.mapping_pose_source} "
-                f"(must be one of {MAPPING_POSE_SOURCES})")
-        self.get_logger().info(
-            f"Mapping pose source: {self.mapping_pose_source}"
-            + (" (raw odometry -- scan matching not applied to the maps)"
-               if self.mapping_pose_source == MAPPING_POSE_SOURCE_ODOM
-               else " (SLAM factor graph estimate)"))
         self.enable_2d_mapping = self.get_parameter('enable_2d_mapping').value
         self.map_update_interval = self.get_parameter('mapping_2d.map_update_interval').value
 
@@ -608,14 +528,6 @@ class SLAMNode(Node):
         # hard-coded 0.2; the parameter is the only source now.
         map_resolution = self.get_parameter('mapping_2d.map_2d_resolution').value
 
-        # Checked even with the 2D map off, so a typo fails at start-up rather
-        # than on the run that first turns the map on.
-        fusion_mode = self.get_parameter('mapping_2d.fusion_mode').value
-        if fusion_mode not in SonarMapping2D.FUSION_MODES:
-            raise ValueError(
-                f"Invalid mapping_2d.fusion_mode: {fusion_mode!r} "
-                f"(must be one of {SonarMapping2D.FUSION_MODES})")
-
         if self.enable_2d_mapping:
             map_size = tuple(self.get_parameter('mapping_2d.map_size').value)
             intensity_threshold = self.get_parameter('mapping_2d.intensity_threshold').value
@@ -626,8 +538,7 @@ class SLAMNode(Node):
                 sonar_range=sonar_config['range_max'],
                 sonar_fov=sonar_config['horizontal_fov'],
                 sonar_tilt_deg=sonar_config['sonar_tilt_deg'],
-                intensity_threshold=intensity_threshold,
-                fusion_mode=fusion_mode
+                intensity_threshold=intensity_threshold
             )
             self.get_logger().info(
                 f"2D Mapping enabled: resolution={map_resolution}m/px, "
@@ -948,12 +859,6 @@ class SLAMNode(Node):
         self.semantic_enable = self.get_parameter('semantic.enable').value
         if not self.semantic_enable:
             return
-        if self.sonar_crop_num_bins is not None:
-            # Detection boxes are pixels of the full image the detector saw; the
-            # cropped geometry would misplace point labels and landmark ranges.
-            raise ValueError(
-                "semantic.enable cannot be combined with sonar.effective_range_max: "
-                "detections are in uncropped image pixels")
 
         # Imported here, not at module scope: the dependency must not be
         # required by a run that has the feature switched off.
@@ -1209,12 +1114,9 @@ class SLAMNode(Node):
             # 프레임마다 다시 읽으면 C++ 옥트리 순회가 M+1 번 돈다.
             cloud = self.mapper_3d.get_point_cloud()
             for frame in self.pending_semantic_map:
-                # Same pose view the map tick used, so a voxel is un-projected
-                # with the transform that placed it (mapping.pose_source).
-                mapped = self.mapping_keyframes([frame])[0]
                 self.semantic_instr['voxels_labeled'] += \
                     self.mapper_3d.label_voxels_from_keyframe(
-                        self.mapper_3d.keyframe_pose_dict(mapped), frame.detections,
+                        self.mapper_3d.keyframe_pose_dict(frame), frame.detections,
                         points=cloud['points'])
 
             points, probs = cloud['points'], cloud['probabilities']
@@ -1593,16 +1495,6 @@ class SLAMNode(Node):
             except Exception as e:
                 self.get_logger().error(f"Failed to convert sonar image: {e}")
 
-        # Effective range: drop the far rows so both images match the shrunk
-        # sonar.num_bins / range_max the mappers and FFT were configured with.
-        if self.sonar_crop_num_bins is not None:
-            if sonar_image is not None:
-                # Copied: keyframes keep this image, and a view would pin the
-                # whole decoded buffer for the life of the keyframe.
-                sonar_image = crop_far_rows(sonar_image, self.sonar_crop_num_bins).copy()
-            if polar_sonar is not None:
-                polar_sonar = crop_far_rows(polar_sonar, self.sonar_crop_num_bins)
-
         # 3. Standard SLAM processing (unified for all modes)
         time = sonar_msg.header.stamp
         dr_pose3 = r2g(odom_msg.pose.pose)
@@ -1788,7 +1680,7 @@ class SLAMNode(Node):
 
             # 5. Update 2D/3D maps immediately (synchronous)
             if (self.enable_2d_mapping or self.enable_3d_mapping) and (len(self.fg.keyframes) - self.last_map_update_kf >= self.map_update_interval):
-                new_keyframes = self.mapping_keyframes(self.fg.keyframes[self.last_map_update_kf:])
+                new_keyframes = self.fg.keyframes[self.last_map_update_kf:]
 
                 if new_keyframes:
                     try:
@@ -2047,25 +1939,6 @@ class SLAMNode(Node):
         cloud_msg.header.frame_id = "world_ned"
         self.cloud_pub.publish(cloud_msg)
 
-    def mapping_keyframes(self, keyframes: list) -> list:
-        """Return the keyframes the mappers should read poses from.
-
-        With `mapping.pose_source: 'slam'` (default) the keyframes are handed over
-        unchanged, so the maps follow the factor graph estimate. With `'odom'` each
-        keyframe is wrapped in a DeadReckoningPoseView so the mappers project from the
-        raw odometry pose instead. Nothing else changes: localization keeps running
-        and the published pose/trajectory remain the SLAM estimate in both cases.
-
-        Args:
-            keyframes (list): Keyframe objects, in factor graph order
-
-        Returns:
-            list: keyframes (or DeadReckoningPoseView wrappers) for the mappers
-        """
-        if self.mapping_pose_source == MAPPING_POSE_SOURCE_ODOM:
-            return [DeadReckoningPoseView(kf) for kf in keyframes]
-        return list(keyframes)
-
     def add_sequential_scan_matching(self, keyframe: Keyframe) -> None:
         """Perform sequential scan matching and add to factor graph.
 
@@ -2233,7 +2106,7 @@ class SLAMNode(Node):
 
         # Uncertainty of the converged match (Gauss-Newton Hessian at the
         # solution, point-to-point and point-to-line). Always computed for the
-        # [INSTR] kf record; reaches the graph only through ssm.icp_covariance.
+        # [INSTR] kf record; the graph takes the point-to-line one.
         hess = {'point_to_point': None, 'point_to_line': None}
         if icp_converged:
             est = ret2.estimated_transform
@@ -2248,7 +2121,7 @@ class SLAMNode(Node):
         if ret2.status:
             self.instr['icp_factor_added'] += 1   # I3 — factor graph 의 실제 구성비
             icp_cov = ret2.cov
-            chosen = hess.get(self.ssm_icp_covariance)
+            chosen = hess['point_to_line']
             if chosen is not None:
                 icp_cov = self.ssm_icp_covariance_scale * chosen['cov']
             self.fg.add_icp_factor(
@@ -2260,22 +2133,15 @@ class SLAMNode(Node):
             )
 
             ret2.inserted = True
-            if self.ssm_fuse_odometry:
-                # Navigation measured the same increment: it enters as a second
-                # factor on the same pair, so the solution weighs the two by their
-                # covariances instead of discarding navigation. The new pose starts
-                # at the navigation prediction (keyframe.pose): ISAM2 linearizes
-                # there and evaluates the ICP factor's robust kernel there. Starting
-                # at the ICP result would put that factor's residual at zero, and a
-                # wrong registration would keep full weight (ISAM2 relinearizes
-                # only every relinearizeSkip updates).
-                self.fg.add_odometry_factor(keyframe, odom_model, insert_value=True)
-            else:
-                # Add initial guess for new pose
-                target_pose = self.fg.keyframes[ret2.target_key].pose
-                self.fg.values.insert(
-                    X(ret2.source_key), target_pose.compose(ret2.estimated_transform)
-                )
+            # Navigation measured the same increment: it enters as a second
+            # factor on the same pair, so the solution weighs the two by their
+            # covariances instead of discarding navigation. The new pose starts
+            # at the navigation prediction (keyframe.pose): ISAM2 linearizes
+            # there and evaluates the ICP factor's robust kernel there. Starting
+            # at the ICP result would put that factor's residual at zero, and a
+            # wrong registration would keep full weight (ISAM2 relinearizes
+            # only every relinearizeSkip updates).
+            self.fg.add_odometry_factor(keyframe, odom_model, insert_value=True)
         else:
             # Fall back to odometry
             self.instr['odom_factor_fallback'] += 1   # I3
@@ -2298,9 +2164,9 @@ class SLAMNode(Node):
 
     def _navigation_increment_cov(self, keyframe: Keyframe):
         """Covariance (x, y, theta) of the navigation increment previous keyframe -> `keyframe`,
-        or None for odom_covariance: fixed (or an empty interval). Used by the graph's navigation
+        or None for an empty interval. Used by the graph's navigation
         factor and by the FFT gate, so both see the same uncertainty."""
-        if self.odom_covariance != 'random_walk' or not self.fg.keyframes:
+        if not self.fg.keyframes:
             return None
         dt = (_stamp_to_ns(keyframe.time) - _stamp_to_ns(self.fg.current_keyframe.time)) * 1e-9
         if dt <= 0.0:
@@ -2320,7 +2186,7 @@ class SLAMNode(Node):
         """Noise model of the navigation increment previous keyframe -> `keyframe`.
 
         Returns:
-            None for odom_covariance: fixed (the slam_odom_noise model is used),
+            None for an empty interval (the slam_odom_noise model is used),
             otherwise a Gaussian with the random-walk covariance over the
             keyframe interval (core/scan_match_covariance.py).
         """

@@ -68,11 +68,6 @@
       # tilt30 프로그램 확정값 — legacy 대비 bag 재생 2D mean err 19.888 → 2.741 m.
       # 개선을 만든 두 파라미터 중 하나다(다른 하나는 icp.yaml 의 trim ratio).
       projection: altitude
-      # Effective maximum range (m, float). 0.0 = off: the full recorded range, nothing cropped.
-      # Inside (range_min, range_max) the far rows of every polar image are cropped and num_bins /
-      # range_max shrink to match, so features, FFT and both maps see a shorter sonar.
-      # Not combinable with semantic.enable (detections are in uncropped pixels).
-      effective_range_max: 0.0
 
     # ==================== Feature extraction (CFAR, internal to slam_node) ====================
     CFAR:
@@ -105,16 +100,18 @@
                                   # 항상 None 이었다. 대입 순서를 고쳐 되살렸고, 옛 하드코딩
                                   # 값 0.1(~5.7°/s)은 검증된 적이 없으므로 기본값은 끔이다.
     slam_prior_noise: [0.1, 0.1, 0.01]  # [x_sigma_m, y_sigma_m, theta_sigma_rad] initial pose
-    slam_odom_noise: [0.2, 0.2, 0.02]   # dead-reckoning factor
-    slam_icp_noise: [0.1, 0.1, 0.01]    # ICP factor
+    # Not the sigmas of the graph's factors (those are the covariances below). slam_odom_noise: window
+    # (5 sigma) and cost scale of the SSM global initialisation, the factor / FFT-gate covariance when a
+    # keyframe interval is empty, and the stand-in when the point-to-line covariance is degenerate.
+    # slam_icp_noise: lower bound of the sampled ICP covariance (the loop search).
+    slam_odom_noise: [0.2, 0.2, 0.02]
+    slam_icp_noise: [0.1, 0.1, 0.01]
     # Covariance of the navigation (dead-reckoning) increment between keyframes:
-    #   fixed        slam_odom_noise above (the behaviour before 2026-12-08)
-    #   random_walk  (default since 2026-12-08) the covariance the navigation reports with each
-    #                message (dead_reckoning.py propagates it, core/nav_covariance.py: it grows over
-    #                a DVL dropout); diag(odom_noise_density)^2 * dt when the navigation reports none
-    #                (e.g. /lig_nav). odom_noise_density = [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)]
-    #                from the navigation sensor's spec (profiles must say where their numbers come
-    #                from). core/scan_match_covariance.py
+    # The covariance the navigation reports with each message (dead_reckoning.py propagates it,
+    # core/nav_covariance.py: it grows over a DVL dropout); diag(odom_noise_density)^2 * dt when the
+    # navigation reports none (e.g. /lig_nav). odom_noise_density = [x m/sqrt(s), y m/sqrt(s),
+    # yaw rad/sqrt(s)] from the navigation sensor's spec (profiles must say where their numbers come
+    # from). core/scan_match_covariance.py
     # Defaults = the simulator's evaluation scene (bluerov2_eval_a, vehicle datasheet noise):
     #   x  DVL 0.2 % x 0.387 m/s (median speed) + 1.5 mm/s = 2.3 mm/s (README measured 2.5 mm/s)
     #      at 5 Hz: q = 0.0025 * sqrt(0.2 s) = 1.12e-3 m/sqrt(s)
@@ -124,10 +121,9 @@
     # Judged on three evaluation recordings (tracks/eval-loc.md §16-§18): fused >= the replacing
     # path everywhere (that path is 20-40x worse than dead reckoning), and with the propagated
     # covariance a DVL dropout no longer drags the graph (+0.76 .. +0.87 improvement).
-    odom_covariance: 'random_walk'
     odom_noise_density: [1.12e-3, 1.0e-3, 6.17e-3]
     # Absolute heading of the navigation (AHRS / INS heading accuracy, rad 1 sigma). 0 = off.
-    # > 0 (needs random_walk): every keyframe gets a unary heading factor at the navigation
+    # > 0: every keyframe gets a unary heading factor at the navigation
     # heading and the increment above carries position only — an absolute heading has a
     # bounded white error, so its keyframe-to-keyframe difference does not grow with time.
     # Default: TRAX2 heading accuracy 0.25 deg = 4.36e-3 rad (the 0.5 deg/h drift adds 0.07 deg
@@ -146,23 +142,16 @@
       max_rotation: 0.5236   # rad (30°), rejection gate
       max_icp_move: 0.0      # m; ICP 결과가 FFT 시드에서 이보다 멀면 시드로 되돌림. 0 = off
       target_frames: 3       # previous keyframes the current frame is matched against
-      # false: an accepted ICP match REPLACES the navigation increment for that keyframe pair
-      #        (navigation only enters when ICP fails) — the behaviour before 2026-12-08.
-      # true:  (default) both enter the graph as two factors on the same pair, so the solution is
-      #        their covariance-weighted combination (fused, not switched).
-      fuse_odometry: true
-      # Covariance of the ICP factor: fixed = slam_icp_noise (previous behaviour);
-      # point_to_line = s^2 H^-1 of the point-to-line cost at the converged match — sliding
-      # along the seafloor structure costs nothing there, so that direction stays uncertain;
-      # point_to_point = the same for the point-to-point cost, known to be over-confident
-      # (Bonnabel et al., arXiv:1410.7632). core/scan_match_covariance.py.
-      # Every match logs both on an [INSTR] kf line either way.
-      # Default point_to_line (fixed = the behaviour before 2026-12-08).
-      icp_covariance: 'point_to_line'
-      # Multiplies the point_to_line / point_to_point covariance. The closed forms assume
+      # Both the ICP match and the navigation increment enter the graph as two factors on the same
+      # pair, so the solution is their covariance-weighted combination (fused, not switched).
+      # Covariance of the ICP factor: s^2 H^-1 of the point-to-line cost at the converged match —
+      # sliding along the seafloor structure costs nothing there, so that direction stays uncertain
+      # (core/scan_match_covariance.py). Every match logs the point-to-point one too on an
+      # [INSTR] kf line.
+      # Multiplies the point-to-line covariance. The closed forms assume
       # independent residuals and come out optimistic; a profile sets this from a calibration
       # (median NEES against a reference on a calibration run / 2.366, the chi2(3) median) and
-      # says where it came from. 1.0 = the closed form as is. Ignored for fixed.
+      # says where it came from. 1.0 = the closed form as is.
       # Default 970.7: innovation consistency WITHOUT ground truth (eval.noise_calibration's rule, first
       # half, chi2(3) median) on eval-a-r1 with the dead reckoning of 22157e1 (IMU attitude at the DVL
       # stamp, mid-step heading), the settings recording. Before that fix: 756.4 (simulator run
@@ -264,11 +253,6 @@
       # 이 값과 무관하게 꺼진다(라벨 큐를 비우는 곳이 3D map tick 뿐이다).
       label_3d: true
 
-    # ==================== Map pose source (2D + 3D) ====================
-    mapping:
-      pose_source: 'slam'       # 'slam' = factor-graph estimate | 'odom' = raw dead reckoning.
-                                # 'odom' changes the maps only: localization, pose and trajectory stay SLAM.
-
     # ==================== 2D mapping (occupancy grid) ====================
     mapping_2d:
       map_2d_resolution: 0.2    # m/pixel. 0.2 keeps the grid message ~1 MB; 0.1 would be 4x (this key was
@@ -276,7 +260,6 @@
       map_size: [4000, 4000]    # [width, height] pixels
       map_update_interval: 1    # update every N keyframes
       intensity_threshold: 10   # min intensity (0-255) for a pixel to count
-      fusion_mode: 'ema'        # 'ema' = moving average (alpha 0.3) | 'max' = max-hold (keeps sparse strong targets)
 
     # ==================== camera relative-motion factor (core/camera_vo_input.py) ====================
     # Off by default. On: one BetweenFactorPose2 per keyframe pair from stereo (2 topics)

@@ -1,8 +1,8 @@
 """Navigation + scan matching in the pose graph: why switching loses and fusing does not.
 
 1. A chain of between-factors is solved by composing the measurements, whatever
-   their covariances — so with ssm.fuse_odometry: false (one factor per keyframe
-   pair, ICP *or* navigation) the noise models cannot change the trajectory.
+   their covariances — so with one factor per keyframe pair (ICP *or*
+   navigation) the noise models cannot change the trajectory.
 2. Two between-factors on the same pair give the information-weighted mean.
 3. FactorGraph.add_odometry_factor(insert_value=False) adds a second factor to a
    pair whose initial value the ICP factor already inserted.
@@ -114,21 +114,17 @@ def test_isam2_robust_kernel_acts_only_from_the_navigation_start():
 
 
 def test_fused_keyframe_starts_at_the_navigation_prediction():
-    """slam.py wiring: with ssm.fuse_odometry the new pose is inserted by the odometry
-    factor (navigation prediction); only the switch path inserts target * ICP."""
+    """slam.py wiring: an accepted ICP match is followed by the navigation factor on the same
+    pair, and that factor inserts the new pose (navigation prediction); nothing inserts
+    target * ICP."""
     import ast
     from pathlib import Path
     src = Path(__file__).resolve().parents[2] / 'stonefish_slam' / 'core' / 'slam.py'
     fn = next(n for n in ast.walk(ast.parse(src.read_text()))
               if isinstance(n, ast.FunctionDef) and n.name == 'add_sequential_scan_matching')
-    branch = next(n for n in ast.walk(fn) if isinstance(n, ast.If) and ast.unparse(n.test) == 'self.ssm_fuse_odometry')
-    calls = [ast.unparse(c) for c in ast.walk(ast.Module(body=branch.body, type_ignores=[]))
-             if isinstance(c, ast.Call)]
+    calls = [ast.unparse(c) for c in ast.walk(fn) if isinstance(c, ast.Call)]
     assert any('add_odometry_factor' in c and 'insert_value=True' in c for c in calls)
     assert not any('values.insert' in c for c in calls)
-    other = [ast.unparse(c) for c in ast.walk(ast.Module(body=branch.orelse, type_ignores=[]))
-             if isinstance(c, ast.Call)]
-    assert any('values.insert' in c and 'estimated_transform' in c for c in other)
 
 
 def test_outlier_params_from_icp_yaml(smc, tmp_path):

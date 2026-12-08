@@ -26,9 +26,6 @@ def flat(d, prefix=''):
 
 def test_fusion_is_the_default():
     p = params('slam.yaml')
-    assert p['ssm.fuse_odometry'] is True
-    assert p['ssm.icp_covariance'] == 'point_to_line'
-    assert p['odom_covariance'] == 'random_walk'
     assert p['odom_heading_sigma'] > 0.0 and p['ssm.icp_covariance_scale'] > 1.0 and p['ssm.icp_robust_c'] > 0.0
 
 

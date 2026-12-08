@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- **옛 경로와 쓰이지 않던 스위치 삭제 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」)** — 기본 동작은 그대로다.
+  어떤 프로파일(`slam.yaml` · `real_bag_overrides.yaml` · `v2_7_scenario_overrides.yaml` · `sim_eval_fusion.yaml`)도
+  아래 삭제 값을 기본과 다르게 설정하지 않아 **프로파일 동작 변경은 없다**(`sim_eval_fusion.yaml` 은 기본과 같은 세 줄만 걷음).
+  - **교체 경로**: `ssm.fuse_odometry` 삭제. ICP 가 항법을 대체하는 분기(새 포즈를 target * ICP 로 넣던 `else`)가 없어지고
+    융합(ICP 인자 + 항법 인자, 새 포즈는 항법 예측에서 시작)만 남는다.
+  - **고정 ICP 노이즈 · 점-점 Hessian**: `ssm.icp_covariance`(fixed · point_to_point · point_to_line) 삭제 — 그래프는
+    점-선 공분산만 쓴다. 점-점 Hessian 은 선택지에서만 빠지고 `[INSTR] kf` 의 `h` 칸(평가 도구가 읽는다)에는 남는다.
+  - **고정 항법 노이즈**: `odom_covariance`(fixed · random_walk) 삭제 — 항법 증분 공분산은 메시지 공분산 또는
+    `odom_noise_density`뿐이다. `odom_noise_density` 는 이제 항상 양수 셋이어야 한다(검증). `odom_heading_sigma` 가
+    random_walk 를 요구하던 검사도 걷음.
+  - **쓰이지 않던 스위치 셋**: `mapping.pose_source`(와 `DeadReckoningPoseView` · `mapping_keyframes` · 런치 인자
+    `mapping_pose_source`), `mapping_2d.fusion_mode`(와 `SonarMapping2D` 의 max 분기 · 런치 인자 `map_fusion_2d`),
+    `sonar.effective_range_max`(와 `utils/sonar.py` 의 `effective_range_geometry` · `crop_far_rows`, 특징 추출의 자르기,
+    semantic 결합 금지 검사, 런치 인자 `effective_range`). `launch/slam.launch.py` 의 `PARAM_ARGS` 와
+    `scripts/run_v2_7_scenario.sh` 의 `EFFECTIVE_RANGE` · `MAP_FUSION_2D` · `MAPPING_POSE_SOURCE` 도 걷음.
+  - 시험: `test_effective_range.py` · `test_dead_reckoning_pose_view.py` 삭제, `test_mapping_2d_accumulation.py` 의 max 융합 시험
+    넷 삭제, `test_fusion_default.py` · `test_scan_match_fusion.py` 는 삭제된 값 확인을 걷고 남은 배선(ICP 뒤 항법 인자가 새 포즈를 넣음)만 확인.
+    `P4_FLAGS.md` 의 max 중복 셀 · 행→거리 모형 두 항목도 그 기능과 함께 걷음.
+  - **지우지 못한 것**: `slam_odom_noise` · `slam_icp_noise` — 인자 노이즈 선택은 사라졌으나 이 두 값은 기본 경로에서 다른 역할로
+    쓰인다(SSM 전역 초기화 탐색 창과 비용 척도, 빈 구간의 항법 모델, 점-선 공분산 퇴화 시 대체, 루프 탐색(NSSM) 공분산 하한).
+    지우려면 그 역할을 새로 설계해야 해 기본 동작이 바뀐다. `yaml` 주석에 역할을 적음. 3D 지도의 파이썬 폴백도 그대로 —
+    파이썬 경로를 고정하는 시험 다섯 파일이 확장 없이도 도는 시험이라 지우면 확장 없는 환경의 시험이 깨진다.
+
 ### Added
 
 - **옛 루프 탐색(NSSM)을 기본에서 끔 (기본 동작 변경, 통합 판 12-08)** — `slam.yaml` `nssm.enable: false`. 평가 녹화의

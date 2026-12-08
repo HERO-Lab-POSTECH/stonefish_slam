@@ -12,7 +12,7 @@ Parameter precedence, last wins:
                                                    (e.g. config/real_bag_overrides.yaml; several
                                                     stack left to right, later wins)
     < mode preset < explicit launch arguments (enable_2d_mapping, enable_3d_mapping, update_method,
-                                               semantic and the PARAM_ARGS switches below)
+                                               semantic)
 
 mode:=localization → ICP on, loop closure off, no maps; mode:=mapping → no scan matching,
 2D map on / 3D map off (what the deleted wrappers passed). Both default to rviz:=false.
@@ -57,15 +57,6 @@ MODE_PRESETS = {
         'enable_2d_mapping': True,
         'enable_3d_mapping': False,
     },
-}
-
-
-# Launch arguments that each set one nested node parameter; empty = the yaml value.
-# The node validates the value and raises on an unknown one.
-PARAM_ARGS = {
-    'mapping_pose_source': ('mapping.pose_source', str),
-    'map_fusion_2d': ('mapping_2d.fusion_mode', str),
-    'effective_range': ('sonar.effective_range_max', float),
 }
 
 
@@ -130,10 +121,6 @@ def launch_setup(context, *args, **kwargs):
     semantic = LaunchConfiguration('semantic').perform(context)
     if semantic:
         param_dict['semantic.enable'] = _as_bool(semantic)
-    for arg, (key, cast) in PARAM_ARGS.items():
-        value = LaunchConfiguration(arg).perform(context)
-        if value:
-            param_dict[key] = cast(value)
 
     parameters = [
         SLAM_YAML,
@@ -250,19 +237,6 @@ def generate_launch_description():
             'semantic', default_value='',
             description='true/false; empty = config/slam.yaml. true subscribes to the '
                         'detection topic, labels cloud points and adds landmark factors'),
-        DeclareLaunchArgument(
-            'mapping_pose_source', default_value='',
-            description="Pose the 2D/3D maps are built on: slam (factor graph) | odom (raw "
-                        "dead reckoning; maps only, localization keeps running). "
-                        "Empty = config/slam.yaml"),
-        DeclareLaunchArgument(
-            'map_fusion_2d', default_value='',
-            description="2D map cell fusion: ema (moving average) | max (max-hold). "
-                        "Empty = config/slam.yaml"),
-        DeclareLaunchArgument(
-            'effective_range', default_value='',
-            description='Usable sonar range in m (far image rows are cropped and the sonar '
-                        'geometry shrinks to match); 0 = full range. Empty = config/slam.yaml'),
         DeclareLaunchArgument(
             'update_method', default_value=_yaml_default_update_method(),
             description='3D probability update: log_odds | weighted_avg | iwlo '
