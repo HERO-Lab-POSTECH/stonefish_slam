@@ -7,15 +7,28 @@ tests do) and the pairing on a SonarNavPairer built with the node's arguments, w
 holds to the source.
 """
 import ast
+import importlib.util
 import pathlib
+import sys
 
 import numpy as np
 import pytest
 
 gtsam = pytest.importorskip("gtsam")
 
-from stonefish_slam.core.lignav import SonarNavPairer  # noqa: E402
 from stonefish_slam.eval.trajectory import wrap_angle  # noqa: E402
+
+
+def _by_path(rel, name):
+    """A pure core module by file path, as conftest's load_module does: stonefish_slam.core's __init__
+    imports rclpy (mapping_2d), which the CI runner does not have."""
+    spec = importlib.util.spec_from_file_location(name, str(pathlib.Path(__file__).resolve().parents[2] / rel))
+    mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SonarNavPairer = _by_path('stonefish_slam/core/lignav.py', 'lignav_under_test').SonarNavPairer
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / 'core' / 'dead_reckoning.py'
 BUFFER_S = 30.0          # the node's IMU_BUFFER_S
