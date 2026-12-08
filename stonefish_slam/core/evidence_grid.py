@@ -292,21 +292,20 @@ class SignedDistanceGrid(VoxelGrid):
         return self.observed() & (self.weighted >= 0)
 
     def occupied(self):
-        """The surface: inside voxels with an outside 6-neighbour (the first voxels behind the zero crossing).
+        """The surface: inside voxels whose voxel directly above (k - 1, NED) is observed outside.
 
-        The sign change must be between two observed voxels; an inside voxel
-        that only borders unknown ones (W = 0) is not a surface (Curless &
-        Levoy skip zero-weight samples when they extract the isosurface).
+        A visible surface is a zero crossing from + to - along the viewing
+        direction (KinectFusion stops its ray march there and treats - to + as
+        a back face). Both sensors look down onto the scene, so in a 2.5D
+        column the crossing is outside above, inside below, and both voxels
+        must be observed: an inside voxel under an unknown one (W = 0) has no
+        observed crossing (Curless & Levoy skip zero-weight samples), and one
+        that is only outside below is a back face. Side walls, outside only
+        sideways, are not part of this surface (tracks/map-m1.md 12).
         """
-        out = self.outside()
-        near = np.zeros(self.shape, bool)
-        for axis in range(3):
-            lo = [slice(None)] * 3
-            hi = [slice(None)] * 3
-            lo[axis], hi[axis] = slice(None, -1), slice(1, None)
-            near[tuple(lo)] |= out[tuple(hi)]
-            near[tuple(hi)] |= out[tuple(lo)]
-        return self.inside() & near
+        above = np.zeros(self.shape, bool)
+        above[:, :, 1:] = self.outside()[:, :, :-1]
+        return self.inside() & above
 
     def save(self, path):
         np.savez_compressed(path, weight=self.weight, weighted=self.weighted, key_min=self.key_min,

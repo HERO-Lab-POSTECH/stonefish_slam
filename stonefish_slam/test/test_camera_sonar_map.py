@@ -278,6 +278,25 @@ def test_signed_distance_grid_counts_a_frame_once_and_needs_observed_neighbours(
     assert f.weighted[0, 0, 1] == pytest.approx(-0.8) and f.occupied()[0, 0, 1]
 
 
+def test_signed_distance_top_needs_an_observed_outside_voxel_directly_above(mods):
+    """The surface is a + to - crossing seen from above (tracks/map-m1.md 12). A weak inside voxel under
+    unknown space with water below (a mismatch at vehicle depth, A-r2 2026-12-08: the column's top 6.6 m too
+    high) is a back face, not the top; a wall voxel that borders water only sideways is not a top either."""
+    G = mods["grid"]
+    g = G.SignedDistanceGrid((0, 0, 0), (1, 1, 6), 1.0)
+    # z0-z1 unknown, z2 weakly inside, z3-z4 water, z5 inside: the real top
+    g.add_votes([2, 3, 4, 5], [-0.05, 0.9, 0.9, -0.8], [1.0] * 4)
+    assert g.occupied()[0, 0].tolist() == [False] * 5 + [True]
+    h = G.SignedDistanceGrid((0, 0, 0), (2, 1, 4), 1.0)
+    flat = lambda i, k: int(np.ravel_multi_index((i, 0, k), h.shape))
+    # x0: a block from z1 down; x1: water down to z2, floor at z3
+    h.add_votes([flat(0, 0), flat(0, 1), flat(0, 2), flat(0, 3), flat(1, 0), flat(1, 1), flat(1, 2), flat(1, 3)],
+                [1, -1, -1, -1, 1, 1, 1, -1], [1.0] * 8)
+    occ = h.occupied()[:, 0]
+    assert occ[0].tolist() == [False, True, False, False]     # x0 z2: water beside it only, a wall
+    assert occ[1].tolist() == [False, False, False, True]
+
+
 def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_voxel(mods):
     """Range noise sigma 0.5 m over voxels of 0.3 m: the surface must sit in the plane's voxel and
     cover the plane. The log-odds camera model turns a slab around the plane occupied and lifts the

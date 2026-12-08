@@ -114,6 +114,11 @@ All notable changes to this project will be documented in this file.
     사전이면 옛 가우스 + U(0, R) 광선 모형이다. 지도 폴더에 `disparity_prior.npz`. `StereoDepth.measure` 가 화소 시차 ·
     기준선도 돌려준다. `NEGLIGIBLE_WEIGHT` 삭제(카메라 표 무게가 1). 시험 둘 추가(사전 적합, 물 줄의 가까운 정합이 표면을 안
     만듦 — 평평한 사전이면 만듦), 카메라 시험 둘은 새 표로.
+  - **v3 (12-08 밤, §12): 표면 = 위에서 관측된 부호 바뀜.** `SignedDistanceGrid.occupied()` 가 「6 이웃 중 관측된 밖이 있는 안 칸」
+    대신 「바로 위 칸(NED k − 1)이 관측된 밖인 안 칸」 을 낸다. 보이는 면은 보는 방향을 따라 + → − 로 바뀌는 곳이고(KinectFusion
+    §3.4 의 광선 행진, − → + 는 뒷면), 두 센서가 아래를 보므로 2.5D 기둥에서 위 = 밖 · 아래 = 안이다. 위가 모름이거나 아래만
+    밖인 칸(차량 깊이의 오정합, v2 A-r2 정답에 남은 가짜 칸)은 꼭대기가 아니다. 새 상수 없음. 옆면(옆만 밖)은 표면 집합에서
+    빠진다(T1 재현율). 시험 하나 추가(고치기 전 실패).
 
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
