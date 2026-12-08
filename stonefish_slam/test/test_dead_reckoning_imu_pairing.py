@@ -58,11 +58,13 @@ def test_node_builds_the_pairer_with_these_arguments():
     assert 'message_filters' not in imports
 
 
-def test_imu_is_kept_all_and_both_streams_go_through_the_pairer():
+def test_imu_and_dvl_are_kept_all_reliably_and_both_streams_go_through_the_pairer():
+    """A DVL or IMU sample lost in transport changes the dead reckoning, SLAM's navigation input and its
+    keyframes from run to run (tracks/spread.md: same-run DR mean 0.262 m at load 4, 0.249 with one CPU)."""
     init = _method('init_node_params')
-    assert "imu_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_ALL)" in init
-    assert 'self.create_subscription(Imu, imu_topic, self.imu_callback, imu_qos)' in init
-    assert 'self.create_subscription(DVL, dvl_topic, self.dvl_callback, qos)' in init
+    assert "inputs_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_ALL)" in init
+    assert 'self.create_subscription(Imu, imu_topic, self.imu_callback, inputs_qos)' in init
+    assert 'self.create_subscription(DVL, dvl_topic, self.dvl_callback, inputs_qos)' in init
     assert 'self.imu_pairer.add_nav(' in _method('imu_callback')
     assert 'self.imu_pairer.add_sonar(' in _method('dvl_callback')
     assert 'self.callback(imu_pose.rotation(), dvl_msg)' in _method('_dvl_with_attitude')

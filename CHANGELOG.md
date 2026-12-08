@@ -21,7 +21,9 @@ All notable changes to this project will be documented in this file.
     소나 콜백은 짝짓기 · 판정 · 대기열 넣기만 한다. 실행기 스레드 3. 추정의 입력 셋(소나 · 항법 · 고도) 구독은
     RELIABLE · KEEP_ALL — 처리를 뗀 뒤에도 BEST_EFFORT 빈 구독자는 부하 4 에서 2593 프레임 중 3–5 를 놓쳤고
     RELIABLE 은 0(256 kB 영상의 조각 유실). 쓰는 원천은 모두 RELIABLE 을 낸다(시뮬 · 평가 bag 기록, QoS 기록 없는
-    bag 의 `ros2 bag play` 기본, DR 노드 기본). BEST_EFFORT 원천은 맞물리지 않는다(ROS 2 가 incompatible QoS 경고). `SonarNavPairer` 의
+    bag 의 `ros2 bag play` 기본, DR 노드 기본). BEST_EFFORT 원천은 맞물리지 않는다(ROS 2 가 incompatible QoS 경고).
+    DR 노드의 DVL(전 KEEP_LAST 10) · IMU 구독도 같은 까닭으로 RELIABLE · KEEP_ALL — 부하 아래 DR 이 판마다 달랐다
+    (같은 bag 의 DR 평균 0.262 대 1 CPU 0.249 m). 압력(깊이, 2D 결과에 안 들어감)은 그대로. `SonarNavPairer` 의
     개수 상한 `max_pending`(과 파라미터 `sync_queue_size`, v2.7 1000)을 항법 기록 지평(30 s, stamp)으로 바꿈 —
     DR 의 IMU 짝짓기(200)도 같은 규칙.
   - 고도는 그 순간 마지막에 받은 값을 썼다. → 표본을 stamp 와 함께 쌓고(항법 그룹에서 받음) 프레임마다 그 stamp

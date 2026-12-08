@@ -159,13 +159,17 @@ class DeadReckoningNode(Node):
         #   - an IMU gap never drops a DVL sample (max_gap_s = the buffer, which no bracket can
         #     exceed): dropping it would hand its interval to the next step, which rotates all of it
         #     with one attitude; slerp across the gap is the better of the two
-        # IMU history is KEEP_ALL: the messages are small and the pairer keeps only its window, so a
-        # burst must not throw away samples the interpolation needs (as the SLAM odometry subscription).
+        # DVL and IMU keep every message (KEEP_ALL) and are delivered reliably (RELIABLE): the messages
+        # are small and the pairer keeps only its window, so a burst must not throw away samples, and a
+        # sample lost in transport changes the dead reckoning — and with it SLAM's navigation input
+        # and keyframes — from run to run (tracks/spread.md: same-run DR mean 0.262 m at load 4, 0.249
+        # with one CPU on the same bag). The simulator and the evaluation bags offer RELIABLE on both
+        # topics; a BEST_EFFORT source does not connect (ROS 2 warns of incompatible QoS).
         self.imu_pairer = SonarNavPairer(self._dvl_with_attitude, max_gap_s=IMU_BUFFER_S,
                                          buffer_s=IMU_BUFFER_S)
-        imu_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_ALL)
-        self.dvl_sub = self.create_subscription(DVL, dvl_topic, self.dvl_callback, qos)
-        self.imu_sub = self.create_subscription(Imu, imu_topic, self.imu_callback, imu_qos)
+        inputs_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_ALL)
+        self.dvl_sub = self.create_subscription(DVL, dvl_topic, self.dvl_callback, inputs_qos)
+        self.imu_sub = self.create_subscription(Imu, imu_topic, self.imu_callback, inputs_qos)
 
         # Pressure subscriber (simple subscription for caching)
         self.pressure_sub = self.create_subscription(
