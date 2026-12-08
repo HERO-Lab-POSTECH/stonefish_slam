@@ -287,17 +287,37 @@ def test_local_max_from_the_prior_mean_finds_the_true_pose(lc):
 
 
 def test_peak_cov_is_long_along_a_sliding_floor_and_short_across(lc):
-    """Parallel stripes along x: sliding along them keeps the overlap, a step across loses it.
-    Along x the half-width runs to the prior's own box, so sigma_x returns the prior sigma."""
+    """Parallel stripes along x, the source inside the target: sliding along them keeps every
+    point matched (no curvature, no information), a step across loses them. Along x the
+    variance is the prior's chi-square box; across, the curvature puts sigma below rho, and the
+    stripes (8-14 m out, 20 m long) pin the rotation well inside the prior."""
     xs = np.arange(0.0, 30.0, 0.05)
-    pts = np.vstack([np.c_[xs, np.full_like(xs, y)] for y in (8.0, 10.0, 12.0, 14.0)])
+    tgt = np.vstack([np.c_[xs, np.full_like(xs, y)] for y in (8.0, 10.0, 12.0, 14.0)])
+    src = np.vstack([np.c_[xs[100:500], np.full(400, y)] for y in (8.0, 10.0, 12.0, 14.0)])
     mod = _mod(lc)
-    f = lc.overlap_fn(pts, pts, mod.rho)
+    f = lc.overlap_fn(src, tgt, mod.rho)
     prior = np.diag([4.0, 4.0, 0.01])
-    cov = mod.peak_cov(f, np.zeros(3), 0.5, pts, prior)
-    assert np.sqrt(cov[0, 0]) == pytest.approx(2.0, rel=0.05)
-    assert np.sqrt(cov[1, 1]) < 0.1
-    assert np.sqrt(cov[2, 2]) < 0.1
+    cov = mod.peak_cov(f, np.array([0.0, 0.1, 0.0]), src, prior)
+    assert np.sqrt(cov[0, 0]) == pytest.approx(mod.box_k * 2.0, rel=0.05)
+    assert np.sqrt(cov[1, 1]) < mod.rho
+    assert np.sqrt(cov[2, 2]) < 0.5 * np.sqrt(prior[2, 2])
+
+
+def test_peak_cov_is_the_inverse_curvature_of_the_overlap_in_all_three_axes(lc):
+    """Review 12-08 #2: the covariance must come from f, not from rho and the prior. With f a
+    Gaussian in the tangent space at z, -log f is quadratic and the Laplace covariance is the
+    inverse of its matrix, off-diagonal terms included."""
+    A = np.array([[25.0, 5.0, 2.0], [5.0, 16.0, -1.0], [2.0, -1.0, 900.0]])
+    z = np.array([1.0, -0.5, 0.3])
+    zp = gtsam.Pose2(*z)
+
+    def f(v):
+        d = gtsam.Pose2.Logmap(zp.between(gtsam.Pose2(*v)))
+        return float(np.exp(-0.5 * d @ A @ d))
+
+    source = np.random.default_rng(4).uniform(-15.0, 15.0, (500, 2))
+    cov = _mod(lc).peak_cov(f, z, source, np.diag([1.0, 1.0, 0.01]))
+    assert np.allclose(cov, np.linalg.inv(A), rtol=1e-6, atol=1e-12)
 
 
 # ----------------------------------------------------------------------------- end to end
@@ -317,7 +337,7 @@ class _KF:
             self.cov = new_cov
 
 
-def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None):
+def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None, confidence=0.99):
     """Two-lane lawnmower with heading-biased odometry; scan(k, pose, band) -> points (sensor frame)."""
     loc_mod = load_localization
     types_mod = sys.modules['stonefish_slam.core.types']
@@ -334,8 +354,8 @@ def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None):
     loc.icp_odom_sigmas = list(odom_sig)
     sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
     logs = []
-    mod = lc.LoopClosure(fg, loc, sonar, min_pcm=2, pcm_window=10, source_frames=3, log=logs.append,
-                         camera=camera, camera_band=camera_band)
+    mod = lc.LoopClosure(fg, loc, sonar, confidence=confidence, min_pcm=2, pcm_window=10, source_frames=3,
+                         log=logs.append, camera=camera, camera_band=camera_band)
     dr = dr_prev = truth[0]
     for k, p in enumerate(truth):
         if k:  # odometry with a heading bias: the drift a loop must undo
@@ -358,7 +378,9 @@ def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None):
 def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
     """Synthetic rock-like blobs re-observed with dropout: every loop the module inserts must be
     within 1 m / 5 deg of the true relative pose (the replay evaluation's definition of a
-    correct loop), and some must go in."""
+    correct loop), and some must go in. Twelve attempts cannot fill a 0.99 null pool (99
+    distinct values; the deferral has its own test), so this scene runs at 0.95 — a looser
+    level, the harder case for "true loops only"."""
     rng = np.random.default_rng(7)
     world = _blobs(rng)
 
@@ -367,7 +389,8 @@ def test_end_to_end_lawnmower_closes_true_loops_only(lc, load_localization):
         keep = lc.in_footprint(local, band, hfov / 2) & (rng.random(len(local)) < 0.7)
         return local[keep] + rng.normal(scale=0.05, size=(keep.sum(), 2))
 
-    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, scan)
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, scan, confidence=0.95)
+    assert mod.null_distinct() >= mod.null_min
     assert mod.counters['inserted'] >= 2, (mod.counters, logs[-5:])
     errs = []
     for s_key, cons in enumerate(fg.keyframes):
@@ -598,3 +621,146 @@ def test_sector_footprint_matches_the_symmetric_one(lc):
     assert np.allclose(lc.sector_samples((band[0], band[1], -half, half)), lc.footprint_samples(band, half))
     pts = np.array([[10.0, 0.0], [10.0, 20.0], [3.0, 0.0]])
     assert (lc.in_sector(pts, (band[0], band[1], -half, half)) == lc.in_footprint(pts, band, half)).all()
+
+
+# ----------------------------------------------------------------------------- review 12-08
+def test_null_pool_draws_each_place_once_and_tests_only_on_distinct_values(lc):
+    """Review 12-08 #1: the local search is deterministic, so a place drawn twice is the same
+    value twice. Three places give three null values, not 99 copies; a pool of copies stays in
+    the warm-up however long it is."""
+    mod = _mod(lc)
+    rng = np.random.default_rng(0)
+    world = _blobs(rng, n=40, lo=(0, -10), hi=(25, 10))
+    poses = [gtsam.Pose2(3.0 * i, 0.0, 0.0) for i in range(8)]
+    mod.fg.keyframes = [SimpleNamespace(pose=p, points=_in_frame(world, p)) for p in poses]
+    source = lc.thin(mod.fg.keyframes[7].points, mod.rho)
+    mod.add_null(source, np.zeros(3), np.diag([1.0, 1.0, 0.01]), [0, 1, 2], seed=1)
+    assert len(mod.null) == 3
+    assert not mod.significant(1.0)
+    mod.null.clear()
+    mod.null.extend([0.1] * 200)               # 200 draws, one value
+    assert mod.null_distinct() == 1 and not mod.significant(0.9)
+    mod.null.extend(np.linspace(0.0, 0.2, mod.null_min))
+    assert mod.null_distinct() >= mod.null_min and mod.significant(0.9)
+
+
+def test_independence_counts_a_source_window_that_is_another_loops_target(lc):
+    """Review 12-08 #6: a third pass closing onto the second. A (sources 16-20 onto 3-7) and
+    B (sources 36-40 onto 16-20) share keyframes 16-20: one as source, one as target."""
+    mod = _mod(lc)          # source_frames 5: source window i-4..i, target window j-2..j+2
+    a = SimpleNamespace(source_key=20, target_key=5)
+    b = SimpleNamespace(source_key=40, target_key=18)
+    assert mod.independent_count([a, b]) == 1
+    c = SimpleNamespace(source_key=40, target_key=23)   # target 21-25: no keyframe shared with A
+    assert mod.independent_count([a, c]) == 2
+    cam = SimpleNamespace(source_key=40, target_key=18, source='camera')   # other sensor: own data
+    assert mod.independent_count([a, cam]) == 2
+
+
+def test_a_dump_failure_does_not_switch_loop_closure_off(lc, load_localization, tmp_path):
+    """Review 12-08 #7a: a dump path whose folder is missing used to end every keyframe in
+    'error' before the attempt, and the keys were marked dumped before the write."""
+    import pickle
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()[:6]
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.points = np.zeros((4, 2), np.float32)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    path = tmp_path / 'missing' / 'dump.pkl'
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, dump_path=str(path))
+    mod.on_keyframe(attempt=True, altitude=5.0)
+    assert mod.counters['dump_error'] == 1 and mod.counters['error'] == 0
+    assert mod.counters['attempted'] == 1
+    assert mod.dumped_keys == 0
+    path.parent.mkdir()
+    mod.dump(altitude=5.0)              # the next write carries what the failed one held
+    with open(path, 'rb') as fh:
+        recs = []
+        while True:
+            try:
+                recs.append(pickle.load(fh))
+            except EOFError:
+                break
+    assert [r[1] for r in recs if r[0] == 'keyframe'] == list(range(6))
+
+
+def test_an_unexpected_error_is_counted_not_raised(lc):
+    """Review 12-08 #7b: a KeyError (as a camera callback can raise) must not leave on_keyframe
+    and take the SLAM callback down."""
+    mod = _mod(lc)
+
+    def boom(altitude):
+        raise KeyError('camera frame')
+
+    mod.observe = boom
+    assert mod.on_keyframe(attempt=True, altitude=5.0) is False
+    assert mod.counters['error'] == 1
+
+
+def test_a_failed_isam2_update_inserts_nothing(lc, load_localization):
+    """Review 12-08 #8: FactorGraph drops the pending factors when the ISAM2 update fails. The
+    loops of that clique are then not in the graph: not counted, not marked, kept for the next
+    try — which, with the update working, puts them in."""
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.update = lambda p, cov=None, kf=kf: setattr(kf, 'pose', p)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=3, pcm_window=10, source_frames=1)
+    zc = np.diag([0.05, 0.05, 0.005]) ** 2
+    for s, t in [(18, 11), (20, 9), (22, 7), (24, 5)]:
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t, cov=zc, inserted=False, ov=None,
+                                         source='sonar', src_t=float(s), tgt_t=float(t),
+                                         estimated_transform=poses[t].between(poses[s])))
+    real = fg.isam
+
+    class _Failing:
+        def update(self, *a):
+            raise RuntimeError('Indeterminant linear system detected')
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    fg.isam = _Failing()
+    assert fg.update_graph() is False
+    assert mod._pcm_and_insert() is False
+    assert mod.counters['insert_failed'] == 4 and mod.counters['inserted'] == 0
+    assert not any(r.inserted for r in mod.queue) and fg.pcm_inserted_count == 0
+    assert all(not kf.constraints for kf in fg.keyframes) and fg.graph.size() == 0
+    fg.isam = real
+    assert mod._pcm_and_insert() is True
+    assert mod.counters['inserted'] == 4 and all(r.inserted for r in mod.queue)
+    assert sorted((s, t) for s, kf in enumerate(fg.keyframes) for t, _ in kf.constraints) == \
+        [(18, 11), (20, 9), (22, 7), (24, 5)]
+
+
+def test_warm_up_candidates_wait_and_are_tested_against_the_ready_pool(lc, load_localization):
+    """Review 12-08 #1, lead 07:0x: a sonar candidate met before the pool holds null_min distinct
+    values is not dropped (B-r1 lost 7 of its 18 loops that way). It waits untested and out of
+    PCM; once the pool is ready every waiting candidate is tested against it — the weak one
+    goes, the rest pass PCM and go in."""
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.update = lambda p, cov=None, kf=kf: setattr(kf, 'pose', p)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=3, pcm_window=10, source_frames=1)
+    zc = np.diag([0.05, 0.05, 0.005]) ** 2
+    for s_, t, ov in [(18, 11, 0.9), (20, 9, 0.9), (22, 7, 0.9), (24, 5, 0.15)]:
+        mod.queue.append(SimpleNamespace(source_key=s_, target_key=t, cov=zc, inserted=False, ov=ov,
+                                         source='sonar', src_t=float(s_), tgt_t=float(t),
+                                         estimated_transform=poses[t].between(poses[s_])))
+    mod.null.extend([0.1] * 200)               # many draws, one value: still the warm-up
+    assert mod.run_pcm() == ([], 0)
+    assert mod._pcm_and_insert() is False
+    assert len(mod.queue) == 4 and mod.counters['retest_drop'] == 0 and mod.counters['inserted'] == 0
+    mod.null.extend(np.linspace(0.0, 0.2, mod.null_min))
+    assert mod._pcm_and_insert() is True
+    assert mod.counters['retest_drop'] == 1 and mod.counters['inserted'] == 3
+    assert sorted(r.source_key for r in mod.queue if r.inserted) == [18, 20, 22]

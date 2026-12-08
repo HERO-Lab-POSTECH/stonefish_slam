@@ -18,21 +18,30 @@ level shared with PCM:
    previous global search (SHGO grid + ICP) locked onto the sonar fan's shape 6 m off; the
    local maximum from mu is within 1 m of the true relative pose for 77 % of candidates.
 4. **Significance** — f at the result against an empirical null: the same local search from
-   the same mu against keyframes that cannot share the view (E[ov] = 0). p = (1 + #{null >=
-   observed}) / (N + 1) <= 1 - confidence, with at least 1/(1 - confidence) - 1 null draws.
+   the same mu against keyframes that cannot share the view (E[ov] = 0), each drawn at most once
+   per attempt (the search is deterministic: a target drawn twice is the same value twice).
+   p = (1 + #{null >= observed}) / (N + 1) <= 1 - confidence. No test is made until the pool
+   holds 1/(1 - confidence) - 1 distinct values (99 at 0.99). A candidate met before that (the
+   warm-up) is registered, given its covariance and gated, then waits untested in the PCM
+   window, out of PCM; once the pool is ready it is tested against it like every waiting
+   candidate. The pool mixes sources and mu, so the draws are not exchangeable with the
+   observation and the level is nominal (known limit).
    The pool grows with every attempt, so candidates still waiting for PCM are re-tested
    against it before each PCM run (on v2.7 the three candidates verified against the first
    ~100 draws were the three wrong ones).
-5. **Covariance** — along each axis, the half-width of the region where f stays above the
-   null's critical value (the same quantile as the test), as the chi-square half-width;
-   capped by the prior's own box. A floor band that slides along-track gives a long
-   along-track axis by itself.
+5. **Covariance** — Laplace: -log f is taken as an unnormalised negative log-likelihood and
+   its Hessian at the registration (central differences on x, y and theta, steps rho, rho,
+   rho / median source range) is the measurement information. A direction with no curvature
+   (a floor that slides along-track) carries no information: there the variance is the
+   prior's chi-square box, the region the local search explores.
 6. **Verification** — Mahalanobis test against the graph prediction,
    d^2 = e^T (Sigma_prior + Sigma_z)^-1 e <= chi2_3(confidence).
 7. **Consistency** — PCM (Mangelson et al., ICRA 2018) with the paper's error covariance:
    both measurements plus the two path covariances (target-target and source-source),
-   taken from the joint marginals of the iSAM2 graph. The window counts candidates, so
-   it no longer collapses when ``nssm.try_interval`` > 1.
+   taken from the joint marginals of the iSAM2 graph, added as independent (known limit:
+   in one robot's graph the two paths are correlated). The window counts candidates, so
+   it no longer collapses when ``nssm.try_interval`` > 1; the minimum is counted over loops
+   that share no sensor data.
 
 An optional second registration of the same candidate (``camera``, e.g. stereo place
 recognition) takes the same verification (6) and joins the same PCM window (7).
@@ -343,7 +352,7 @@ class LoopClosure:
         self.chi2_3 = float(chi2.ppf(confidence, 3))
         self.box_k = float(np.sqrt(self.chi2_3))
         self.null_min = int(np.ceil(1.0 / (1.0 - confidence))) - 1   # 99 at 0.99
-        self.null = deque(maxlen=10 * self.null_min)
+        self.null = deque(maxlen=10 * self.null_min)   # memory of the pool (x10: a hand bound)
         self._targets = OrderedDict()   # j -> (window poses, target cloud, k-d tree)
         self.null_per_attempt = max(1, int(null_per_attempt))
         self.min_pcm = int(min_pcm)
@@ -360,7 +369,8 @@ class LoopClosure:
         self.dumped_factors = 0
         self.counters = {k: 0 for k in (
             'attempted', 'no_candidate', 'few_points', 'null_warmup', 'no_structure', 'gate_reject',
-            'verified', 'retest_drop', 'inserted', 'pcm_runs', 'marginals_fallback', 'error',
+            'verified', 'retest_drop', 'inserted', 'insert_failed', 'pcm_runs', 'marginals_fallback',
+            'error', 'dump_error',
             'cam_no_candidate', 'cam_none', 'cam_gate_reject', 'cam_verified', 'cam_inserted')}
 
     # ----------------------------------------------------------------- eligibility
@@ -533,43 +543,55 @@ class LoopClosure:
         return np.asarray(res.x, float), -float(res.fun)
 
     def add_null(self, source: np.ndarray, mu: np.ndarray, cov: np.ndarray, unseen, seed: int) -> None:
-        """Null draws: the same local search from the same mu against places not in view."""
+        """Null draws: the same local search from the same mu against places not in view.
+
+        Each place at most once per attempt. The search is deterministic, so drawing a place
+        twice only copies a value; with few places in the warm-up the pool used to be one
+        value repeated 99 times (review 12-08 #1).
+        """
         if not unseen:
             return
-        need = max(self.null_per_attempt, self.null_min - len(self.null))
+        need = max(self.null_per_attempt, self.null_min - self.null_distinct())
         rng = np.random.default_rng(seed)
-        for k in rng.choice(unseen, size=need, replace=len(unseen) < need):
+        for k in rng.choice(unseen, size=min(need, len(unseen)), replace=False):
             target, tree = self._target(int(k))
             if len(target) >= 3:
                 self.null.append(self.local_max(overlap_fn(source, target, self.rho, tree), mu, cov)[1])
 
-    def peak_cov(self, f, z: np.ndarray, crit: float, source: np.ndarray, cov_prior: np.ndarray) -> np.ndarray:
-        """Diagonal covariance from where f stays significant around z.
+    def peak_cov(self, f, z: np.ndarray, source: np.ndarray, cov_prior: np.ndarray) -> np.ndarray:
+        """Measurement covariance from the curvature of the overlap at the registration (Laplace).
 
-        Along each tangent axis (both ways, step rho; theta step rho / median source range)
-        walk until f drops below the null's critical value or the prior's chi-square box ends.
-        The half-width is taken as box_k sigma — the same chi-square half-width every other
-        test here uses. A floor sliding along-track gives a long along-track axis by itself.
+        g = -log f, an unnormalised negative log-likelihood (no per-point independence is
+        assumed, so the information does not grow with the point count). Its Hessian at z in
+        the tangent space (right perturbation, as gtsam's Pose2 factors) by central differences,
+        steps rho, rho, rho / median source range — the resolution f is computed at — is the
+        information. f is floored at one source point (1/N) so a step off the overlap stays
+        finite. Along an eigen-direction with less curvature than the prior's chi-square box
+        (a floor sliding along-track, or z not a strict maximum) the measurement carries no
+        information the local search could find: its variance there is the box's.
         """
+        n = max(len(source), 1)
         r_typ = float(np.median(np.hypot(source[:, 0], source[:, 1]))) if len(source) else 1.0
-        steps = np.array([self.rho, self.rho, self.rho / max(r_typ, self.rho)])
-        limits = self.box_k * np.sqrt(np.clip(np.diag(cov_prior), 1e-12, None))
+        h = np.array([self.rho, self.rho, self.rho / max(r_typ, self.rho)])
         zp = gtsam.Pose2(*z)
-        sig = np.zeros(3)
+
+        def g(d):
+            p = zp.compose(gtsam.Pose2.Expmap(np.asarray(d, float)))
+            return -np.log(max(float(f([p.x(), p.y(), p.theta()])), 1.0 / n))
+
+        g0 = g(np.zeros(3))
+        E = np.diag(h)
+        H = np.zeros((3, 3))
         for a in range(3):
-            half = []
-            for sign in (1.0, -1.0):
-                t = steps[a]
-                while t < limits[a]:
-                    d = np.zeros(3)
-                    d[a] = sign * t
-                    p = zp.compose(gtsam.Pose2.Expmap(d))
-                    if f([p.x(), p.y(), p.theta()]) < crit:
-                        break
-                    t += steps[a]
-                half.append(min(t, limits[a]))
-            sig[a] = max(np.mean(half), steps[a]) / self.box_k
-        return np.diag(sig ** 2)
+            H[a, a] = (g(E[a]) - 2.0 * g0 + g(-E[a])) / h[a] ** 2
+            for b in range(a + 1, 3):
+                H[a, b] = H[b, a] = (g(E[a] + E[b]) - g(E[a] - E[b]) - g(E[b] - E[a]) + g(-E[a] - E[b])) \
+                    / (4.0 * h[a] * h[b])
+        w, V = np.linalg.eigh(H)
+        box = self.box_k ** 2 * np.asarray(cov_prior, float)
+        floor = np.array([1.0 / max(float(v @ box @ v), 1e-12) for v in V.T])
+        w = np.maximum(w, floor)
+        return V @ np.diag(1.0 / w) @ V.T
 
     # ----------------------------------------------------------------- PCM
     def _path_cov_fn(self):
@@ -596,10 +618,17 @@ class LoopClosure:
             return rel, between_cov(rel, self._cov(a), self._cov(b))
         return fn
 
+    def tested(self, r) -> bool:
+        """A queued candidate PCM may use: inserted, not a sonar overlap (camera), or the pool is ready."""
+        return r.inserted or getattr(r, 'ov', None) is None or self.null_distinct() >= self.null_min
+
     def run_pcm(self):
-        """Max clique of pairwise-consistent candidates in the window (indices into queue)."""
+        """Max clique of pairwise-consistent candidates in the window (indices into queue).
+
+        Sonar candidates still waiting for the null pool (the warm-up) take no part."""
         self.counters['pcm_runs'] += 1
-        q = list(self.queue)
+        idx = [k for k, r in enumerate(self.queue) if self.tested(r)]
+        q = [self.queue[k] for k in idx]
         if len(q) < self.min_pcm:
             return [], 0
         path = self._path_cov_fn()
@@ -619,26 +648,37 @@ class LoopClosure:
             return [], 0
         best = max(cliques, key=lambda c: (self.independent_count([q[k] for k in c]), len(c)))
         n = self.independent_count([q[k] for k in best])
-        return (best if n >= self.min_pcm else []), n
+        return ([idx[k] for k in best] if n >= self.min_pcm else []), n
 
     def independent_count(self, loops) -> int:
         """How many of these loops share no sensor data (greedy, so a lower bound).
 
         A sonar loop is measured from the source keyframes i-source_frames+1..i and the target
-        keyframes j-half..j+half; two sonar loops whose source windows or target windows overlap
-        are partly the same measurement, so their errors agree whether right or wrong — PCM's
+        keyframes j-half..j+half; two sonar loops any of whose windows overlap (source-source,
+        target-target, or one's source with the other's target — a third pass closing onto the
+        second) are partly the same measurement, so their errors agree whether right or wrong — PCM's
         pairwise test cannot separate them, and min_pcm would be met by one registration
         counted several times (eval-a-r1: five loops from sources 71-75 onto targets 36-37, all
         1-2 m off, formed a clique). A camera loop uses the two keyframes only; loops from
-        different sensors share no data.
+        different sensors share no data. Disjoint data is not independent error: the same
+        terrain repeated can still mislead disjoint windows the same way (known limit).
         """
         half = self.source_frames // 2
+
+        def windows(r):
+            if getattr(r, 'source', 'sonar') == 'sonar':
+                return ((r.source_key - self.source_frames + 1, r.source_key),
+                        (r.target_key - half, r.target_key + half))
+            return (r.source_key, r.source_key), (r.target_key, r.target_key)
+
+        def shares(r, k):
+            if getattr(r, 'source', 'sonar') != getattr(k, 'source', 'sonar'):
+                return False
+            return any(a[0] <= b[1] and b[0] <= a[1] for a in windows(r) for b in windows(k))
+
         kept = []
         for r in sorted(loops, key=lambda r: r.source_key):
-            src = getattr(r, 'source', 'sonar')
-            sw, tw = (self.source_frames, 2 * half + 1) if src == 'sonar' else (1, 1)
-            if all(getattr(k, 'source', 'sonar') != src or (abs(r.source_key - k.source_key) >= sw
-                   and abs(r.target_key - k.target_key) >= tw) for k in kept):
+            if not any(shares(r, k) for k in kept):
                 kept.append(r)
         return len(kept)
 
@@ -646,12 +686,13 @@ class LoopClosure:
     def on_keyframe(self, attempt: bool, altitude) -> bool:
         """Call once per keyframe after the graph update. True if loop factors went in.
 
-        A numerical failure inside one attempt (singular covariance, SHGO/ICP errors) drops
-        that attempt and is counted; it must not take the SLAM callback down with it.
+        Any failure inside one attempt (a singular covariance, a camera callback's own error)
+        drops that attempt and is counted; the loop module must not take the SLAM callback
+        down with it.
         """
         try:
             return self._on_keyframe(attempt, altitude)
-        except (np.linalg.LinAlgError, ValueError, RuntimeError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 — module boundary: count, log, keep the node alive
             self.counters['error'] += 1
             self.log(f"[LOOP] error {type(e).__name__}: {e}")
             return False
@@ -671,7 +712,6 @@ class LoopClosure:
                          (kf.pose.x(), kf.pose.y(), kf.pose.theta()),
                          np.asarray(kf.points, np.float32), altitude,
                          None if img is None else np.asarray(img)))
-        self.dumped_keys = len(kfs)
         factors = self.fg.isam.getFactorsUnsafe()
         for n in range(self.dumped_factors, factors.size()):
             f = factors.at(n)
@@ -701,10 +741,11 @@ class LoopClosure:
                     # increment and heading-only prior): covariance() is NaN, keep the precisions (1-D)
                     cov = np.asarray(nm.precisions())
             recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
-        self.dumped_factors = factors.size()
         with open(self.dump_path, 'ab') as fh:
             for r in recs:
                 pickle.dump(r, fh)
+        # advanced only after the write: a failed write is retried, not left as a hole
+        self.dumped_keys, self.dumped_factors = len(kfs), factors.size()
 
 
     def p_value(self, ov: float) -> float:
@@ -712,11 +753,19 @@ class LoopClosure:
         null = np.asarray(self.null)
         return float((1.0 + np.sum(null >= ov)) / (len(null) + 1.0))
 
+    def null_distinct(self) -> int:
+        return int(np.unique(np.asarray(self.null)).size)
+
     def significant(self, ov: float) -> bool:
-        return len(self.null) >= self.null_min and self.p_value(ov) <= 1.0 - self.confidence
+        """p <= 1 - confidence, tested only once the pool holds null_min distinct values."""
+        return self.null_distinct() >= self.null_min and self.p_value(ov) <= 1.0 - self.confidence
 
     def _on_keyframe(self, attempt: bool, altitude) -> bool:
-        self.dump(altitude)
+        try:
+            self.dump(altitude)
+        except Exception as e:  # noqa: BLE001 — a dump problem must not switch loop closure off
+            self.counters['dump_error'] += 1
+            self.log(f"[LOOP] dump_error {type(e).__name__}: {e}")
         self.observe(altitude)
         if not attempt or not self.fg.keyframes:
             return False
@@ -799,61 +848,66 @@ class LoopClosure:
         self.add_null(source, mu, ctx.cov_rel, unseen, seed=i * 100003 + j)
         null = np.asarray(self.null)
         zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} ov={ov:.3f}"
-        if len(null) < self.null_min:
-            self.counters['null_warmup'] += 1
-            self.log(f"{head} stage=null_warmup null={len(null)} {zs} {pr}")
-            return False
-        p = self.p_value(ov)
-        crit = float(np.quantile(null, self.confidence))
-        st = f"p={p:.4f} crit={crit:.3f} null_med={np.median(null):.3f}"
-        if not self.significant(ov):
-            self.counters['no_structure'] += 1
-            self.log(f"{head} stage=no_structure {st} {zs} {pr}")
-            return False
-        cov = self.peak_cov(f, x, crit, source, ctx.cov_rel)
+        warm = self.null_distinct() < self.null_min   # tested later, against the ready pool
+        if warm:
+            st = f"null={len(null)} distinct={self.null_distinct()}"
+        else:
+            p = self.p_value(ov)
+            crit = float(np.quantile(null, self.confidence))
+            st = f"p={p:.4f} crit={crit:.3f} null_med={np.median(null):.3f}"
+            if not self.significant(ov):
+                self.counters['no_structure'] += 1
+                self.log(f"{head} stage=no_structure {st} {zs} {pr}")
+                return False
+        cov = self.peak_cov(f, x, source, ctx.cov_rel)
         d2, ok = self._gate(ctx, z, cov)
         zs += f" sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
         if not ok:
             self.counters['gate_reject'] += 1
             self.log(f"{head} stage=gate_reject d2={d2:.2f} {st} {zs} {pr}")
             return False
-        self.counters['verified'] += 1
-        self.log(f"{head} stage=verified d2={d2:.2f} {st} {zs} {pr}")
+        stage = 'deferred' if warm else 'verified'
+        self.counters['null_warmup' if warm else 'verified'] += 1
+        self.log(f"{head} stage={stage} d2={d2:.2f} {st} {zs} {pr}")
         self._queue(ctx, z, cov, ov, 'sonar')
         return True
 
     def _pcm_and_insert(self) -> bool:
         # Re-test the waiting sonar candidates against the pool as it is now: one verified
-        # early was tested against the first ~100 null draws only.
-        kept = [r for r in self.queue if r.inserted or r.ov is None or self.significant(r.ov)]
+        # early was tested against the first ~100 null draws only, one deferred in the warm-up
+        # not at all. Before the pool is ready they wait (run_pcm leaves them out).
+        ready = self.null_distinct() >= self.null_min
+        kept = [r for r in self.queue if r.inserted or r.ov is None or not ready or self.significant(r.ov)]
         if len(kept) < len(self.queue):
             self.counters['retest_drop'] += len(self.queue) - len(kept)
             self.log(f"[LOOP] retest dropped={[(r.source_key, r.target_key) for r in self.queue if r not in kept]}")
             self.queue = deque(kept, maxlen=self.queue.maxlen)
         clique, size = self.run_pcm()
         kfs = self.fg.keyframes
-        inserted = 0
-        for idx in clique:
-            r = self.queue[idx]
-            if r.inserted:
-                continue
+        new = [self.queue[idx] for idx in clique if not self.queue[idx].inserted]
+        for r in new:
             self.fg.add_icp_factor(r.source_key, r.target_key, r.estimated_transform, r.cov, robust=True)
+        # A loop moves old poses: push the factors and refresh every keyframe, not only
+        # FactorGraph.update_graph's trailing window. A failed ISAM2 update drops the pending
+        # factors (FactorGraph returns False): then nothing went in and the candidates stay.
+        if new and self.fg.update_graph() is False:
+            self.counters['insert_failed'] += len(new)
+            self.log(f"[LOOP] insert_failed n={len(new)} (ISAM2 update failed, factors dropped)")
+            self.log(f"[LOOP] pcm window={len(self.queue)} clique={size} inserted=0")
+            return False
+        for r in new:
             kfs[r.source_key].constraints.append((r.target_key, r.estimated_transform))
             r.inserted = True
-            inserted += 1
             self.fg.pcm_inserted_count += 1
             if r.source == 'camera':
                 self.counters['cam_inserted'] += 1
             self.log(f"[LOOP] insert key={r.source_key} tgt={r.target_key} src_t={r.src_t:.3f} "
                      f"tgt_t={r.tgt_t:.3f} z={r.estimated_transform.x():.3f},"
                      f"{r.estimated_transform.y():.3f},{r.estimated_transform.theta():.4f} source={r.source}")
-        self.log(f"[LOOP] pcm window={len(self.queue)} clique={size} inserted={inserted}")
-        if not inserted:
+        self.log(f"[LOOP] pcm window={len(self.queue)} clique={size} inserted={len(new)}")
+        if not new:
             return False
-        self.counters['inserted'] += inserted
-        # A loop moves old poses: push the factors and refresh every keyframe, not only
-        # FactorGraph.update_graph's trailing window.
-        self.fg.update_graph()
+        self.counters['inserted'] += len(new)
         values = self.fg.isam.calculateEstimate()
         for k in range(len(kfs)):
             if values.exists(X(k)):

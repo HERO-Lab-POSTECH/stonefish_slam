@@ -18,16 +18,32 @@ All notable changes to this project will be documented in this file.
     최대(Nelder-Mead, 처음 단체 = 사전 1σ). ICP 를 쓰지 않는다 — v2.7 의 부채꼴을 채운 점군에서 SHGO +
     ICP 는 부채꼴 모양에 맞춰 수 m 틀린 루프를 냈다
   - 유의성: 같은 μ 에서 함께 볼 수 없는 키프레임(E[ov] = 0)에 같은 탐색을 돌린 겹침이 경험 귀무분포,
-    p = (1 + #{귀무 ≥ 관측})/(N + 1) ≤ 1 − 신뢰수준(N ≥ 99). `loop.null_per_attempt` 5 는 계산 한도
-  - 공분산: 축마다 f 가 귀무의 임계값(같은 분위) 위에 머무는 반폭을 χ² 반폭으로(사전 상자로 막음) —
-    실 bag 프로파일의 `nssm.cov_samples: 0` 을 쓰지 않는다
+    p = (1 + #{귀무 ≥ 관측})/(N + 1) ≤ 1 − 신뢰수준. 귀무는 시도마다 한 자리를 한 번만 뽑는다(국소 탐색이
+    결정적이라 다시 뽑으면 같은 값의 복제다). 풀의 서로 다른 값이 1/(1 − 신뢰수준) − 1 개(0.99 → 99)가
+    될 때까지는 검정하지 않는다(준비 단계). 그 사이 만난 후보는 정합 · 공분산 · χ² 검증까지 하고 PCM 창에서
+    검정을 기다린다(PCM 에는 들지 않음). 풀이 차면 기다리던 후보를 모두 그 풀로 검정한다 — 준비 단계 후보를
+    버리면 B-r1 에서 받던 루프 18 개 중 7 개가 사라졌다. 풀은 원천 · μ 가 다른 시도를 섞어 관측과 교환
+    가능하지 않으므로 수준은 명목값이다(알려진 한계). `loop.null_per_attempt` 5 는 계산 한도
+  - 공분산: 라플라스 근사 — −log f 를 정규화하지 않은 음의 로그 가능도로 보고, 정합점에서 x · y · θ
+    세 축의 헤시안(중앙 차분, 걸음 ρ · ρ · ρ/원천 거리 중앙값 — f 를 재는 해상도)을 측정 정보로 쓴다.
+    곡률이 사전 χ² 상자보다 작은 고유 방향(바닥이 앞뒤로 미끄러지는 방향)은 국소 탐색이 찾을 정보가
+    없다고 보고 그 방향 분산을 상자의 것으로 둔다 — 실 bag 프로파일의 `nssm.cov_samples: 0` 을 쓰지
+    않는다
   - 검증: 그래프 예측 대비 마할라노비스 χ² 검정(`max_translation` · `max_rotation` · 겹침 150 대체)
   - PCM: Mangelson 외(ICRA 2018) 의 오차 공분산 — 두 측정 + 두 경로(도착점끼리 · 출발점끼리).
-    경로 공분산은 iSAM2 그래프의 결합 주변 공분산(`gtsam.Marginals`), 실패하면 독립 합. 창은 후보
-    개수로 센다(아래 독립 세기 참조)
-  - 루프가 들어가면 키프레임 자세를 전부 갱신한다(`pose_refresh_window` 창만으로는 옛 자세가 낡는다)
+    경로 공분산은 iSAM2 그래프의 결합 주변 공분산(`gtsam.Marginals`), 실패하면 독립 합. 두 경로는
+    독립으로 더한다(한 로봇의 그래프에서는 서로 상관된다 — 알려진 한계). 창은 후보 개수로 센다(아래
+    독립 세기 참조)
+  - 루프가 들어가면 키프레임 자세를 전부 갱신한다(`pose_refresh_window` 창만으로는 옛 자세가 낡는다).
+    루프 인자를 실은 ISAM2 갱신이 실패하면(`FactorGraph.update_graph` 가 이제 False 를 돌려준다) 그
+    루프들은 들어가지 않은 것으로 남는다 — `insert_failed` 로 세고, 표시하지 않아 다음 시도에서 다시 간다
+  - `on_keyframe` 은 시도 안의 어떤 예외도 세고(`error`) 기록할 뿐 SLAM 콜백 밖으로 내보내지 않는다
+    (카메라 콜백의 예외 포함). 덤프 실패는 `dump_error` 로 따로 세고 시도는 그대로 한다. 덤프한 위치는
+    쓰기가 성공한 뒤에만 올린다(실패한 키프레임은 다음 쓰기에 실린다)
   - PCM 최소 개수는 자료를 공유하지 않는 루프 수로 센다(`independent_count`): 같은 센서의 두 루프는
-    원천 창(`nssm.source_frames`)과 대상 창이 모두 겹치지 않아야 독립, 다른 센서끼리는 독립.
+    어느 창끼리도 겹치지 않아야 독립이다 — 원천 창(`nssm.source_frames`)끼리, 대상 창끼리, 한쪽 원천과
+    다른 쪽 대상(세 번째 줄이 두 번째 줄로 닫힐 때). 다른 센서끼리는 독립. 자료가 겹치지 않아도 같은
+    지형이 되풀이되면 같은 쪽으로 틀릴 수 있다(알려진 한계).
     원천 창이 겹치는 루프 다섯(같은 정합)이 같은 쪽으로 틀린 채 PCM 을 통과하던 것을 막는다
     (eval-a-r1 오도메트리 기저, 오프라인: 틀린 루프 5 → 0)
   - PCM 창은 `max(loop.pcm_window, min_pcm × source_frames)`: 키프레임마다 검증되면 창 10 에는
@@ -40,7 +56,9 @@ All notable changes to this project will be documented in this file.
   - `scripts/loop_closure_offline.py` — 덤프(`loop.dump_path`)로 같은 그래프를 다시 풀어 변형을 같은
     입력에서 견준다. `--base dump | odometry`, `--camera-table` · `--camera-footprint` ·
     `--camera-log-pairs`, `--nav-bias MODE:K` · `--nav-dr`(eval-loc `nav_bias` 실현을 기록 항법에
-    넣는 평가 조건 — `stonefish_slam.eval` 이 필요하다)
+    넣는 평가 조건 — `stonefish_slam.eval` 이 필요하다). 기본 `--source-frames` 는 노드와 같은 5, 루프가
+    들어간 키프레임 뒤 노드처럼 ISAM2 갱신을 한 번 더 한다. 노드와 달라질 수 있는 곳(강건 인자는 모두
+    Cauchy 로 되읽음, 랜드마크 인자는 덤프에 없음, 강건하지 않은 비연속 인자는 남김)은 머리 주석에 적었다
   - 기록: 시도마다 `[LOOP]` 한 줄(두 키프레임 stamp, 단계, E[ov], d², 측정 z, 예측), 키프레임마다
     `[INSTR] loop` 계수. 정답은 읽지 않는다 — 평가는 오프라인에서 stamp 로 정답 상대 자세를 찾는다
   - `config/loop_probabilistic.yaml` — 켜는 프로파일. v2.7 프로파일의 `nssm.enable: false` 를 되돌린다

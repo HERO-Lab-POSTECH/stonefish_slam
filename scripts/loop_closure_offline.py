@@ -8,9 +8,9 @@ dropped frames) does not enter an on/off comparison — at a fraction of a bag r
 
 usage:
   loop_closure_offline.py DUMP OUT.npz [--method off|probabilistic] [--try-interval N]
-      [--confidence 0.99] [--min-pcm 4] [--pcm-window 10] [--source-frames 3] [--null-per-attempt 5]
-      [--icp-config FILE] [--sonar TILT_DEG,VFOV_DEG,HFOV_DEG,RMIN,RMAX] [--noise ICP|ODOM|PRIOR sigmas]
-      [--log OUT.log]
+      [--confidence 0.99] [--min-pcm 4] [--pcm-window 10] [--source-frames 5] [--null-per-attempt 5]
+      [--icp-config FILE] [--sonar TILT_DEG,VFOV_DEG,HFOV_DEG,RMIN,RMAX] [--prior|--odom|--icp sigmas]
+      [--base dump|odometry] [--nav-bias MODE:K --nav-dr TRAJ.npz] [--log OUT.log]
 
 OUT.npz: t (keyframe stamps), pose (final x, y, theta per keyframe), online_pose (pose the run
 had when the keyframe was dumped). No ground truth is read; score OUT.npz separately.
@@ -18,6 +18,12 @@ Loop factors of the dumped run (robust, keys not consecutive) are dropped — th
 loop closure. A robust sequential factor (ssm.icp_robust_c) is rebuilt with its Cauchy kernel; dumps
 written before the kernel was recorded kept no covariance for robust factors, so there every robust
 factor is dropped.
+
+Where the rebuild can differ from the run: every robust factor is read back as Cauchy (both
+branches use Cauchy only — another kernel would be rebuilt wrongly without notice); landmark
+factors are not dumped (a run with the semantic map on is a different graph); a non-robust
+factor between non-consecutive keys is kept. Like the node, an ISAM2 update follows every
+keyframe whose loop factors went in.
 """
 import argparse
 import json
@@ -77,7 +83,7 @@ def main():
     ap.add_argument('--confidence', type=float, default=0.99)
     ap.add_argument('--min-pcm', type=int, default=4)
     ap.add_argument('--pcm-window', type=int, default=10)
-    ap.add_argument('--source-frames', type=int, default=3)
+    ap.add_argument('--source-frames', type=int, default=5)   # the node's nssm.source_frames
     ap.add_argument('--null-per-attempt', type=int, default=5)
     ap.add_argument('--icp-config', default='')
     ap.add_argument('--sonar', default='30,20,130,0.5,40')
@@ -213,7 +219,8 @@ def main():
         fg.update_graph(kf)
         online.append(pose)
         if lc is not None:
-            lc.on_keyframe(attempt=(fg.current_key % a.try_interval == 0), altitude=alt)
+            if lc.on_keyframe(attempt=(fg.current_key % a.try_interval == 0), altitude=alt):
+                fg.update_graph()   # as slam.py does after loop factors went in
         p = fg.keyframes[-1].pose
         causal.append((p.x(), p.y(), p.theta()))
 

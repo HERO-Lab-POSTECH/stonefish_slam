@@ -284,11 +284,14 @@ class FactorGraph:
             return np.asarray(self.odom_model.covariance())
         return np.eye(3)
 
-    def update_graph(self, keyframe: Keyframe = None) -> None:
+    def update_graph(self, keyframe: Keyframe = None) -> bool:
         """Update ISAM2 with new factors and optimize.
 
         Args:
             keyframe: Optional keyframe to add before optimization
+
+        Returns:
+            False when the ISAM2 update failed and its pending factors were dropped.
         """
         # Add new keyframe if provided
         if keyframe:
@@ -322,7 +325,7 @@ class FactorGraph:
             # checks exists() before inserting. What is left behind is an
             # orphan variable with no metadata and no further factors.
             self.pending_landmarks.clear()
-            return
+            return False
         finally:
             self.graph.resize(0)
             self.values.clear()
@@ -388,6 +391,7 @@ class FactorGraph:
             ret.target_pose = self.keyframes[ret.target_key].pose
             if ret.inserted:
                 ret.estimated_transform = ret.target_pose.between(ret.source_pose)
+        return True
 
     @staticmethod
     def inflate_loop_cov(cov, transform, scale: float):

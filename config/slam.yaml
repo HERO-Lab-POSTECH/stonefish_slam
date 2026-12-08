@@ -127,7 +127,8 @@
       method: 'legacy'       # 'legacy' | 'probabilistic' (core/loop_closure.py); both need nssm.enable
       confidence: 0.99       # one level for the null test, verification and PCM (chi2, 3 dof);
                              # 0.99 = the PCM operating point (Mangelson et al., ICRA 2018)
-      pcm_window: 10         # verified candidates kept for PCM — compute bound of the max-clique search
+      pcm_window: 10         # verified candidates kept for PCM; the window used is max(this, min_pcm x
+                             # nssm.source_frames) = 20 by default, so 10 has no effect unless raised
       null_per_attempt: 5    # null draws added per attempt once the first 1/(1-confidence)-1 exist — compute bound
       dump_path: ''          # file to append keyframes + factors to, for scripts/loop_closure_offline.py
     pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
