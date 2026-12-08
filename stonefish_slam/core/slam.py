@@ -791,6 +791,14 @@ class SLAMNode(Node):
                 from stonefish_slam.core.camera_vo_input import CameraVOInput
                 self.camera_vo = CameraVOInput(self, odom_topic, qos_sub_profile)
 
+        # Camera loop source (core/camera_loop_input.py), the loop module's second sensor. It needs
+        # the dead-reckoning poses (odom_type 'odometry') for each image's attitude and timing.
+        self.camera_loop = None
+        if self.loop_closure is not None and self.odom_type == 'odometry':
+            from stonefish_slam.core.camera_loop_input import CameraLoopInput
+            self.camera_loop = CameraLoopInput(self, odom_topic, qos_sub_profile)
+            self.loop_closure.camera = self.camera_loop.recognition
+
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
@@ -1714,7 +1722,10 @@ class SLAMNode(Node):
                 self.fg.update_graph(frame)
 
                 # Loop closure: every keyframe is observed (eligibility), attempts every
-                # loop.try_interval keyframes
+                # loop.try_interval keyframes; the camera source takes the keyframe's image first
+                if self.camera_loop is not None:
+                    self.camera_loop.keyframe(self.fg.current_key - 1,
+                                              frame.time.sec + frame.time.nanosec * 1e-9, self.altitude_m)
                 if self.loop_closure is not None and self.loop_closure.on_keyframe(
                         self.fg.current_key % self.loop_try_interval == 0, self.altitude_m):
                     self.fg.update_graph()
@@ -2332,7 +2343,8 @@ class SLAMNode(Node):
         )
         if self.loop_closure is not None:
             self.get_logger().info(
-                "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items()))
+                "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items())
+                + "".join(f" cam_input_{k}={v}" for k, v in (self.camera_loop.count if self.camera_loop else {}).items()))
         if self.semantic_enable:
             # A separate line: the counters line above is the A/B baseline's
             # format and must not move when semantic labelling is switched on.

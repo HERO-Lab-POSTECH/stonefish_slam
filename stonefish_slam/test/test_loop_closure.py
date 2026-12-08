@@ -354,7 +354,7 @@ class _KF:
             self.cov = new_cov
 
 
-def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None, confidence=0.99):
+def _run_lawnmower(lc, load_localization, scan, camera=None, confidence=0.99):
     """Two-lane lawnmower with heading-biased odometry; scan(k, pose, band) -> points (sensor frame)."""
     loc_mod = load_localization
     types_mod = sys.modules['stonefish_slam.core.types']
@@ -372,7 +372,7 @@ def _run_lawnmower(lc, load_localization, scan, camera=None, camera_band=None, c
     sonar = dict(horizontal_fov=hfov, vertical_fov=vfov, tilt=tilt, range_min=0.5, range_max=40.0)
     logs = []
     mod = lc.LoopClosure(fg, loc, sonar, confidence=confidence, min_pcm=2, pcm_window=10, source_frames=3,
-                         log=logs.append, camera=camera, camera_band=camera_band)
+                         log=logs.append, camera=camera)
     dr = dr_prev = truth[0]
     for k, p in enumerate(truth):
         if k:  # odometry with a heading bias: the drift a loop must undo
@@ -537,37 +537,103 @@ def test_dump_keeps_precisions_of_a_factor_with_a_free_direction(lc, load_locali
     assert all(np.all(np.isfinite(r[4])) for r in recs if r[0] == 'factor' and r[4] is not None)
 
 
-def test_end_to_end_camera_measurements_close_loops_the_sonar_cannot(lc, load_localization):
-    """Speckle sonar (closes nothing) plus a camera that measures the candidate pair — right
-    with 3 cm / 0.1 deg noise, but every fifth answer 2.5 m off with the same small covariance:
-    the shared chi2 gate and PCM must keep only the right ones."""
-    rng = np.random.default_rng(9)
-    truth = _lawnmower()
-    calls = []
-    cov = np.diag([0.05, 0.05, 0.005]) ** 2
+class _FakeCamera:
+    """The camera source's interface (core/camera_place_recognition.py) over the true poses.
 
-    def camera(i, j):
-        calls.append((i, j))
-        z = truth[j].between(truth[i])
-        if len(calls) % 5 == 0:
-            return z.compose(gtsam.Pose2(2.5, 0.0, 0.05)), cov
-        return z.compose(gtsam.Pose2(*rng.normal(scale=[0.03, 0.03, 0.002]))), cov
+    Retrieval = the nearest true keyframes; a measurement right within 3 cm / 0.1 deg, except every
+    fifth 2.5 m off with the same small covariance and every seventh right but with an inlier count
+    inside the null (30 against a null of 40s)."""
 
+    def __init__(self, truth, rng, null_min=20, top_k=2, sector=(4.0, 16.0, -0.6, 0.6)):
+        self.truth, self.rng, self.sec = truth, rng, sector
+        self.null, self.null_min, self.top_k = [], null_min, top_k
+        self.calls, self.null_asked = [], []
+        self.cov = np.diag([0.05, 0.05, 0.005]) ** 2
+
+    def sector(self, k):
+        return self.sec
+
+    def retrieve(self, i, eligible):
+        p = self.truth[i]
+        d = [np.hypot(self.truth[j].x() - p.x(), self.truth[j].y() - p.y()) for j in eligible]
+        return [eligible[k] for k in np.argsort(d, kind='stable')[:self.top_k]]
+
+    def measure(self, i, j):
+        self.calls.append((i, j))
+        z = self.truth[j].between(self.truth[i])
+        if len(self.calls) % 5 == 0:
+            return z.compose(gtsam.Pose2(2.5, 0.0, 0.05)), self.cov, 200
+        n = 30 if len(self.calls) % 7 == 0 else 200
+        return z.compose(gtsam.Pose2(*self.rng.normal(scale=[0.03, 0.03, 0.002]))), self.cov, n
+
+    def add_null(self, i, unseen, seed):
+        self.null_asked.append((i, list(unseen)))
+        self.null.extend([40] * len(unseen))
+        return len(unseen)
+
+    def ready(self):
+        return len(self.null) >= self.null_min
+
+    def p_value(self, n):
+        return (1.0 + sum(v >= n for v in self.null)) / (len(self.null) + 1.0)
+
+    def critical(self):
+        return 41
+
+    def significant(self, n):
+        return self.ready() and self.p_value(n) <= 0.05
+
+
+def _speckle(rng):
     def scan(k, p, band, hfov):
         n = 1500
         r = np.sqrt(rng.uniform(band[0] ** 2, band[1] ** 2, n))
         b = rng.uniform(-hfov / 2, hfov / 2, n)
         return np.c_[r * np.cos(b), r * np.sin(b)]
+    return scan
 
-    mod, fg, _, logs = _run_lawnmower(lc, load_localization, scan, camera=camera)
-    assert calls and mod.counters['cam_inserted'] >= 2, (mod.counters, logs[-5:])
+
+def _loop_errors(fg, truth):
     errs = []
     for s_key, cons in enumerate(fg.keyframes):
         for t_key, z in cons.constraints:
             e = truth[t_key].between(truth[s_key]).between(z)
             errs.append((s_key, t_key, round(float(np.hypot(e.x(), e.y())), 3), round(float(np.degrees(e.theta())), 2)))
+    return errs
+
+
+def test_end_to_end_camera_closes_loops_the_sonar_cannot(lc, load_localization):
+    """Speckle sonar (closes nothing) plus the camera source: its candidates come from its own
+    retrieval among keyframes whose camera footprint the vehicle has left, its null draws from those
+    it cannot be seeing, a count inside the null is dropped, and the shared chi2 gate and PCM keep
+    only the right measurements."""
+    rng = np.random.default_rng(9)
+    cam = _FakeCamera(_lawnmower(), rng)
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, _speckle(rng), camera=cam)
+    assert cam.calls and mod.counters['cam_inserted'] >= 2, (mod.counters, logs[-5:])
+    assert mod.counters['cam_no_structure'] > 0 and mod.counters['inserted'] == mod.counters['cam_inserted']
+    assert all(j < i and j in mod.cam_left for i, j in cam.calls)
+    assert all(j < i and j in mod.cam_left for i, unseen in cam.null_asked for j in unseen)
+    errs = _loop_errors(fg, truth)
     bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
-    assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
+    assert errs and not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
+    assert sum('[LOOPCAM]' in s and 'stage=time' in s for s in logs) == mod.counters['attempted']
+
+
+def test_camera_candidates_wait_for_the_camera_null(lc, load_localization):
+    """Before the camera's pool holds its minimum a verified camera candidate waits untested (out of
+    PCM); a pool that never fills lets none in, one that fills later tests the waiting ones then."""
+    rng = np.random.default_rng(10)
+    cam = _FakeCamera(_lawnmower(), rng, null_min=10 ** 9)
+    mod, fg, _, logs = _run_lawnmower(lc, load_localization, _speckle(rng), camera=cam)
+    assert mod.counters['cam_null_warmup'] > 0 and mod.counters['cam_inserted'] == 0
+    assert any('[LOOPCAM]' in s and 'stage=deferred' in s for s in logs)
+    rng = np.random.default_rng(10)
+    cam = _FakeCamera(_lawnmower(), rng, null_min=60)
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, _speckle(rng), camera=cam)
+    assert mod.counters['cam_null_warmup'] > 0 and mod.counters['cam_inserted'] >= 2, mod.counters
+    bad = [e for e in _loop_errors(fg, truth) if e[2] > 1.0 or abs(e[3]) > 5.0]
+    assert not bad, bad
 
 
 def test_pcm_does_not_count_one_registration_several_times(lc, load_localization):
@@ -594,43 +660,6 @@ def test_pcm_does_not_count_one_registration_several_times(lc, load_localization
                                          estimated_transform=poses[t].between(poses[s])))
     assert mod.independent_count(list(mod.queue)) == 3
     assert sorted(mod.run_pcm()[0]) == [0, 1, 2]
-
-
-def test_end_to_end_camera_footprint_gives_the_camera_its_own_candidates(lc, load_localization):
-    """With a per-keyframe camera footprint the camera is asked about its own candidates (the
-    keyframe its near field overlaps most), not the sonar's; right answers go in, the 2.5 m
-    wrong ones do not."""
-    rng = np.random.default_rng(10)
-    truth = _lawnmower()
-    calls = []
-    cov = np.diag([0.05, 0.05, 0.005]) ** 2
-    sector = (4.0, 16.0, -0.6, 0.6)
-
-    def camera(i, j):
-        calls.append((i, j))
-        z = truth[j].between(truth[i])
-        if len(calls) % 5 == 0:
-            return z.compose(gtsam.Pose2(2.5, 0.0, 0.05)), cov
-        return z.compose(gtsam.Pose2(*rng.normal(scale=[0.03, 0.03, 0.002]))), cov
-
-    def scan(k, p, band, hfov):
-        n = 1500
-        r = np.sqrt(rng.uniform(band[0] ** 2, band[1] ** 2, n))
-        b = rng.uniform(-hfov / 2, hfov / 2, n)
-        return np.c_[r * np.cos(b), r * np.sin(b)]
-
-    mod, fg, _, logs = _run_lawnmower(lc, load_localization, scan, camera=camera, camera_band=lambda k: sector)
-    assert calls and mod.counters['cam_inserted'] >= 2, (mod.counters, logs[-5:])
-    # every camera question was about a pair whose camera footprints can overlap: j's sector
-    # left once, j before i
-    assert all(j < i and j in mod.cam_left for i, j in calls)
-    errs = []
-    for s_key, cons in enumerate(fg.keyframes):
-        for t_key, z in cons.constraints:
-            e = truth[t_key].between(truth[s_key]).between(z)
-            errs.append((s_key, t_key, round(float(np.hypot(e.x(), e.y())), 3), round(float(np.degrees(e.theta())), 2)))
-    bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
-    assert not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
 
 
 def test_sector_footprint_matches_the_symmetric_one(lc):
