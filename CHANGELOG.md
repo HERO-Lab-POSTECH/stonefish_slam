@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **옛 루프 탐색(NSSM)을 기본에서 끔 (기본 동작 변경, 통합 판 12-08)** — `slam.yaml` `nssm.enable: false`. 평가 녹화의
+  라이브 재생에서 받은 루프 대부분이 틀렸고(A-r1 182 개 중 125 개, B-r1 89 개 중 81 개가 정답에서 1 m 넘게 어긋남 —
+  평가 전용 측정), 융합 기본값의 평가는 모두 끈 채로 했다. 대체할 확률 루프 모듈은 아직 합치지 않았다.
+  `real_bag_overrides.yaml` 은 예전대로 켬을 명시하고, v2.7 프로파일은 원래 꺼져 있었다.
+
 - **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋 · 공분산 배선 · 항법 구독 ·
   **융합 기본값**(아래 굵은 줄들)을 빼면 기본값은 모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
   - `stonefish_slam/eval/` — 오프라인 평가. 궤적: N1(끝 오차 ÷ 정답 경로 길이) · N2(5·10·20·50 m 구간

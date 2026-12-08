@@ -27,6 +27,7 @@
     filter.skip: 2
 
     # ---- Loop closure: relaxed gates, bounded cost ----
+    nssm.enable: true          # kept on for real bags as before (slam.yaml turned the default off 12-08)
     nssm.min_points: 50
     nssm.max_translation: 10.0
     nssm.max_rotation: 1.047   # 60 degrees

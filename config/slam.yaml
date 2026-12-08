@@ -177,7 +177,12 @@
 
     # ==================== Loop closure (NSSM) + pairwise consistency (PCM) ====================
     nssm:
-      enable: true
+      # Off by default (2026-12-08): the old loop search put in mostly wrong loops on the evaluation
+      # recordings (live replays: 125 of 182 and 81 of 89 accepted loops more than 1 m off ground
+      # truth, evaluation only), and every evaluation of the fusion default ran with it off. Its
+      # replacement (the probabilistic loop module) is not merged yet. real_bag_overrides.yaml keeps
+      # it on, as before; the v2.7 profile had it off already.
+      enable: false
       min_st_sep: 15         # exclusion zone (keyframes) around the newest keyframe
       min_points: 150
       max_translation: 5.0   # m
