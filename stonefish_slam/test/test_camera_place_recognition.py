@@ -113,8 +113,8 @@ def test_retrieval_finds_the_revisited_place(cpr):
 
 def test_null_pool_arithmetic_and_draws(cpr):
     rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), ground_sigma=0.1,
-                                     cov_scale=1.0, alpha=0.01, null_per_attempt=2)
-    assert rec.null_min == 99
+                                     cov_scale=1.0, confidence=0.95, top_k=5)
+    assert rec.alpha == pytest.approx(0.01) and rec.null_min == 99
     rec.null.extend(range(98))
     assert not rec.ready() and not rec.significant(10 ** 6) and rec.critical() == -1
     rec.null.append(98)                       # 99 values 0..98
@@ -122,15 +122,13 @@ def test_null_pool_arithmetic_and_draws(cpr):
     assert rec.p_value(98) == pytest.approx(2 / 100) and not rec.significant(98)
     assert rec.p_value(99) == pytest.approx(1 / 100) and rec.significant(99)
     assert rec.critical() == 99
-    # draws: each (i, j) at most once; every new pair while short of the minimum, then null_per_attempt
-    rec2 = cpr.CameraPlaceRecognition(rec.vocabulary, 0.1, 1.0, alpha=0.01, null_per_attempt=2)
+    # draws: the keys given (the loop module passes the retrieved null-only ones), each (i, j) once
+    rec2 = cpr.CameraPlaceRecognition(rec.vocabulary, 0.1, 1.0, confidence=0.95, top_k=5)
     rec2.entries = {k: dict(floor=None) for k in range(50)}
-    assert rec2.add_null(49, list(range(40)), seed=1) == 40 and len(rec2.null) == 40
-    assert rec2.add_null(49, list(range(40)), seed=2) == 0          # all drawn already
-    assert rec2.add_null(48, list(range(45)), seed=3) == 45
-    assert rec2.add_null(47, list(range(45)), seed=4) == 14          # 99 - 85 to the minimum
-    assert rec2.ready() and rec2.add_null(46, list(range(45)), seed=5) == 2
-    assert len(rec2.drawn) == len(rec2.null) == 101 and set(rec2.null) == {0}   # no floor: 0 inliers
+    assert rec2.add_null(49, [0, 1, 2]) == 3 and len(rec2.null) == 3
+    assert rec2.add_null(49, [1, 2, 3]) == 1                        # (49, 1) and (49, 2) drawn already
+    assert rec2.add_null(48, [1, 99]) == 1                          # 99 has no entry
+    assert len(rec2.drawn) == len(rec2.null) == 5 and set(rec2.null) == {0}   # no floor: 0 inliers
 
 
 def test_rigid_fit_covariance_matches_monte_carlo(cpr):
@@ -217,3 +215,133 @@ def test_the_navigation_pairing_answers_poses_inside_its_history(load_module):
     assert np.allclose([p.x(), p.y()], [0.5, 1.0]) and p.rotation().yaw() == pytest.approx(0.1, abs=1e-9)
     assert p.rotation().pitch() == pytest.approx(0.02, abs=1e-9)
     assert pr.pose_at(1_500_000_000) is None and pr.pose_at(-1) is None
+
+
+
+# ---------------------------------------------------------------- review 12-08 (camera loop)
+def test_levels_derive_from_the_loop_confidence(cpr):
+    """Review #5: alpha = (1 - confidence) / top_k (Bonferroni over one keyframe's tests) and the
+    inlier gate at the loop module's chi-square level — no constants of their own."""
+    from scipy.stats import chi2
+    voc = cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4))
+    rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, confidence=0.99, top_k=5)
+    assert rec.alpha == pytest.approx(0.002) and rec.null_min == 499
+    assert rec.gate == pytest.approx(np.sqrt(chi2.ppf(0.99, 2)) * 0.5)
+
+
+def test_inliers_are_the_rigid_fits_not_the_similarity_ransacs(cpr):
+    """Review #5: floor points 3 % larger in one image fit a similarity well, a rigid transform not:
+    the count and the points the covariance uses are those within the gate of a rigid fit (the
+    refit on them moves the transform a little, so their residuals stay near the gate, not under it)."""
+    rng = np.random.default_rng(6)
+    n = 300
+    A = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
+    des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+    B = 1.03 * A + [0.5, 0.2] + rng.normal(scale=0.01, size=A.shape)
+    z, k, inl = cpr.register((A, des), (B, des), gate=0.1)
+    assert z is not None and 3 <= k < 0.8 * n and len(inl) == k
+    c, s = np.cos(z[2]), np.sin(z[2])
+    idx = [int(np.flatnonzero((A == p).all(1))[0]) for p in inl]
+    res = np.hypot(*(B[idx] - np.c_[z[0] + c * inl[:, 0] - s * inl[:, 1], z[1] + s * inl[:, 0] + c * inl[:, 1]]).T)
+    assert res.max() <= 1.1 * 0.1 and np.median(res) < 0.1
+
+
+def test_footprint_sector_is_in_the_keyframe_frame(cpr):
+    """Review #6: the floor points are seen at the image instant; the sector the loop module uses is
+    the keyframe's — carried by D (here the image 1 m ahead of the keyframe)."""
+    tex, h = _texture(0), 4.0
+    rec = cpr.CameraPlaceRecognition(_vocabulary(cpr), ground_sigma=0.03, cov_scale=1.0, top_k=2)
+    rec.set_camera(K, cpr.T_bc)
+    img = _render(tex, cpr.T_bc, (0.0, 0.0, 0.0), h, np.eye(3))
+    rec.add(0, img, h, np.eye(3), gtsam.Pose2())
+    rec.add(1, img, h, np.eye(3), gtsam.Pose2(1.0, 0.0, 0.0))
+    assert rec.sector(1)[0] == pytest.approx(rec.sector(0)[0] + 1.0, abs=0.1)
+    assert rec.sector(1)[1] == pytest.approx(rec.sector(0)[1] + 1.0, abs=0.1)
+
+
+class _Param:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeNode:
+    """declare_parameter / get_parameter / create_subscription / get_logger, as the SLAM node."""
+
+    def __init__(self, overrides):
+        self.params = {'loop.confidence': 0.99}
+        self.overrides = overrides
+        self.subs, self.lines = [], []
+
+    def declare_parameter(self, name, default):
+        self.params[name] = self.overrides.get(name, default)
+
+    def get_parameter(self, name):
+        return _Param(self.params[name])
+
+    def create_subscription(self, typ, topic, cb, qos):
+        self.subs.append(topic)
+
+    def get_logger(self):
+        node = self
+
+        class _Log:
+            def info(self, m):
+                node.lines.append(('info', m))
+
+            def error(self, m):
+                node.lines.append(('error', m))
+
+            def warn(self, m):
+                node.lines.append(('warn', m))
+        return _Log()
+
+
+def _input_module(load_module):
+    pytest.importorskip('sensor_msgs')
+    load_module('stonefish_slam/core/visual_odometry.py', 'stonefish_slam.core.visual_odometry')
+    load_module(REL, 'stonefish_slam.core.camera_place_recognition')
+    load_module('stonefish_slam/core/camera_vo_input.py', 'stonefish_slam.core.camera_vo_input')
+    return load_module('stonefish_slam/core/camera_loop_input.py', 'camera_loop_input_under_test')
+
+
+def test_empty_topic_or_unreadable_vocabulary_leave_the_sonar_alone(load_module, tmp_path):
+    """Review #3: an empty loop.camera.image_topic means no camera source; a missing or corrupt
+    vocabulary is an error in the log and no camera source — never a crash of the node."""
+    m = _input_module(load_module)
+    node = _FakeNode({'loop.camera.image_topic': ''})
+    assert m.CameraLoopInput.create(node, None, lambda ns: None) is None and node.subs == []
+    for bad in ('missing.npz', 'corrupt.npz'):
+        path = tmp_path / bad
+        if bad == 'corrupt.npz':
+            path.write_bytes(b'not a zip')
+        node = _FakeNode({'loop.camera.vocabulary': str(path)})
+        assert m.CameraLoopInput.create(node, None, lambda ns: None) is None and node.subs == []
+        assert [l for l in node.lines if l[0] == 'error'], node.lines
+    good = tmp_path / 'voc.npz'
+    rng = np.random.default_rng(1)
+    voc = __import__('stonefish_slam.core.camera_place_recognition', fromlist=['x']).train_vocabulary(
+        [rng.integers(0, 256, (40, 32), dtype=np.uint8) for _ in range(5)], k=32, iters=2)
+    voc.save(str(good))
+    node = _FakeNode({'loop.camera.vocabulary': str(good)})
+    inp = m.CameraLoopInput.create(node, None, lambda ns: None)
+    assert inp is not None and len(node.subs) == 2 and inp.recognition.alpha == pytest.approx(0.002)
+
+
+def test_stale_or_pruned_images_are_not_used(load_module, tmp_path):
+    """Review #6: an image farther from the keyframe than one image period (a gap in the stream) is
+    stale; images older than the buffer are pruned at the keyframe too, not only on arrival."""
+    m = _input_module(load_module)
+    good = tmp_path / 'voc.npz'
+    rng = np.random.default_rng(1)
+    voc = __import__('stonefish_slam.core.camera_place_recognition', fromlist=['x']).train_vocabulary(
+        [rng.integers(0, 256, (40, 32), dtype=np.uint8) for _ in range(5)], k=32, iters=2)
+    voc.save(str(good))
+    inp = m.CameraLoopInput.create(_FakeNode({'loop.camera.vocabulary': str(good)}), None,
+                                   lambda ns: gtsam.Pose3())
+    inp.recognition.set_camera(K, np.eye(4))
+    inp.images.extend((10.0 + 0.1 * k, 'msg') for k in range(10))      # 10.0 .. 10.9, period 0.1 s
+    assert m.image_period([t for t, _ in inp.images]) == pytest.approx(0.1)
+    assert inp.keyframe(1, 11.5, 4.0, gtsam.Pose2()) is False and inp.count['stale'] == 1
+    assert inp.recognition.last_dt_img == pytest.approx(-0.6)
+    assert inp.keyframe(2, 20.0, 4.0, gtsam.Pose2()) is False and inp.count['no_image'] == 1
+    assert len(inp.images) == 0 and inp.count['error'] == 0

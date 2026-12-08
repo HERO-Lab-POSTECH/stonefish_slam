@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """ROS wiring of the camera loop source (core/camera_place_recognition.py).
 
-The SLAM node creates one ``CameraLoopInput`` together with the loop module (loop.enable, slam mode,
-odom_type 'odometry'). It subscribes to the left image and its CameraInfo, buffering a few seconds;
-image callbacks only store the message. Poses come from the node's own navigation pairing
-(``SonarNavPairer.pose_at``: the dead-reckoning samples the keyframes are paired with, 30 s of history).
-At each keyframe the image nearest the keyframe stamp that the history covers is decoded and handed to
-``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the image
-instant (the IMU's) and D = the keyframe's navigation pose to the one at the image instant. (A
-dead-reckoning subscription of this input's own, in the default callback group with the keyframe
-processing, lagged behind it: live replay 12-08, 95 of 110 and then 28 of 73 keyframes without a pose.)
-When no image arrives nothing is added: the camera is never a candidate source and the loop module
-runs on the sonar alone. Runtime inputs only — no ground truth.
+The SLAM node asks ``CameraLoopInput.create`` for one together with the loop module (loop.enable,
+slam mode, odom_type 'odometry'). It is None — the loop module runs on the sonar alone — when
+``loop.camera.image_topic`` is empty or the vocabulary cannot be read (logged as an error). Otherwise
+it subscribes to the left image and its CameraInfo, buffering a few seconds; image callbacks only
+store the message. Poses come from the node's own navigation pairing (``SonarNavPairer.pose_at``: the
+dead-reckoning samples the keyframes are paired with, 30 s of history). At each keyframe the image
+nearest the keyframe stamp that the history covers is decoded and handed to
+``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the
+image instant (the IMU's) and D = the keyframe's navigation pose to the one at the image instant. An
+image more than one image period (median of the buffered stamps' spacing) from the keyframe is stale
+— a gap in the stream — and is not used. (A dead-reckoning subscription of this input's own, in the
+default callback group with the keyframe processing, lagged behind it: live replay 12-08, 95 of 110
+and then 28 of 73 keyframes without a pose.) When no image arrives nothing is added. Runtime inputs
+only — no ground truth.
 """
 
 import os
 import time
+import zipfile
 from collections import deque
 
 import cv2
@@ -38,6 +42,12 @@ def nearest_covered(images, t: float, pose_at):
     return None
 
 
+def image_period(stamps) -> float:
+    """Median spacing of the buffered image stamps, s (nan with fewer than two)."""
+    s = np.sort(np.asarray(stamps, float))
+    return float(np.median(np.diff(s))) if len(s) >= 2 else float('nan')
+
+
 def default_vocabulary() -> str:
     from ament_index_python.packages import get_package_share_directory
     return os.path.join(get_package_share_directory('stonefish_slam'), 'config', 'camera_vocabulary.npz')
@@ -48,46 +58,64 @@ class CameraLoopInput:
 
     BUFFER_SECONDS = 3.0   # images kept (keyframe callback latency bound)
 
-    def __init__(self, node, qos, pose3_at):
-        """pose3_at(stamp_ns) -> gtsam.Pose3 (navigation, world <- body) or None: SonarNavPairer.pose_at."""
+    @classmethod
+    def create(cls, node, qos, pose3_at):
+        """Declare loop.camera.*; the input, or None (empty image topic / unreadable vocabulary).
+
+        pose3_at(stamp_ns) -> gtsam.Pose3 (navigation, world <- body) or None: SonarNavPairer.pose_at."""
         d = node.declare_parameter
-        d('loop.camera.image_topic', '/bluerov2/stereo/left/image_color')
+        d('loop.camera.image_topic', '/bluerov2/stereo/left/image_color')   # '' = no camera source
         d('loop.camera.camera_info_topic', '/bluerov2/stereo/left/camera_info')
         d('loop.camera.camera_xyz', [0.30, -0.06, 0.0])       # m, body FRD (left camera)
         d('loop.camera.camera_rpy', [1.0472, 0.0, 1.571])     # Stonefish rpy of the optical frame
         d('loop.camera.vocabulary', '')                         # '' = share/stonefish_slam/config/camera_vocabulary.npz
         d('loop.camera.ground_sigma', 0.503)
-        d('loop.camera.covariance_scale', 0.353)
-        d('loop.camera.alpha', 0.001)
+        d('loop.camera.covariance_scale', 0.355)
         d('loop.camera.top_k', 5)
+        g = lambda k: node.get_parameter(k).value  # noqa: E731
+        log = node.get_logger()
+        if not g('loop.camera.image_topic'):
+            log.info('loop camera: off (loop.camera.image_topic is empty) — sonar loops only')
+            return None
+        path = g('loop.camera.vocabulary') or default_vocabulary()
+        try:
+            voc = Vocabulary.load(path)
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
+            log.error(f'loop camera: off — vocabulary {path} unreadable ({type(e).__name__}: {e}); sonar loops only')
+            return None
+        rec = CameraPlaceRecognition(voc, g('loop.camera.ground_sigma'), g('loop.camera.covariance_scale'),
+                                     confidence=g('loop.confidence'), top_k=g('loop.camera.top_k'))
+        return cls(node, qos, pose3_at, rec, path)
+
+    def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = ''):
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         self.log = node.get_logger()
         self.xyz = np.asarray(g('loop.camera.camera_xyz'), np.float64)
         self.rpy = np.asarray(g('loop.camera.camera_rpy'), np.float64)
-        path = g('loop.camera.vocabulary') or default_vocabulary()
-        self.recognition = CameraPlaceRecognition(
-            Vocabulary.load(path), g('loop.camera.ground_sigma'), g('loop.camera.covariance_scale'),
-            alpha=g('loop.camera.alpha'), top_k=g('loop.camera.top_k'),
-            null_per_attempt=g('loop.null_per_attempt'))
+        self.recognition = recognition
         self.images = deque()
         self.pose3_at = pose3_at
-        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, no_floor=0, error=0)
+        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, stale=0, no_floor=0, error=0)
         node.create_subscription(CameraInfo, g('loop.camera.camera_info_topic'), self._on_info, qos)
         node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos)
-        self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {path}, ground_sigma "
-                      f"{self.recognition.ground_sigma} m, covariance_scale {self.recognition.cov_scale}, "
-                      f"alpha {self.recognition.alpha}, top_k {self.recognition.top_k}")
+        r = recognition
+        self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {vocabulary_path}, ground_sigma "
+                      f"{r.ground_sigma} m (gate {r.gate:.3f} m), covariance_scale {r.cov_scale}, "
+                      f"alpha {r.alpha:.4f} (null minimum {r.null_min}), top_k {r.top_k}")
 
     def _on_info(self, msg: CameraInfo) -> None:
         if self.recognition.ground is None:
             rig = CameraRig(msg.k, msg.width, msg.height, [self.xyz], [self.rpy])
             self.recognition.set_camera(rig.K, rig.T_bc[0])
 
+    def _prune(self, t: float) -> None:
+        while self.images and self.images[0][0] < t - self.BUFFER_SECONDS:
+            self.images.popleft()
+
     def _on_image(self, msg) -> None:
         t = _stamp_s(msg.header.stamp)
         self.images.append((t, msg))
-        while self.images and self.images[0][0] < t - self.BUFFER_SECONDS:
-            self.images.popleft()
+        self._prune(t)
 
     def _pose(self, t: float):
         p = self.pose3_at(int(round(t * 1e9)))
@@ -100,6 +128,7 @@ class CameraLoopInput:
         down (the loop module's own boundary, LoopClosure.on_keyframe)."""
         self.count['keyframes'] += 1
         t0 = time.perf_counter()
+        self.recognition.last_dt_img = float('nan')
         try:
             return self._keyframe(key, t_kf, altitude, dr_pose)
         except Exception as e:  # noqa: BLE001 — module boundary: count, log, keep the node alive
@@ -110,14 +139,19 @@ class CameraLoopInput:
             self.recognition.last_add_s = time.perf_counter() - t0
 
     def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
-        if not self.images or self.recognition.ground is None:
+        self._prune(max(t_kf, self.images[-1][0]) if self.images else t_kf)
+        if len(self.images) < 2 or self.recognition.ground is None:
             self.count['no_image'] += 1
             return False
         pick = nearest_covered(self.images, t_kf, self._pose)
         if pick is None:
             self.count['no_pose'] += 1
             return False
-        _, msg, T_img = pick
+        t_img, msg, T_img = pick
+        self.recognition.last_dt_img = t_img - t_kf
+        if abs(t_img - t_kf) > image_period([t for t, _ in self.images]):
+            self.count['stale'] += 1
+            return False
         img = _decode(msg)
         gray = img[..., 0] if img.shape[2] == 1 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         D = dr_pose.between(gtsam.Pose2(float(T_img[0, 3]), float(T_img[1, 3]),

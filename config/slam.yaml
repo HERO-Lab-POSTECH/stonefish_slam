@@ -193,23 +193,25 @@
       camera:                # second loop source (core/camera_place_recognition.py, core/camera_loop_input.py):
                              # bag-of-words retrieval, bird's-eye floor registration, inlier-count null.
                              # Idle when no image arrives (the loop module then runs on the sonar alone)
-        image_topic: /bluerov2/stereo/left/image_color
+        image_topic: /bluerov2/stereo/left/image_color   # '' = no camera source (sonar loops only)
         camera_info_topic: /bluerov2/stereo/left/camera_info
         camera_xyz: [0.30, -0.06, 0.0]     # left camera, m, body FRD (bluerov2.scn, as camera_vo)
         camera_rpy: [1.0472, 0.0, 1.571]   # its optical frame, Stonefish rpy
         vocabulary: ''       # '' = config/camera_vocabulary.npz: 1024 ORB words trained on eval-a-r1 + eval-b-r1
                              # (scripts/train_camera_vocabulary.py) — not on the recordings it is judged on
-        ground_sigma: 0.503       # floor-point noise, m (inlier gate sqrt(chi2_2) x this). Fitted without ground
+        ground_sigma: 0.503       # floor-point noise, m (inlier gate sqrt(chi2_2(confidence)) x this). Fitted without ground
                              # truth: scripts/loop_closure_offline.py --camera-calibrate (consecutive keyframes,
                              # navigation relative pose, Gaussian + uniform EM). eval-a-r1 0.450, eval-a-r2 0.488,
                              # eval-b-r1 0.680, pooled (residuals x match share) 0.503
-        covariance_scale: 0.353  # measurement covariance = this x ground_sigma^2 x (J^T J / n)^-1 of the rigid fit.
-                             # Fitted likewise (each keyframe against the previous one, innovation against the
-                             # navigation alone, median NIS = median chi2_3). At the pooled ground_sigma:
-                             # eval-a-r1 0.302, eval-a-r2 0.410, eval-b-r1 0.823, pooled 0.353 (188 pairs)
-        alpha: 0.001         # inlier-count null test, stated in advance (krit tracks/camera-core.md Q3);
-                             # below (1 - confidence) / top_k, the Bonferroni share of one keyframe's tests
-        top_k: 5             # retrieved keyframes verified per keyframe — compute bound
+        covariance_scale: 0.355  # measurement covariance = this x ground_sigma^2 x (J^T J / n)^-1 of the rigid refit's
+                             # inliers. Fitted likewise (each keyframe against the previous one, innovation against
+                             # the navigation alone, median NIS = median chi2_3), at ground_sigma 0.503, over the pairs
+                             # that pass the camera null: eval-a-r1 only, 119 pairs — the null (top_k draws per
+                             # keyframe) does not reach its 499 minimum on eval-a-r2 (87 keyframes) or eval-b-r1 (57)
+        top_k: 5             # keyframes retrieved and registered per keyframe, as candidates and as null
+                             # draws alike — compute bound. The inlier-count test's alpha is derived:
+                             # (1 - confidence) / top_k = 0.002 (Bonferroni over one keyframe's tests); the
+                             # inlier gate is sqrt(chi2_2(confidence)) x ground_sigma
     pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
 
     # ==================== FFT localization (rotation/translation seed for ICP) ====================
@@ -307,7 +309,7 @@
       robust_c: 2.3849     # Cauchy c at 95 % asymptotic efficiency (the eval-loc fusion constant)
       n_features: 2000     # ORB budget (computation)
       buffer_seconds: 3.0  # image / DR history kept for the keyframe lookups (memory)
-      keep_keyframes: 1000 # stereo features kept per keyframe for loop_measurement (~50 kB each)
+      keep_keyframes: 1000 # stereo features kept per keyframe (~50 kB each)
 
     # ==================== 3D mapping (OctoMap; method_*.yaml adds the per-method values) ====================
     mapping_3d:

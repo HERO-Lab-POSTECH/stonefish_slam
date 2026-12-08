@@ -81,19 +81,23 @@ All notable changes to this project will be documented in this file.
   못해 닫지 못하는 재방문을 카메라가 바닥 무늬로 닫는다(`core/camera_place_recognition.py`, ROS 연결
   `core/camera_loop_input.py`). 따로 켜는 스위치는 없다 — 루프 모듈이 만들어지고(`loop.enable`, slam 모드) 항법이
   `odom_type: odometry` 이면 함께 만들어지며, 영상이 오지 않으면 아무것도 하지 않는다(소나만으로 돈다).
+  `loop.camera.image_topic` 이 비었거나 낱말장을 못 읽으면 만들지 않는다(낱말장은 오류 기록).
   - 키프레임마다: 왼쪽 영상의 ORB 낱말 가방(낱말장 `config/camera_vocabulary.npz` — eval-a-r1 + eval-b-r1 영상으로 학습,
-    `scripts/train_camera_vocabulary.py`) → 카메라 자국을 차량이 떠난 키프레임 중 점수 상위 `loop.camera.top_k`(5) →
-    조감도(DVL 고도의 수평 바닥에 항법 자세의 롤 · 피치로 펼친 왼쪽 영상) ORB 점의 2-D 강체 RANSAC → 인라이어 수를
-    경험 귀무(그래프 사전에서 카메라 자국 기대 겹침이 0 인 키프레임과의 같은 정합, 쌍마다 한 번)에 견줘
-    p ≤ `loop.camera.alpha`(0.001) → 소나와 같은 χ² 관문 · PCM 창 · 삽입(`add_icp_factor`, robust). 풀이 최소
-    (1/α − 1 = 999)에 닿기 전 후보는 소나처럼 PCM 밖에서 기다렸다가 다시 검정한다. PCM 독립 세기에서 카메라 루프와
-    소나 루프는 자료를 공유하지 않는다.
-  - 공분산 = `loop.camera.covariance_scale` × σ_g² × (JᵀJ/n)⁻¹(인라이어 배치가 모양, 개수로는 정보가 늘지 않음).
+    `scripts/train_camera_vocabulary.py`) → 카메라 자국을 차량이 떠난 키프레임 가운데 기대 겹침이 0 인 것(귀무 전용)과
+    나머지(후보 전용) 각각에서 점수 상위 `loop.camera.top_k`(5) → 조감도(DVL 고도의 수평 바닥에 항법 자세의 롤 · 피치로
+    펼친 왼쪽 영상) ORB 점의 2-D RANSAC 과 강체 재맞춤 → 후보의 강체 인라이어 수를 귀무 뽑기(쌍마다 한 번)의 인라이어
+    수에 견줘 p ≤ α = (1 − `loop.confidence`)/top_k = 0.002 → 소나와 같은 χ² 관문 · 삽입(`add_icp_factor`, robust),
+    PCM 은 카메라 후보 제 창(크기 `loop.pcm_window`)과 소나 창을 함께 본다. 풀이 최소(1/α − 1 = 499)에 닿기 전
+    후보는 소나처럼 PCM 밖에서 기다렸다가 다시 검정한다. PCM 독립 세기에서 카메라 루프와 소나 루프는 자료를 공유하지
+    않고, 두 카메라 루프는 키프레임의 카메라 자국이 겹치면 공유한다.
+  - 공분산 = `loop.camera.covariance_scale` × σ_g² × (JᵀJ/n)⁻¹(강체 재맞춤 인라이어의 배치가 모양, 개수로는 정보가
+    늘지 않음).
     σ_g(`loop.camera.ground_sigma`, 관문 √χ²₂ × σ_g)와 배율은 정답 없이 eval-a-r1 · a-r2 · b-r1 에서 맞췄다
     (`scripts/loop_closure_offline.py --camera-calibrate`: 연속 키프레임 · 항법 상대 자세 · 가우스 + 균등 EM, 이어서
     연속 정합의 항법만 예측 대비 NIS 중앙 = χ²₃ 중앙): σ_g 0.503 m(녹화별 0.450 · 0.488 · 0.680, 잔차 수 × 짝 비율
-    가중), 배율 0.353(묶은 σ_g 에서 녹화별 0.30 · 0.41 · 0.82, 188 짝).
-  - 판정(오프라인, 떼어 둔 잔디깎기 r1 · r2, 규격 편향 deviation 실현 0, 소나만 대 소나 + 카메라, 통합 판 db85d37 위):
+    가중), 배율 0.355(검토 고침 뒤, 귀무가 차는 eval-a-r1 의 119 짝 — 아래 검토 반영 참고. 고치기 전 0.353: 녹화별
+    0.30 · 0.41 · 0.82, 188 짝). 관문은 √χ²₂(`loop.confidence`) × σ_g.
+  - 판정(검토 고치기 전 판 e147683, 오프라인, 떼어 둔 잔디깎기 r1 · r2, 규격 편향 deviation 실현 0, 소나만 대 소나 + 카메라, 통합 판 db85d37 위):
     매끈 평균 위치 오차 r1 0.216 → 0.117 m · r2 0.242 → 0.239 m, 끝 오차 0.580 → 0.292 · 0.553 → 0.430 m(편향 DR
     0.235 / 0.727 · 0.315 / 0.768 m), 인과 평균 −0.008 · +0.002 m. 넣은 루프 11 → 40(카메라 26) · 11 → 29(카메라 17).
     명백히 틀린 루프(정답 대비 > 1 m) 0, 라벨 모호 1(r1 키 9 → 1, 0.996 m · 8.4°, GT 시각 ±0.1 s 에서 0.53 m · 0.06°).
@@ -125,6 +129,34 @@ All notable changes to this project will be documented in this file.
     몬테카를로, EM · 배율 맞춤, 낱말장), `test_loop_closure.py` 의 카메라 시험 둘을 새 원천으로 바꿈,
     `test_loop_enable_wiring.py` 하나(만들어지는 자리 · 키프레임 공급 순서 · 파라미터 · 낱말장 파일), 영상 고르기 ·
     `pose_at` 둘. 전체 497 통과 · 4 건너뜀(light, 통합 판 3844472 위).
+  - **독립 검토(e147683) 반영 (12-08, `fix/camera-loop-review`)** — 항목마다 고치기 전 실패 · 고친 뒤 통과하는 시험.
+    1. **PCM 창 굶김**: 카메라 후보가 소나 후보와 한 큐(소나 크기)를 나눠 써, 귀무를 기다리는 카메라 후보(키프레임당
+       최대 top_k)가 소나 후보를 창 밖으로 밀어냈다. 이제 카메라 후보는 `cam_queue`(크기 `loop.pcm_window`)에 따로
+       들고, PCM 은 두 창을 함께 본다. 최소 독립 수는 PCM 이 볼 수 있는 후보 수(카메라가 있으면 창 둘)로 유도한다 —
+       기본(창 20, 신뢰 0.99)에서 20 · 40 모두 k = 3 그대로. 시험 `test_waiting_camera_candidates_cannot_push_sonar_ones_out_of_pcm`.
+    2. **이웃 키프레임의 카메라 루프를 독립으로 셈**: 두 카메라 루프는 한쪽 키프레임의 카메라 자국 표본이 다른 쪽 자국
+       부채꼴에 (지금 추정에서) 들면 자료를 공유한다. 자국을 모르면 공유로 본다. 시험
+       `test_camera_loops_from_neighbouring_keyframes_are_one_measurement`(연속 셋 → 1, 35 m 떨어진 둘 → 2).
+    3. **빈 영상 토픽 · 못 읽는 낱말장**: `CameraLoopInput.create` 가 `loop.camera.image_topic: ''` 이면 None(소나만),
+       낱말장이 없거나 깨졌으면 오류를 기록하고 None(전에는 노드가 예외로 멈춤). `Vocabulary` 는 모양을 검사한다.
+       시험 `test_empty_topic_or_unreadable_vocabulary_leave_the_sonar_alone`.
+    4. **정답 정적 검사 · 고아**: `test_no_ground_truth_in_estimation_path.py` 를 카메라 두 모듈로 넓힘(고치기 전에도
+       통과 — 걸리는 것은 없었다). `CameraVOInput.loop_measurement` 삭제(호출자 없음).
+       `tools/camera_vo_offline/loop_pairs_offline.py` 는 호출자가 있어 남김(`tau_from_gyro.py` · `footprint_offline.py`
+       가 읽고 그 출력을 `resolve_with_camera` · `icp_seed_offline` 이 씀) — 독스트링만 `_measure` 로 고침.
+    5. **상수 유도**: α = (1 − `loop.confidence`)/top_k(`loop.camera.alpha` 와 오프라인 `--camera-alpha` 삭제),
+       인라이어 관문 √χ²₂(`loop.confidence`) × σ_g, 인라이어 수 · 공분산의 점은 닮음 RANSAC 이 아니라 강체 재맞춤의
+       관문 안 점. 시험 `test_levels_derive_from_the_loop_confidence` · `test_inliers_are_the_rigid_fits_not_the_similarity_ransacs`.
+    6. **오래된 영상**: 키프레임에 고른 영상이 영상 주기(버퍼 시각 간격 중앙)보다 멀면 쓰지 않는다(`cam_input_stale`).
+       버퍼는 키프레임 때도 자른다. 카메라 자국 부채꼴은 영상 시각이 아니라 키프레임 틀(D 로 옮김). `[LOOPCAM] … stage=time`
+       줄에 `dt_img`. 시험 `test_stale_or_pruned_images_are_not_used` · `test_footprint_sector_is_in_the_keyframe_frame`.
+    7. **귀무 교환 가능성**: 귀무는 기대 겹침 0 인 키프레임에서, 후보는 나머지에서 — 겹치지 않는 두 집합이 같은
+       검색(낱말 점수 상위 top_k)을 거친다(전에는 귀무를 검색 없이 뽑음). 시험
+       `test_camera_null_and_candidates_are_disjoint_and_retrieved_alike`. **남는 한계**: 풀은 여러 질의 키프레임의
+       뽑기를 섞는다(질의마다 장면이 다름) — 한 질의에 대해 엄밀히 교환 가능하지 않아 수준은 명목값이다.
+    - **이 고침의 대가**: 귀무가 키프레임당 top_k(5) 개씩만 찬다(전에는 모자라는 동안 모든 쌍을 뽑았다). 최소 499 에
+      약 100 키프레임 뒤에 닿는다. 눈금 녹화 셋 중 eval-a-r1(131 키프레임, 귀무 626)만 차고 a-r2(87, 408) · b-r1(57)은
+      못 찬다. 그래서 공분산 배율은 a-r1 하나로 다시 맞췄다.
 
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의

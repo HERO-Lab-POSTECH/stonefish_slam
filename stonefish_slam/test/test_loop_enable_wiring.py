@@ -92,13 +92,14 @@ def test_the_camera_source_comes_with_the_loop_module_and_is_fed_before_each_att
     image right before on_keyframe — no switch of its own."""
     tree = _tree('core/slam.py')
     ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If)
-           and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == 'CameraLoopInput'
+           and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == 'create'
+                   and isinstance(c.func.value, ast.Name) and c.func.value.id == 'CameraLoopInput'
                    for b in n.body for c in ast.walk(b))]
     assert len(ifs) == 1
     test = ast.dump(ifs[0].test)
     assert "attr='loop_closure'" in test and "'odometry'" in test
     body = ast.dump(ifs[0])
-    assert "attr='camera'" in body and "attr='recognition'" in body
+    assert "attr='attach_camera'" in body and "attr='recognition'" in body
     feeds = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr == 'keyframe' and 'camera_loop' in ast.dump(n.func.value)]
     assert len(feeds) == 1
@@ -111,7 +112,7 @@ def test_the_camera_source_comes_with_the_loop_module_and_is_fed_before_each_att
     cam = _yaml('config/slam.yaml')['loop']['camera']
     for k in cam:
         assert f'loop.camera.{k}' in declared, k
-    assert cam['alpha'] == 0.001 and cam['top_k'] == 5 and cam['vocabulary'] == ''
+    assert 'alpha' not in cam and cam['top_k'] == 5 and cam['vocabulary'] == ''   # alpha is derived
     assert cam['ground_sigma'] > 0 and cam['covariance_scale'] > 0
     import numpy as np
     voc = np.load(ROOT.parent / 'config/camera_vocabulary.npz')

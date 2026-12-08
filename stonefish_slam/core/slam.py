@@ -794,11 +794,13 @@ class SLAMNode(Node):
         # Camera loop source (core/camera_loop_input.py), the loop module's second sensor. Each
         # image's attitude and timing come from the navigation pairing's history (dead-reckoning
         # poses, odom_type 'odometry'); nav_pairer is created below, read at keyframes only.
+        # None when loop.camera.image_topic is empty or the vocabulary is unreadable (logged).
         self.camera_loop = None
         if self.loop_closure is not None and self.odom_type == 'odometry':
             from stonefish_slam.core.camera_loop_input import CameraLoopInput
-            self.camera_loop = CameraLoopInput(self, qos_sub_profile, lambda ns: self.nav_pairer.pose_at(ns))
-            self.loop_closure.camera = self.camera_loop.recognition
+            self.camera_loop = CameraLoopInput.create(self, qos_sub_profile, lambda ns: self.nav_pairer.pose_at(ns))
+            if self.camera_loop is not None:
+                self.loop_closure.attach_camera(self.camera_loop.recognition)
 
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")

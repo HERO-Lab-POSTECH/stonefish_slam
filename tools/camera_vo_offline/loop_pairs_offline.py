@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Camera loop measurements for a list of keyframe pairs, offline and WITHOUT ground truth.
 
-For the loop-closure lane: the same measurement as `CameraVOInput.loop_measurement`
+For the loop-closure lane: the same measurement as `CameraVOInput._measure`
 (stereo frame of the target keyframe, stereo-matched left features of the source
 keyframe, two-view stereo BA), reproduced from the bag's sensor topics only:
 images, CameraInfo, mounts, IMU angular rate, DVL + IMU dead reckoning. The image

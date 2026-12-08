@@ -120,8 +120,7 @@ def main():
                                                  'the camera loop source joins, as in the node')
     ap.add_argument('--camera-vocabulary', default='', help="'' = the package's config/camera_vocabulary.npz")
     ap.add_argument('--camera-ground-sigma', type=float, default=0.503)   # the node's loop.camera.ground_sigma
-    ap.add_argument('--camera-cov-scale', type=float, default=0.353)      # the node's loop.camera.covariance_scale
-    ap.add_argument('--camera-alpha', type=float, default=0.001)          # the node's loop.camera.alpha
+    ap.add_argument('--camera-cov-scale', type=float, default=0.355)      # the node's loop.camera.covariance_scale
     ap.add_argument('--camera-top-k', type=int, default=5)                # the node's loop.camera.top_k
     ap.add_argument('--camera-xyz', default='0.30,-0.06,0.0')             # the node's loop.camera.camera_xyz
     ap.add_argument('--camera-rpy', default='1.0472,0.0,1.571')           # the node's loop.camera.camera_rpy
@@ -272,7 +271,7 @@ def camera_source(a, kfs, nav, sig):
                                                'camera_vocabulary.npz')
     cam = CameraPlaceRecognition(Vocabulary.load(path), a.camera_ground_sigma,
                                  1.0 if a.camera_calibrate else a.camera_cov_scale,
-                                 alpha=a.camera_alpha, top_k=a.camera_top_k, null_per_attempt=a.null_per_attempt)
+                                 confidence=a.confidence, top_k=a.camera_top_k)
     cam.set_camera(C['K'], CameraRig(C['K'], C['width'], C['height'], [sig(a.camera_xyz)],
                                      [sig(a.camera_rpy)]).T_bc[0])
     by_t = {round(t, 3): n for n, t in enumerate(C['t'])}

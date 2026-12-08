@@ -6,28 +6,32 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
 
 1. **Retrieval** — ORB bag of words: the image's descriptors quantised on a vocabulary trained on a
    different recording (``scripts/train_camera_vocabulary.py``), tf-idf weights, DBoW2's L1 score.
-   The ``top_k`` best-scoring keyframes among those the loop module calls eligible are verified
-   (``top_k`` is a compute bound).
+   The ``top_k`` best-scoring keyframes of a set are verified (``top_k`` is a compute bound).
 2. **Registration** — the left image remapped onto the level floor at the altitude and turned by the
    roll and pitch (a bird's-eye image, ``GroundImage``); ORB on it gives floor points in metres, body
-   frame. A 2-D rigid RANSAC on cross-checked matches, inlier gate sqrt(chi2_2) x ``ground_sigma`` at
-   the camera module's level (``visual_odometry.CHI2_2``). ``ground_sigma`` is the floor-point noise,
-   fitted without ground truth: consecutive keyframes, their dead-reckoning relative pose, Gaussian +
-   uniform mixture by EM (``ground_residuals`` / ``em_sigma``).
-3. **Significance** — the inlier count against an empirical null: the same registration of keyframe
-   pairs whose camera footprints cannot overlap (expected overlap 0 under the graph's relative-pose
-   distribution; the loop module names them), each pair drawn at most once;
-   p = (1 + #{null >= n}) / (N + 1) <= ``alpha``, tested once N >= 1/alpha - 1. ``alpha`` is stated in
-   advance (0.001, tracks/camera-core.md Q3) and is below (1 - loop.confidence) / top_k, the
-   Bonferroni share of one keyframe's top_k tests.
-4. **Covariance** — ``cov_scale`` x ground_sigma^2 x (J^T J / n)^-1 of the rigid fit at its inliers:
+   frame. A 2-D rigid fit on cross-checked matches: RANSAC, then a rigid (Kabsch) refit, whose
+   inliers — residual within the gate — are the registration's inliers and the refit's points. The
+   gate is sqrt(chi2_2(confidence)) x ``ground_sigma``, the loop module's level. ``ground_sigma`` is
+   the floor-point noise, fitted without ground truth: consecutive keyframes, their dead-reckoning
+   relative pose, Gaussian + uniform mixture by EM (``ground_residuals`` / ``em_sigma``).
+3. **Significance** — the inlier count against an empirical null. The loop module splits the
+   eligible keyframes by their expected camera-footprint overlap under the graph's relative-pose
+   distribution: those with overlap 0 (the vehicle cannot be seeing them) are null-only, the others
+   candidate-only. Both sets go through the same retrieval (top_k of each), so a null draw is what a
+   candidate would be if the place were not the same; each pair is drawn once.
+   p = (1 + #{null >= n}) / (N + 1) <= alpha, tested once N >= 1/alpha - 1, with
+   alpha = (1 - confidence) / top_k — the Bonferroni share of one keyframe's top_k tests at the level
+   the loop module works at. Known limit: the pool mixes queries and their unseen sets (unseen places
+   are mostly older and farther), so the draws are not exchangeable with one query's candidates and
+   the level is nominal, as for the sonar.
+4. **Covariance** — ``cov_scale`` x ground_sigma^2 x (J^T J / n)^-1 of the rigid refit at its inliers:
    the inliers' layout gives the shape, the information does not grow with their count (floor-point
    errors are not independent — they grow with range, along-track, camera-core Q3), ``cov_scale``
    carries the size. Fitted without ground truth on consecutive keyframes, where the navigation's
    prediction is accurate (``fit_scale``: median NIS = median chi2_3), like loop.covariance_scale.
 
 Images are taken at the image instant; D (the body at the image instant in the body at the keyframe
-instant, from dead reckoning) carries a registration to the keyframes.
+instant, from dead reckoning) carries a registration and the footprint to the keyframe.
 """
 
 from __future__ import annotations
@@ -38,8 +42,6 @@ import cv2
 import gtsam
 import numpy as np
 from scipy.stats import chi2
-
-from stonefish_slam.core.visual_odometry import CHI2_2
 
 
 def kmajority(D: np.ndarray, k: int, iters: int, rng: np.random.Generator) -> np.ndarray:
@@ -63,12 +65,14 @@ class Vocabulary:
     def __init__(self, words: np.ndarray, idf: np.ndarray):
         self.words = np.ascontiguousarray(words, np.uint8)
         self.idf = np.asarray(idf, np.float64)
+        if self.words.ndim != 2 or self.words.shape[1] != 32 or self.idf.shape != (len(self.words),):
+            raise ValueError(f'vocabulary: words {self.words.shape}, idf {self.idf.shape}')
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
 
     @classmethod
     def load(cls, path: str) -> 'Vocabulary':
-        z = np.load(path)
-        return cls(z['words'], z['idf'])
+        with np.load(path) as z:
+            return cls(z['words'], z['idf'])
 
     def save(self, path: str) -> None:
         np.savez(path, words=self.words, idf=self.idf)
@@ -172,37 +176,45 @@ class GroundImage:
 _MATCHER = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
 
 
-def register(fi, fj, gate: float):
-    """Pose of image i in image j's frame from their floor points: 2-D rigid P_j = R P_i + t.
-
-    Cross-checked matches, RANSAC (similarity model, ``gate`` m; maxIters 2000 and confidence
-    0.999 are computation settings), then a rigid (Kabsch) refit on the inliers.
-    Returns (x, y, theta) or None, the inlier count, and the inliers' source points.
-    """
-    if fi is None or fj is None:
-        return None, 0, None
-    m = _MATCHER.match(fi[1], fj[1])
-    if len(m) < 3:
-        return None, 0, None
-    a = np.float32([fi[0][x.queryIdx] for x in m])
-    b = np.float32([fj[0][x.trainIdx] for x in m])
-    M, inl = cv2.estimateAffinePartial2D(a, b, method=cv2.RANSAC, ransacReprojThreshold=float(gate),
-                                         maxIters=2000, confidence=0.999)
-    if M is None:
-        return None, 0, None
-    inl = inl.ravel().astype(bool)
-    n = int(inl.sum())
-    if n < 3:
-        return None, n, None
-    A, B = a[inl].astype(np.float64), b[inl].astype(np.float64)
+def _kabsch(A: np.ndarray, B: np.ndarray):
     ca, cb = A.mean(0), B.mean(0)
     U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
     R = Vt.T @ U.T
     if np.linalg.det(R) < 0:
         Vt[-1] *= -1
         R = Vt.T @ U.T
-    t = cb - R @ ca
-    return np.array([t[0], t[1], np.arctan2(R[1, 0], R[0, 0])]), n, A
+    return R, cb - R @ ca
+
+
+def register(fi, fj, gate: float):
+    """Pose of image i in image j's frame from their floor points: 2-D rigid P_j = R P_i + t.
+
+    Cross-checked matches, RANSAC (similarity model, ``gate`` m; maxIters 2000 and confidence 0.999
+    are computation settings) for the initial set, a rigid (Kabsch) refit on it, then the rigid
+    model's own inliers — matches with residual <= ``gate`` — and the refit on those.
+    Returns (x, y, theta) or None, the inlier count of the rigid refit, and its source points.
+    """
+    if fi is None or fj is None:
+        return None, 0, None
+    m = _MATCHER.match(fi[1], fj[1])
+    if len(m) < 3:
+        return None, 0, None
+    a = np.float64([fi[0][x.queryIdx] for x in m])
+    b = np.float64([fj[0][x.trainIdx] for x in m])
+    M, inl = cv2.estimateAffinePartial2D(a.astype(np.float32), b.astype(np.float32), method=cv2.RANSAC,
+                                         ransacReprojThreshold=float(gate), maxIters=2000, confidence=0.999)
+    if M is None:
+        return None, 0, None
+    inl = inl.ravel().astype(bool)
+    if inl.sum() < 3:
+        return None, int(inl.sum()), None
+    R, t = _kabsch(a[inl], b[inl])
+    inl = np.hypot(*(b - (a @ R.T + t)).T) <= gate
+    n = int(inl.sum())
+    if n < 3:
+        return None, n, None
+    R, t = _kabsch(a[inl], b[inl])
+    return np.array([t[0], t[1], np.arctan2(R[1, 0], R[0, 0])]), n, a[inl]
 
 
 def rigid_information(A: np.ndarray) -> np.ndarray:
@@ -272,19 +284,20 @@ class CameraPlaceRecognition:
         vocabulary: Vocabulary (scripts/train_camera_vocabulary.py).
         ground_sigma: floor-point noise, m (loop.camera.ground_sigma, fitted without ground truth).
         cov_scale: measurement covariance scale (loop.camera.covariance_scale, fitted likewise).
-        alpha: significance of the inlier test (stated in advance).
-        top_k: retrieved keyframes verified per keyframe (compute bound).
-        null_per_attempt: null draws per keyframe once the pool holds its minimum (compute bound;
-            before that every new pair the loop module offers is drawn).
+        confidence: the loop module's level (loop.confidence): the inlier gate's chi-square and,
+            shared over top_k, the null test's alpha.
+        top_k: keyframes retrieved and verified per keyframe, for the candidates and for the null
+            alike (compute bound).
     """
 
     def __init__(self, vocabulary: Vocabulary, ground_sigma: float, cov_scale: float,
-                 alpha: float = 0.001, top_k: int = 5, null_per_attempt: int = 5, n_features: int = 2000):
+                 confidence: float = 0.99, top_k: int = 5, n_features: int = 2000):
         self.vocabulary = vocabulary
-        self.alpha = float(alpha)
         self.top_k = max(1, int(top_k))
-        self.null_per_attempt = max(1, int(null_per_attempt))
-        self.null_min = int(np.ceil(1.0 / self.alpha)) - 1           # 999 at 0.001
+        self.confidence = float(confidence)
+        self.alpha = (1.0 - self.confidence) / self.top_k               # 0.002 at 0.99 and 5
+        self.null_min = int(np.ceil(1.0 / self.alpha)) - 1                # 499 then
+        self.chi2_2 = float(chi2.ppf(self.confidence, 2))
         # ponytail: memory of the pool, x10 the minimum like the sonar's (a hand bound)
         self.null = deque(maxlen=10 * self.null_min)
         self.drawn = set()
@@ -294,13 +307,14 @@ class CameraPlaceRecognition:
         self.n_features = int(n_features)
         self.ground = None
         self.last_add_s = 0.0      # seconds the last keyframe's entry took (set by the ROS input)
+        self.last_dt_img = float('nan')   # image instant - keyframe instant of the last entry, s (ROS input)
         # ponytail: every keyframe's entry is kept (~85 kB: floor points + descriptors + word vector);
         # a mission of a few thousand keyframes holds a few hundred MB — cap or page out beyond that.
         self.entries = {}
 
     def set_ground_sigma(self, sigma: float) -> None:
         self.ground_sigma = float(sigma)
-        self.gate = float(np.sqrt(CHI2_2) * self.ground_sigma)
+        self.gate = float(np.sqrt(self.chi2_2) * self.ground_sigma)
 
     def set_camera(self, K, T_bc: np.ndarray) -> None:
         """Intrinsics (CameraInfo.k) and the left camera's mount (4x4 body <- camera)."""
@@ -314,24 +328,27 @@ class CameraPlaceRecognition:
         f = self.ground.features(gray, altitude, R_lb)
         if f is None or len(f[0]) < 20:     # 5th/95th percentiles need 20 points to differ from min/max
             return False
-        P = f[0]
-        r, b = np.hypot(P[:, 0], P[:, 1]), np.arctan2(P[:, 1], P[:, 0])
+        D = D if D is not None else gtsam.Pose2()
+        P = f[0].astype(np.float64)
+        c, s = np.cos(D.theta()), np.sin(D.theta())
+        Pk = np.c_[D.x() + c * P[:, 0] - s * P[:, 1], D.y() + s * P[:, 0] + c * P[:, 1]]   # keyframe frame
+        r, b = np.hypot(Pk[:, 0], Pk[:, 1]), np.arctan2(Pk[:, 1], Pk[:, 0])
         sector = (float(np.percentile(r, 5)), float(np.percentile(r, 95)),
                   float(np.percentile(b, 5)), float(np.percentile(b, 95)))
         self.entries[key] = dict(vec=self.vocabulary.vector(image_descriptors(gray, self.orb)), floor=f,
-                                 sector=sector, D=D if D is not None else gtsam.Pose2())
+                                 sector=sector, D=D)
         return True
 
     def sector(self, key: int):
         """Camera footprint (range_min, range_max, bearing_min, bearing_max) in the keyframe frame:
-        5th-95th percentiles of its floor points — measured, like the sonar's band."""
+        5th-95th percentiles of its floor points carried by D — measured, like the sonar's band."""
         e = self.entries.get(key)
         return None if e is None else e['sector']
 
-    def retrieve(self, i: int, eligible) -> list:
-        """The top_k keyframes of ``eligible`` by word-vector score against keyframe i."""
+    def retrieve(self, i: int, keys) -> list:
+        """The top_k keyframes of ``keys`` by word-vector score against keyframe i."""
         e = self.entries.get(i)
-        keys = [j for j in eligible if j in self.entries]
+        keys = [j for j in keys if j in self.entries]
         if e is None or not keys:
             return []
         s = Vocabulary.score(e['vec'], np.array([self.entries[j]['vec'] for j in keys]))
@@ -361,22 +378,16 @@ class CameraPlaceRecognition:
         return zk, 0.5 * (cov + cov.T), n
 
     # ------------------------------------------------------------------ null
-    def add_null(self, i: int, unseen, seed: int) -> int:
-        """Register i against keyframes it cannot be seeing (``unseen``), each pair at most once:
-        every new pair until the pool holds its minimum, then null_per_attempt. Returns draws."""
-        if i not in self.entries:
-            return 0
-        cand = [j for j in unseen if j in self.entries and (i, j) not in self.drawn]
-        if not cand:
-            return 0
-        need = max(self.null_per_attempt, self.null_min - len(self.null))
-        rng = np.random.default_rng(seed)
-        pick = rng.choice(len(cand), size=min(need, len(cand)), replace=False)
-        for k in sorted(pick):
-            j = cand[int(k)]
-            self.drawn.add((i, j))
-            self.null.append(self._register(i, j)[1])
-        return len(pick)
+    def add_null(self, i: int, keys) -> int:
+        """Register i against ``keys`` — keyframes it cannot be seeing, as retrieved — each pair once;
+        their inlier counts join the pool. Returns the number of draws."""
+        n = 0
+        for j in keys:
+            if i in self.entries and j in self.entries and (i, j) not in self.drawn:
+                self.drawn.add((i, j))
+                self.null.append(self._register(i, j)[1])
+                n += 1
+        return n
 
     def ready(self) -> bool:
         return len(self.null) >= self.null_min
@@ -386,11 +397,11 @@ class CameraPlaceRecognition:
         return float((1.0 + np.sum(null >= n)) / (len(null) + 1.0))
 
     def critical(self) -> int:
-        """Smallest inlier count significant against the pool as it is."""
+        """Smallest inlier count significant against the pool as it is (-1: pool too small)."""
         null = np.sort(np.asarray(self.null))
         k = int(np.floor(self.alpha * (len(null) + 1.0) - 1.0))   # null values allowed >= n
         if k < 0:
-            return -1          # pool too small for any count to be significant
+            return -1
         return int(null[len(null) - 1 - k] + 1) if k < len(null) else 0
 
     def significant(self, n: int) -> bool:
