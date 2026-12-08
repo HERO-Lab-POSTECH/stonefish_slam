@@ -203,11 +203,27 @@
                              # truth: scripts/loop_closure_offline.py --camera-calibrate (consecutive keyframes,
                              # navigation relative pose, Gaussian + uniform EM). eval-a-r1 0.450, eval-a-r2 0.488,
                              # eval-b-r1 0.680, pooled (residuals x match share) 0.503
-        covariance_scale: 0.355  # measurement covariance = this x ground_sigma^2 x (J^T J / n)^-1 of the rigid refit's
-                             # inliers. Fitted likewise (each keyframe against the previous one, innovation against
-                             # the navigation alone, median NIS = median chi2_3), at ground_sigma 0.503, over the pairs
-                             # that pass the camera null: eval-a-r1 only, 119 pairs — the null (top_k draws per
-                             # keyframe) does not reach its 499 minimum on eval-a-r2 (87 keyframes) or eval-b-r1 (57)
+        covariance_scale: 0.0369  # measurement covariance = this x ground_sigma^2 x U + scale_sigma^2 / 2 x F: U the
+                             # similarity fit's (J^T J / n)^-1 at its inliers mapped to the pose with the floor scale
+                             # marginalised, F the even scale split's term (core/camera_place_recognition.py). Both
+                             # numbers fitted without ground truth (scripts/loop_closure_offline.py --camera-calibrate
+                             # on eval-a-r1, eval-a-r2, eval-b-r1, pooled by scripts/camera_calibration_pool.py; only
+                             # registrations at or above the pooled null's critical count 184 count): the split's shape
+                             # from the camera candidates' log s (MAD, 0.078), the fit term from each keyframe against
+                             # the previous one (0.0135), then their common size m on the candidates themselves — the
+                             # loop registrations this covariance serves — innovation against the navigation alone,
+                             # median NIS = median chi2_3: m 2.72 (115 candidates) -> 2.72 x 0.0135. eval-a-r1 alone:
+                             # m 3.84 -> 0.0406 (krit tracks/camera-loop.md §10.7)
+        scale_sigma: 0.129   # std of an image's log floor scale (the floor in view is not at the DVL altitude below
+                             # the vehicle — a structure, a slope): sqrt(m) x 1.4826 MAD / sqrt(2) of log s (s = the
+                             # relative scale of two images) over the calibration runs' camera candidates (0.078),
+                             # m as above (eval-a-r1 alone 0.155)
+        tolerance: 1.0       # m: a camera loop must keep P(|e_xy| > this) <= 1 - confidence under its own covariance.
+                             # The project's correct-loop bound (PLAN §2.1 localisation-rate tau; eval_loops.py)
+        null_prior: ''       # '' = config/camera_null_prior.npz: the calibration runs' null draws (eval-a-r1 626,
+                             # eval-a-r2 408, eval-b-r1 258), the pool candidates are tested against until a run's own
+                             # holds the minimum (499) — the camera tests from its first keyframes. One recording's
+                             # draws against the other two's pool: 2 of 1,292 significant (0.0015 at alpha 0.002)
         top_k: 5             # keyframes retrieved and registered per keyframe, as candidates and as null
                              # draws alike — compute bound. The inlier-count test's alpha is derived:
                              # (1 - confidence) / top_k = 0.002 (Bonferroni over one keyframe's tests); the

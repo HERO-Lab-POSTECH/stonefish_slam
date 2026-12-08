@@ -69,9 +69,10 @@ def test_birds_eye_registration_recovers_the_relative_pose(cpr):
     fa = g.features(_render(tex, cpr.T_bc, A, h, Ra), h, Ra)
     img_b = _render(tex, cpr.T_bc, B, h, Rb)
     fb = g.features(img_b, h, Rb)
-    z, n, inl = cpr.register(fb, fa, gate=0.1)
+    z, n, fit = cpr.register(fb, fa, gate=0.1)
     e = gtsam.Pose2(*A).between(gtsam.Pose2(*B)).between(gtsam.Pose2(*z))
-    assert n > 100 and abs(len(inl) - n) <= 0.05 * n   # a rigid pair: the rigid refit keeps the RANSAC set
+    assert n > 100 and abs(len(fit['points']) - n) <= 0.05 * n   # one floor height: the refit keeps the RANSAC set
+    assert fit['scale'] == pytest.approx(1.0, abs=0.01)
     assert np.hypot(e.x(), e.y()) < 0.05 and abs(e.theta()) < np.radians(0.5), (z, n)
     # the floor points lie where the camera sees the floor (the module's measured footprint)
     assert 1.5 < np.percentile(fb[0][:, 0], 5) and np.percentile(fb[0][:, 0], 95) < 14.5
@@ -131,23 +132,141 @@ def test_null_pool_arithmetic_and_draws(cpr):
     assert len(rec2.drawn) == len(rec2.null) == 5 and set(rec2.null) == {0}   # no floor: 0 inliers
 
 
-def test_rigid_fit_covariance_matches_monte_carlo(cpr):
-    """n = 200 floor points, target noise sigma: the fit's spread is sigma^2 (n J^T J / n)^-1."""
+def test_similarity_fit_covariance_matches_monte_carlo(cpr):
+    """n = 200 floor points, target noise sigma: the pose's spread is sigma^2 / n x U, U the 4-parameter fit's
+    (J^T J / n)^-1 mapped to the pose with the relative scale marginalised."""
     rng = np.random.default_rng(3)
-    n, sigma = 200, 0.05
+    n, sigma, c = 200, 0.05, np.array([0.30, -0.06])
     A = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
     des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
-    truth = np.array([0.8, -0.3, 0.12])
-    c, s = np.cos(truth[2]), np.sin(truth[2])
-    B0 = np.c_[truth[0] + c * A[:, 0] - s * A[:, 1], truth[1] + s * A[:, 0] + c * A[:, 1]]
-    est = []
+    s0, th0, tau0 = 1.04, 0.12, np.array([0.8, -0.3])
+    B0 = c + s0 * (A - c) @ cpr._rot(th0).T + tau0
+    truth = cpr.similarity_pose(s0, th0, tau0, c)
+    est, U = [], None
     for _ in range(300):
-        z, k, inl = cpr.register((A, des), (B0 + rng.normal(scale=sigma, size=B0.shape), des), gate=5 * sigma)
-        assert k >= 0.95 * n
+        z, k, fit = cpr.register((A, des), (B0 + rng.normal(scale=sigma, size=B0.shape), des), gate=5 * sigma, c=c)
+        assert k >= 0.95 * n and fit['scale'] == pytest.approx(s0, abs=0.01)
         est.append(gtsam.Pose2.Logmap(gtsam.Pose2(*truth).between(gtsam.Pose2(*z))))
+        U = fit['U']
     emp = np.cov(np.array(est).T)
-    pred = sigma ** 2 * np.linalg.inv(n * cpr.rigid_information(A))
-    assert np.allclose(np.sqrt(np.diag(emp)), np.sqrt(np.diag(pred)), rtol=0.2)
+    assert np.allclose(np.sqrt(np.diag(emp)), np.sqrt(np.diag(sigma ** 2 / n * U)), rtol=0.2)
+
+
+def _scaled_floor_pair(rng, n, c, k_i, k_j, z_true, noise, noise_i=None):
+    """Floor points of one patch seen from i and j, each image's points scaled about the camera nadir c by
+    its floor scale k (the floor in view at another height than the DVL altitude below the vehicle)."""
+    noise_i = noise if noise_i is None else noise_i
+    P = np.c_[rng.uniform(6, 10, n), rng.uniform(-3, 3, n)]
+    R = np.array([[np.cos(z_true[2]), -np.sin(z_true[2])], [np.sin(z_true[2]), np.cos(z_true[2])]])
+    Q = P @ R.T + z_true[:2]
+    a = c + k_i * (P - c) + rng.normal(scale=noise_i, size=P.shape)
+    b = c + k_j * (Q - c) + rng.normal(scale=noise, size=P.shape)
+    des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+    return (a, des), (b, des)
+
+
+def test_a_floor_seen_at_another_height_is_a_scale_not_a_shift(cpr):
+    """tracks/camera-loop.md §10.3 (H2): the patch in view lies 4 % below the DVL altitude in one image and
+    4 % above in the other. A rigid fit takes the relative scale as a shift (about 8 % of the patch's
+    8 m range); the similarity about the camera nadir recovers the pose, its count stays RANSAC's."""
+    rng = np.random.default_rng(11)
+    c = np.array([0.30, -0.06])
+    truth = np.array([1.5, 0.4, 0.1])
+    fi, fj = _scaled_floor_pair(rng, 300, c, np.exp(-0.04), np.exp(0.04), truth, 0.01)
+    z, n, fit = cpr.register(fi, fj, gate=0.1, c=c)
+    e = gtsam.Pose2(*truth).between(gtsam.Pose2(*z))
+    assert n >= 0.95 * 300 and fit['scale'] == pytest.approx(np.exp(0.08), abs=0.005)
+    assert np.hypot(e.x(), e.y()) < 0.05 and abs(e.theta()) < np.radians(0.3), (z, truth)
+
+
+def test_the_covariance_holds_for_independent_floor_scales(cpr):
+    """Floor scales log k ~ N(0, scale_sigma^2), independent per image, baselines up to 6 m: the NIS of
+    measure() against the true pose is chi2_3 (median 2.37, 1 % above 11.34); without the even split's
+    term (scale_sigma 0) the tail is far heavier — the term grows with the distance between the cameras."""
+    rng = np.random.default_rng(12)
+    c, n, noise, sk = np.array([0.30, -0.06]), 150, 0.05, 0.1
+    voc = cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4))
+    out = {}
+    for label, sk_model in (('split', sk), ('no split', 0.0)):
+        rec = cpr.CameraPlaceRecognition(voc, ground_sigma=noise, cov_scale=1.0 / n, scale_sigma=sk_model)
+        rec.nadir = c
+        rng = np.random.default_rng(12)
+        nis = []
+        for _ in range(300):
+            b_len, b_dir = rng.uniform(0, 6), rng.uniform(-np.pi, np.pi)
+            truth = np.array([b_len * np.cos(b_dir), b_len * np.sin(b_dir), rng.uniform(-0.3, 0.3)])
+            fi, fj = _scaled_floor_pair(rng, n, c, np.exp(rng.normal(0, sk)), np.exp(rng.normal(0, sk)), truth,
+                                        noise, noise_i=0.0)   # target noise only, the covariance's model
+            rec.entries = {0: dict(floor=fj, D=gtsam.Pose2()), 1: dict(floor=fi, D=gtsam.Pose2())}
+            z, cov, k = rec.measure(1, 0)
+            e = gtsam.Pose2.Logmap(gtsam.Pose2(*truth).between(z))
+            nis.append(float(e @ np.linalg.solve(cov, e)))
+        out[label] = (np.median(nis), np.mean(np.array(nis) > 11.34))
+    assert 1.8 < out['split'][0] < 3.0 and out['split'][1] < 0.04, out
+    assert out['no split'][1] > 0.15, out
+
+
+def test_the_null_prior_tests_until_the_runs_own_pool_is_ready(cpr):
+    """The calibration recordings' pool tests candidates from the first keyframe; once the run's own draws
+    reach null_min the run's own pool decides, as before."""
+    voc = cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4))
+    rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.1, cov_scale=1.0, confidence=0.95, top_k=5,
+                                     null_prior=np.arange(99))
+    assert rec.null_min == 99 and not rec.null and rec.ready()
+    assert rec.significant(99) and not rec.significant(98) and rec.critical() == 99
+    rec.null.extend([500] * 98)
+    assert rec.significant(99) and rec.critical() == 99            # own pool short: still the prior
+    rec.null.append(500)
+    assert not rec.significant(99) and rec.critical() == 501        # own pool ready: the run's own
+    bare = cpr.CameraPlaceRecognition(voc, ground_sigma=0.1, cov_scale=1.0, confidence=0.95, top_k=5)
+    assert not bare.ready() and not bare.significant(10 ** 6)       # no prior: waits, as before
+
+
+def test_precise_holds_a_registration_to_the_loop_tolerance(cpr):
+    """P(|e_xy| > tolerance) <= 1 - confidence by exp(-tol^2 / (2 lambda_max)): exact when isotropic (the
+    boundary variance tol^2 / (2 ln(1 / (1 - confidence)))), conservative otherwise."""
+    tol, conf = 1.0, 0.99
+    v0 = tol ** 2 / (2 * np.log(1 / (1 - conf)))
+    assert cpr.meets_tolerance(0.999 * v0 * np.eye(2), tol, conf)
+    assert not cpr.meets_tolerance(1.001 * v0 * np.eye(2), tol, conf)
+    rng = np.random.default_rng(13)
+    for _ in range(5):                                              # anisotropic, passing: true P below 1 %
+        V = np.linalg.qr(rng.normal(size=(2, 2)))[0]
+        C = V @ np.diag([v0 * rng.uniform(0.9, 1.0), v0 * rng.uniform(0.05, 0.9)]) @ V.T
+        assert cpr.meets_tolerance(C, tol, conf)
+        e = rng.multivariate_normal(np.zeros(2), C, 200000)
+        assert np.mean(np.hypot(e[:, 0], e[:, 1]) > tol) <= 1 - conf
+    voc = cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4))
+    rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.1, cov_scale=1.0, confidence=conf, tolerance=tol)
+    assert rec.precise(np.diag([0.9 * v0, 0.5 * v0, 1.0])) and not rec.precise(np.diag([1.1 * v0, 0.01, 1e-6]))
+
+
+def test_the_covariance_fit_recovers_the_split_and_the_scale_without_reference(cpr):
+    """fit_camera_covariance: the split's shape from the candidates' log s (robust to wrong registrations'
+    scales), the fit term from consecutive innovations, then the common size m on the candidates' own
+    innovations (the population the covariance serves) — here the loop registrations' covariance is m = 2.5
+    times what the consecutive keyframes say; records below the null's critical count are left out."""
+    rng = np.random.default_rng(14)
+    null = list(rng.integers(50, 150, 1500))                         # critical count 150 at alpha 0.002
+    sk, k_true, m_true = 0.1, 0.7, 2.5
+
+    def rec(size, inliers=200, scale=1.0):
+        P, U = np.diag(rng.uniform(1e-4, 1e-3, 3)), np.diag(rng.uniform(0.01, 0.1, 3))
+        f = np.r_[rng.normal(size=2), 0.0]
+        F = np.outer(f, f)
+        nu = rng.multivariate_normal(np.zeros(3), P + size * (k_true * U + 0.5 * sk ** 2 * F))
+        return dict(nu=nu, cov_pred=P, cov_fit=U, cov_split=F, inliers=inliers, scale=scale)
+    cons = [rec(1.0) for _ in range(2000)]
+    cons += [dict(rec(1.0, inliers=100), nu=np.ones(3) * 50) for _ in range(500)]            # below the critical count
+    cands = [rec(m_true, scale=float(np.exp(v))) for v in rng.normal(0, np.sqrt(2) * sk, 2000)]
+    cands += [rec(m_true, scale=float(v)) for v in rng.uniform(0.02, 0.3, 100)]            # wrong registrations' scales
+    cands += [dict(rec(1.0, inliers=100, scale=5.0), nu=np.ones(3) * 50) for _ in range(500)]   # below the count
+    s_fit, k_fit, crit, steps = cpr.fit_camera_covariance(cons, cands, null, 0.002)
+    assert crit == 150
+    assert steps['scale_sigma_mad'] == pytest.approx(sk, rel=0.15)
+    assert steps['cov_scale_consecutive'] == pytest.approx(k_true, rel=0.15)
+    assert steps['size_on_candidates'] == pytest.approx(m_true, rel=0.15)
+    assert s_fit == pytest.approx(np.sqrt(m_true) * sk, rel=0.2) and k_fit == pytest.approx(m_true * k_true, rel=0.2)
 
 
 def test_em_sigma_and_scale_fit_without_reference(cpr):
@@ -227,25 +346,6 @@ def test_levels_derive_from_the_loop_confidence(cpr):
     rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, confidence=0.99, top_k=5)
     assert rec.alpha == pytest.approx(0.002) and rec.null_min == 499
     assert rec.gate == pytest.approx(np.sqrt(chi2.ppf(0.99, 2)) * 0.5)
-
-
-def test_covariance_points_are_the_rigid_fits_the_count_the_ransacs(cpr):
-    """Review #5 (as written: the covariance's n from the rigid refit's inliers): floor points 3 %
-    larger in one image fit a similarity well, a rigid transform not. The count — the significance
-    statistic — stays the RANSAC inlier count; the points the pose and covariance use are those
-    within the gate of a rigid fit (the refit on them moves the transform a little, so their residuals
-    stay near the gate, not under it)."""
-    rng = np.random.default_rng(6)
-    n = 300
-    A = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
-    des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
-    B = 1.03 * A + [0.5, 0.2] + rng.normal(scale=0.01, size=A.shape)
-    z, k, inl = cpr.register((A, des), (B, des), gate=0.1)
-    assert z is not None and k >= 0.95 * n and 3 <= len(inl) < 0.8 * n
-    c, s = np.cos(z[2]), np.sin(z[2])
-    idx = [int(np.flatnonzero((A == p).all(1))[0]) for p in inl]
-    res = np.hypot(*(B[idx] - np.c_[z[0] + c * inl[:, 0] - s * inl[:, 1], z[1] + s * inl[:, 0] + c * inl[:, 1]]).T)
-    assert res.max() <= 1.1 * 0.1 and np.median(res) < 0.1
 
 
 def test_footprint_sector_is_in_the_keyframe_frame(cpr):

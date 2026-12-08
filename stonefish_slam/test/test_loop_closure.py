@@ -585,6 +585,10 @@ class _FakeCamera:
         # alpha = 1 / (null_min + 1): the smallest p a pool at its minimum can give, as in the module
         return self.ready() and self.p_value(n) <= 1.0 / (self.null_min + 1)
 
+    def precise(self, cov, tolerance=1.0, confidence=0.99):
+        # as CameraPlaceRecognition.precise: P(|e_xy| > tolerance) <= 1 - confidence, by its bound
+        return np.exp(-tolerance ** 2 / (2 * np.linalg.eigvalsh(np.asarray(cov)[:2, :2])[-1])) <= 1 - confidence
+
 
 _SHORT_FOOTPRINT = (4.0, 5.5, -0.6, 0.6)   # camera footprint shorter than the keyframe spacing (2 m)
 
@@ -627,6 +631,24 @@ def test_end_to_end_camera_closes_loops_the_sonar_cannot(lc, load_localization):
     bad = [e for e in errs if e[2] > 1.0 or abs(e[3]) > 5.0]
     assert errs and not bad, f'bad {bad} of {len(errs)} loops; counters {mod.counters}'
     assert sum('[LOOPCAM]' in s and 'stage=time' in s for s in logs) == mod.counters['attempted']
+
+
+def test_a_camera_registration_too_wide_for_the_loop_tolerance_is_not_a_loop(lc, load_localization):
+    """tracks/camera-loop.md §10.4: an honest but wide covariance (here 1.2 m, every measurement exact or
+    2.5 m off) passes the chi2 gate and PCM at any error; the camera's precision requirement — P(|e_xy| >
+    1 m) <= 1 - confidence under its own covariance — keeps it out, counted as imprecise. The same
+    camera with a 5 cm covariance still closes its loops."""
+    rng = np.random.default_rng(9)
+    cam = _FakeCamera(_lawnmower(), rng, null_min=6, sector=_SHORT_FOOTPRINT)
+    cam.cov = np.diag([1.2, 1.2, 0.02]) ** 2
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, _speckle(rng), camera=cam)
+    assert cam.calls and mod.counters['cam_imprecise'] > 0, mod.counters
+    assert mod.counters['cam_inserted'] == 0 and mod.counters['cam_verified'] == 0, mod.counters
+    assert any('[LOOPCAM]' in s and 'stage=imprecise' in s for s in logs)
+    rng = np.random.default_rng(9)
+    cam = _FakeCamera(_lawnmower(), rng, null_min=6, sector=_SHORT_FOOTPRINT)
+    mod, fg, truth, logs = _run_lawnmower(lc, load_localization, _speckle(rng), camera=cam)
+    assert mod.counters['cam_imprecise'] == 0 and mod.counters['cam_inserted'] >= 2, mod.counters
 
 
 def test_camera_candidates_wait_for_the_camera_null(lc, load_localization):

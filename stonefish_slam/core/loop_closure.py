@@ -55,7 +55,9 @@ candidates. Among the keyframes whose camera footprint the vehicle has left (1, 
 footprint), those with expected camera-footprint overlap 0 are null-only and the others
 candidate-only (as 2 and 4); the camera retrieves its top_k of each set by appearance, registers
 them, and the candidates are tested against the null draws' inlier counts, then take the same
-verification (6) and join PCM (7) in a window of their own size: camera candidates cannot push sonar
+verification (6), then the camera's precision requirement (its own covariance must keep the error within
+the loop tolerance at the confidence level — ``camera.precise``; an honest but wide covariance passes
+6 at any error), and join PCM (7) in a window of their own size: camera candidates cannot push sonar
 ones out. Sonar and camera loops share no sensor data; two camera loops do when their keyframes'
 camera footprints overlap.
 
@@ -407,7 +409,8 @@ class LoopClosure:
             range_max, bearing_min, bearing_max) in the keyframe frame or None, retrieve(i,
             eligible) -> keys, measure(i, j) -> (gtsam.Pose2 z of i in j's frame, 3x3 covariance,
             inlier count) or None, add_null(i, keys) (registers the retrieved null-only keys),
-            ready(), p_value(n), critical(), significant(n). A keyframe without a camera entry is
+            ready(), p_value(n), critical(), significant(n), precise(cov) (the measurement can meet
+            the loop tolerance at the confidence level). A keyframe without a camera entry is
             no camera candidate. attach_camera() sets it after construction (the node).
         dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
             and every factor pushed to ISAM2 is appended to this file (pickle records), so the
@@ -455,7 +458,7 @@ class LoopClosure:
             'verified', 'retest_drop', 'inserted', 'insert_failed', 'pcm_runs', 'marginals_fallback',
             'error', 'dump_error',
             'cam_no_candidate', 'cam_none', 'cam_null_warmup', 'cam_no_structure', 'cam_gate_reject',
-            'cam_verified', 'cam_inserted')}
+            'cam_imprecise', 'cam_verified', 'cam_inserted')}
 
     @property
     def min_pcm(self) -> int:
@@ -1024,6 +1027,10 @@ class LoopClosure:
         if not ok:
             self.counters['cam_gate_reject'] += 1
             self.log(f"[LOOPCAM] {ctx.head} stage=gate_reject d2={d2:.2f} {st} {zs} {ctx.pr}")
+            return False
+        if not self.camera.precise(cov):
+            self.counters['cam_imprecise'] += 1
+            self.log(f"[LOOPCAM] {ctx.head} stage=imprecise d2={d2:.2f} {st} {zs} {ctx.pr}")
             return False
         self.counters['cam_null_warmup' if warm else 'cam_verified'] += 1
         self.log(f"[LOOPCAM] {ctx.head} stage={'deferred' if warm else 'verified'} d2={d2:.2f} {st} {zs} {ctx.pr}")

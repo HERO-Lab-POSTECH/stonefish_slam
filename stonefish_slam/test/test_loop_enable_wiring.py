@@ -114,6 +114,12 @@ def test_the_camera_source_comes_with_the_loop_module_and_is_fed_before_each_att
         assert f'loop.camera.{k}' in declared, k
     assert 'alpha' not in cam and cam['top_k'] == 5 and cam['vocabulary'] == ''   # alpha is derived
     assert cam['ground_sigma'] > 0 and cam['covariance_scale'] > 0
+    # tracks/camera-loop.md §10.4: the scale split's term, the loop tolerance (PLAN §2.1) and the calibration
+    # recordings' null pool shipped with the package ('' = config/camera_null_prior.npz)
+    assert cam['scale_sigma'] > 0 and cam['tolerance'] == 1.0 and cam['null_prior'] == ''
+    import numpy as np
+    prior = np.load(ROOT.parent / 'config/camera_null_prior.npz')['null']
+    assert prior.ndim == 1 and len(prior) >= 499 and np.issubdtype(prior.dtype, np.integer)
     import numpy as np
     voc = np.load(ROOT.parent / 'config/camera_vocabulary.npz')
     assert voc['words'].shape == (1024, 32) and voc['words'].dtype == np.uint8 and voc['idf'].shape == (1024,)

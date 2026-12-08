@@ -178,6 +178,55 @@ All notable changes to this project will be documented in this file.
       카메라 창이 덮는 이동(10 m)보다 길어 2 의 고침으로 창 안 루프가 모두 한 측정이 되었고, 가짜의 수준(0.05)이 귀무
       최소와 따로 놀았다. 가짜의 자국을 1.5 m(키프레임 간격 2 m 보다 짧게)로, 수준을 모듈과 같은 1/(null_min + 1) 로
       바꿨다. 귀무 설계는 바꾸지 않았다. 전체 pytest 508 통과 · 4 건너뜀(light).
+  - **틀린 카메라 루프의 원인은 부분 겹침이 아니라 바닥 높이 — 축척을 귀찮은 변수로, 정밀도 요구, 넘겨받은 귀무
+    (12-08 밤, `feat/camera-loop-cov`)**. 진단 · 설계 · 눈금 모두 눈금 녹화(eval-a-r1 · a-r2 · b-r1)만 썼다 — 잔디깎기
+    r1 · r2 는 쓰지 않음. 근거 krit tracks/camera-loop.md §10.
+    - 진단(정답은 오프라인 라벨로만, 정답상 자국이 겹치는 2,778 쌍 + 귀무 1,292): 이 판 전(45ff41a)의 공분산은 배율을
+      맞춘 연속 쌍에서도 NIS3 > χ²₃(0.99) 비율이 0.24(정직하면 0.01), 재방문 0.49. 각도는 σ 로 약 7 배 크게, 위치는
+      꼬리에서 작게 잡혔다. NIS 와의 순위 상관: 닮음 RANSAC 축척 |s − 1| 0.78, 인라이어의 정답 축척 0.85, 두 영상 고도 차
+      0.69 — 인라이어 퍼짐 0.04(부분 겹침 아님), 영상 시각 0.02. 조감도는 보는 곳(2–14 m 앞)의 바닥을 DVL 고도(바로
+      아래)의 수평면으로 편다. 구조물 · 경사에서 영상마다 점이 카메라 수직 아래점을 중심으로 다른 축척을 갖고, 강체
+      맞춤은 그 차이를 이동(축척 차 × 조각까지 약 7 m)으로 받는다.
+    - 정합: 닮음 RANSAC(유의 통계량 = 그 인라이어 수, 그대로) → 카메라 수직 아래점 c 중심 닮음 최소제곱(Umeyama)을 그
+      인라이어와 다시 자기 관문 인라이어로 → 자세는 강체 부분, 상대 축척 s 를 두 영상에 반씩(log k_j = log s / 2, 독립 ·
+      같은 분포일 때 사후 평균): t = τ/√s − Rc + c. 공분산 = `loop.camera.covariance_scale` × σ_g² × (4 자유도 맞춤의
+      (JᵀJ/n)⁻¹ 을 자세로 옮기고 축척은 주변화) + `loop.camera.scale_sigma`²/2 × ffᵀ(나눔의 불확실성, f = −τ/√s — 두
+      카메라 사이 거리와 함께 큼), 키프레임으로 Ad(D_i).
+    - 정밀도 요구: 카메라 후보는 χ² 관문 뒤 P(‖e_xy‖ > `loop.camera.tolerance`) ≤ 1 − `loop.confidence` 여야 넣는다
+      (경계 exp(−τ²/(2 λ_max)), 등방이면 정확). τ = 1 m 는 프로젝트의 맞는 루프 허용치(PLAN §2.1 위치 인식률의 τ,
+      `eval_loops.py`). 정직하게 넓힌 공분산은 관문을 넓힐 뿐이어서(눈금 녹화 재방문에서 관문 통과 82 중 10 이 > 1 m)
+      필요하다. 계수 `cam_imprecise`, `[LOOPCAM] … stage=imprecise`. 소나 후보에는 걸지 않는다(σ 약 0.12 m, 소나
+      경로 그대로).
+    - 귀무 준비: `config/camera_null_prior.npz`(눈금 세 실행의 모듈 귀무 뽑기 1,292 = 626 · 408 · 258)로, 실행 자기 풀이
+      최소 499 에 닿기 전까지 검정한다(`loop.camera.null_prior`, '' = 그 파일, 못 읽으면 오류 기록 · 예전처럼 기다림).
+      한 녹화의 뽑기를 다른 둘의 풀로 검정하면 1,292 중 2 개가 유의(0.0015, α 0.002). 남는 한계: 처음 보는 장면과의 교환
+      가능성.
+    - 눈금(정답 없음, 세 걸음): `--camera-calibrate` JSON 에 실행 귀무 뽑기 · 만난 카메라 후보(축척 · 항법 대비 혁신) ·
+      연속 정합의 공분산 두 부분을 따로 쓰고, 새 `scripts/camera_calibration_pool.py` 가 묶는다 — 묶은 귀무의 임계 184,
+      (1) 나눔 항의 꼴 σ_κ = 1.4826 MAD(log s)/√2(임계 이상 후보) 0.078, (2) 맞춤 항 배율(연속 쌍 NIS 중앙 = χ²₃ 중앙,
+      나눔 항은 예측 공분산 쪽) 0.0135, (3) 둘에 함께 곱하는 크기 m 을 이 공분산이 쓰이는 모집단 — 카메라 루프 후보
+      115 개 — 의 항법 대비 혁신으로(NIS 중앙 = χ²₃ 중앙) 2.72 → `scale_sigma` √m × 0.078 = 0.129, `covariance_scale`
+      m × 0.0135 = 0.0369(eval-a-r1 만: m 3.84 → 0.155 · 0.0406). σ_g 0.503 · α · 관문 · top_k 는 그대로.
+    - 얼리기 전 관문(krit tracks/camera-loop.md §10.5 에 구현 전 적음): 걸음 (1) · (2) 만의 첫 눈금(0.078 · 0.0135)으로
+      눈금 덤프 셋을 끝-끝(오프라인 소나 + 카메라, 무편향 · deviation 0)으로 돌리자 eval-a-r2 카메라 루프 64 → 16 이
+      1.05 m(정답 시각 ±0.1 s 로도 1.02 m) — 적은 대로 판정 녹화는 보지 않고 멈췄다. 두 영상이 같은 조각을 보고 둘 다
+      약 −16 % 축척(상대 축척 0.975)이라 그 공통 축척이 옆 패스 거리 약 6 m 에 곱해진 오차였고, 연속 쌍에서 맞춘 크기는
+      재방문 후보에 작았다(재방문 NIS3 중앙 5.86). 고침은 걸음 (3) 하나. 다시 돌린 관문: eval-a-r1 · a-r2 · b-r1 카메라
+      루프 7 · 3 · 6(deviation 0 도 같음), 1 m 넘게 틀린 루프 0(소나 포함), 카메라 최대 0.62 m · 2.1°.
+    - 눈금 녹화 모의(정답 라벨 재방문, 검색 top-5, 유의, 항법 예측 대비 χ² 관문; 설계 단계 값 σ_κ 0.098 · 배율 0.0128):
+      45ff41a 관문 통과 57 중 > 1 m 4 → 이 판 관문 통과 82 중 10, 정밀도 요구 통과 28 중 0(최대 0.58 m). 연속 쌍 위치
+      오차 중앙 0.47 → 0.19 m, > 1 m 0.23 → 0.04. 재방문 NIS3 중앙(관문 통과) 4.68 — 재방문 공분산은 분산으로 약 2 배
+      낙관적인 채 남는다(그래서 정밀도 요구).
+    - API: `register` 는 (z, n, fit)(fit = 인라이어 점 · 축척 · U · f), `measure_parts` · `precise` · `similarity_fit` ·
+      `similarity_pose` · `similarity_covariance` · `meets_tolerance` · `critical_count` · `fit_camera_covariance` 새,
+      `rigid_information` · `_kabsch` 삭제. 오프라인 `--camera-scale-sigma` · `--camera-tolerance` · `--camera-null-prior`.
+    - 시험(45ff41a 에서 모두 실패, 이 판에서 통과): `test_a_floor_seen_at_another_height_is_a_scale_not_a_shift`(45ff41a 의
+      강체 재맞춤 0.66 m 틀림), `test_the_covariance_holds_for_independent_floor_scales`(45ff41a NIS 중앙 3 만),
+      `test_similarity_fit_covariance_matches_monte_carlo`(강체 몬테카를로 시험을 바꿈), `test_the_null_prior_tests_until_the_runs_own_pool_is_ready`,
+      `test_precise_holds_a_registration_to_the_loop_tolerance`, `test_the_covariance_fit_recovers_the_split_and_the_scale_without_reference`,
+      `test_a_camera_registration_too_wide_for_the_loop_tolerance_is_not_a_loop`(루프 모듈), 배선 시험(새 파라미터 · 귀무
+      파일), 조감도 정합 시험(반환 꼴). `test_covariance_points_are_the_rigid_fits_the_count_the_ransacs` 는 강체 재맞춤과
+      함께 삭제.
 
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의

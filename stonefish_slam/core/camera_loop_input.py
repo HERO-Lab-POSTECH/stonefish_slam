@@ -5,7 +5,9 @@ The SLAM node asks ``CameraLoopInput.create`` for one together with the loop mod
 slam mode, odom_type 'odometry'). It is None — the loop module runs on the sonar alone — when
 ``loop.camera.image_topic`` is empty or the vocabulary cannot be read (logged as an error). Otherwise
 it subscribes to the left image and its CameraInfo, buffering a few seconds; image callbacks only
-store the message. Poses come from the node's own navigation pairing (``SonarNavPairer.pose_at``: the
+store the message. The calibration recordings' null pool (``loop.camera.null_prior``, '' = the package's
+config/camera_null_prior.npz) tests candidates until the run's own pool is ready; unreadable, it is an
+error in the log and the run waits for its own pool as before. Poses come from the node's own navigation pairing (``SonarNavPairer.pose_at``: the
 dead-reckoning samples the keyframes are paired with, 30 s of history). At each keyframe the image
 nearest the keyframe stamp that the history covers is decoded and handed to
 ``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the
@@ -48,9 +50,13 @@ def image_period(stamps) -> float:
     return float(np.median(np.diff(s))) if len(s) >= 2 else float('nan')
 
 
-def default_vocabulary() -> str:
+def default_config(name: str) -> str:
     from ament_index_python.packages import get_package_share_directory
-    return os.path.join(get_package_share_directory('stonefish_slam'), 'config', 'camera_vocabulary.npz')
+    return os.path.join(get_package_share_directory('stonefish_slam'), 'config', name)
+
+
+def default_vocabulary() -> str:
+    return default_config('camera_vocabulary.npz')
 
 
 class CameraLoopInput:
@@ -70,7 +76,10 @@ class CameraLoopInput:
         d('loop.camera.camera_rpy', [1.0472, 0.0, 1.571])     # Stonefish rpy of the optical frame
         d('loop.camera.vocabulary', '')                         # '' = share/stonefish_slam/config/camera_vocabulary.npz
         d('loop.camera.ground_sigma', 0.503)
-        d('loop.camera.covariance_scale', 0.355)
+        d('loop.camera.covariance_scale', 0.0369)
+        d('loop.camera.scale_sigma', 0.129)
+        d('loop.camera.tolerance', 1.0)                         # m: the project's correct-loop bound (PLAN §2.1)
+        d('loop.camera.null_prior', '')                         # '' = share/stonefish_slam/config/camera_null_prior.npz
         d('loop.camera.top_k', 5)
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         log = node.get_logger()
@@ -83,8 +92,19 @@ class CameraLoopInput:
         except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
             log.error(f'loop camera: off — vocabulary {path} unreadable ({type(e).__name__}: {e}); sonar loops only')
             return None
+        prior_path = g('loop.camera.null_prior') or 'camera_null_prior.npz'
+        try:
+            prior_path = g('loop.camera.null_prior') or default_config('camera_null_prior.npz')
+            with np.load(prior_path) as z:
+                prior = np.asarray(z['null'], np.float64)
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
+            log.error(f'loop camera: null prior {prior_path} unreadable ({type(e).__name__}: {e}); '
+                      'candidates wait for the run\'s own null pool')
+            prior = None
         rec = CameraPlaceRecognition(voc, g('loop.camera.ground_sigma'), g('loop.camera.covariance_scale'),
-                                     confidence=g('loop.confidence'), top_k=g('loop.camera.top_k'))
+                                     confidence=g('loop.confidence'), top_k=g('loop.camera.top_k'),
+                                     scale_sigma=g('loop.camera.scale_sigma'), tolerance=g('loop.camera.tolerance'),
+                                     null_prior=prior)
         return cls(node, qos, pose3_at, rec, path)
 
     def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = ''):
@@ -100,8 +120,9 @@ class CameraLoopInput:
         node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos)
         r = recognition
         self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {vocabulary_path}, ground_sigma "
-                      f"{r.ground_sigma} m (gate {r.gate:.3f} m), covariance_scale {r.cov_scale}, "
-                      f"alpha {r.alpha:.4f} (null minimum {r.null_min}), top_k {r.top_k}")
+                      f"{r.ground_sigma} m (gate {r.gate:.3f} m), covariance_scale {r.cov_scale}, scale_sigma "
+                      f"{r.scale_sigma}, tolerance {r.tolerance} m, alpha {r.alpha:.4f} (null minimum {r.null_min}, "
+                      f"prior {len(r.null_prior)}), top_k {r.top_k}")
 
     def _on_info(self, msg: CameraInfo) -> None:
         if self.recognition.ground is None:
