@@ -247,6 +247,10 @@ All notable changes to this project will be documented in this file.
       키프레임보다 4.5 s 앞선 채 처리; 고치기 전 `no_pose` 로 실패), `test_the_image_buffer_reaches_back_no_further_than_the_navigation_history`,
       `test_images_the_middleware_reports_lost_are_counted`(둘 다 고치기 전 실패), 가짜 노드가 `event_callbacks` 를 받음.
       전체 pytest 517 통과 · 4 건너뜀.
+    - 라이브 판정(a5c25d0, r3 · r4 각 세 판, krit tracks/camera-loop.md §12.2 에 먼저 적은 조건): 명백 틀림 0, 녹화마다
+      카메라 루프 ≥ 1 — 통과. **모든 판 영상 붙음 ≥ 80 % 는 실패**: 87 · 59 · 62 · 67 · 66 · 60 %(높은 부하 다섯 판, 재생 중
+      부하 중앙 36–44). 「항법 자세 없음」 은 판마다 0–3(전 31 · 74)으로 풀렸고, 남은 몫은 전송 손실 — 빠진 영상 ≈
+      `message_lost` 누계(판마다 열 장 안), 도착 2.7–3.6 Hz 에서 「한 영상 주기」 오래됨 규칙에 걸림. 다음 설계는 lead 결정.
   - **독립 검토(12-09, 고정 630f7eb, 병합을 막는 결함 없음) 반영 — 귀무 사전 풀의 조건 대조 · 퇴화 맞춤 거절 · 좌표틀을
     가리는 공분산 시험 · k 정의 · 'none'**. 기본 설정 동작은 그대로(눈금 덤프 셋 오프라인 결정 여섯 판이 얼린 판과 한 줄도
     다르지 않음). 근거 krit tracks/camera-loop.md §12.3.
