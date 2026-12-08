@@ -185,3 +185,21 @@ def test_level_from_body_keeps_roll_and_pitch_only(cpr):
     yaw = 1.1
     Rz = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
     assert np.allclose(cpr.level_from_body(Rz @ R_lb), R_lb)
+
+
+def test_the_ros_input_takes_the_nearest_image_its_pose_buffer_covers(load_module):
+    """Live replay 12-08: the image and pose subscriptions lag during a keyframe, the newest image is
+    often past the newest pose — then the nearest image the buffer does cover is used."""
+    pytest.importorskip('nav_msgs')
+    load_module('stonefish_slam/core/visual_odometry.py', 'stonefish_slam.core.visual_odometry')
+    load_module(REL, 'stonefish_slam.core.camera_place_recognition')
+    load_module('stonefish_slam/core/camera_vo_input.py', 'stonefish_slam.core.camera_vo_input')
+    m = load_module('stonefish_slam/core/camera_loop_input.py', 'camera_loop_input_under_test')
+    images = [(10.0 + 0.1 * k, f'img{k}') for k in range(10)]          # 10.0 .. 10.9
+
+    def pose_at(t):                                                       # poses up to 10.55
+        return None if t > 10.55 else np.eye(4) * t
+    t, msg, T = m.nearest_covered(images, 10.8, pose_at)
+    assert msg == 'img5' and t == pytest.approx(10.5) and T[0, 0] == pytest.approx(10.5)
+    assert m.nearest_covered(images, 10.2, pose_at)[1] == 'img2'
+    assert m.nearest_covered(images, 10.2, lambda t: None) is None
