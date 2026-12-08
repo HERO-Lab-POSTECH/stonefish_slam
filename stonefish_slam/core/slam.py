@@ -2368,9 +2368,10 @@ def main(args=None):
 
     node = SLAMNode()
     # One thread per callback group: the node's default group (sonar, pairing, keyframe
-    # processing, altitude, ...) and the navigation-rate output, which keeps publishing
-    # while a keyframe is processed (_init_subscribers_and_publishers).
-    executor = MultiThreadedExecutor(num_threads=2)
+    # processing, altitude, ...), the navigation-rate output, which keeps publishing
+    # while a keyframe is processed (_init_subscribers_and_publishers), and the camera
+    # loop source's images when it is on (core/camera_loop_input.py).
+    executor = MultiThreadedExecutor(num_threads=2 if node.camera_loop is None else 3)
     executor.add_node(node)
 
     try:

@@ -380,7 +380,7 @@ class _FakeNode:
     def get_parameter(self, name):
         return _Param(self.params[name])
 
-    def create_subscription(self, typ, topic, cb, qos):
+    def create_subscription(self, typ, topic, cb, qos, callback_group=None):
         self.subs.append(topic)
 
     def get_logger(self):

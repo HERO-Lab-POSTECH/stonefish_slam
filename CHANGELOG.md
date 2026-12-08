@@ -218,6 +218,15 @@ All notable changes to this project will be documented in this file.
       0.26 · 0.20 m, 끝 오차 A 1.110 → B 1.068 · A 0.716 → B 0.635 m(매끈), 평균은 거의 같음. 카메라 귀무 기다림 0, 첫
       카메라 검정 키프레임 7. 라이브(rate 1.0, 편향 bag, 녹화마다 두 판): 명백 틀림 0, **그러나 카메라 루프 0** — 영상이
       붙은 키프레임이 9–15 %뿐(버퍼에 영상 2 장 미만 · 오래된 영상, 시작 부하 37–49). 라이브 카메라 입력이 다음 일.
+  - **라이브 카메라 영상 입력 — 영상 · CameraInfo 구독을 제 콜백 그룹 · 제 스레드로 (12-09, `feat/camera-loop-cov`,
+    lead 지시)**. 기본 그룹에서 소나 · 키프레임 콜백 뒤에 있던 영상 구독이 라이브 r3 · r4 에서 키프레임 266–311 중
+    27–48 에만 영상을 붙였다. `core/camera_loop_input.py`: 두 구독이 한 `MutuallyExclusiveCallbackGroup`, 영상 버퍼는
+    잠금 아래(영상 스레드가 넣고 키프레임 스레드가 복사본으로 고름), 받은 영상 수 `count['received']`(`[INSTR] loop …
+    cam_input_received=`, 도착률). `core/slam.py` `main()`: 실행기 스레드 `2 if node.camera_loop is None else 3` —
+    그룹마다 스레드 하나(카메라 입력이 없으면 전과 같음). 공분산 설계는 bb9caa8 그대로.
+    - 시험: `test_camera_loop_input_threads.py`(새, 진짜 rclpy 실행기 — 기본 그룹이 막힌 동안 영상 20 장 중 10 장
+      이상이 버퍼에; 고치기 전 0 장으로 실패), `test_main_spins_one_thread_per_callback_group`(카메라 그룹 하나 ·
+      스레드 3; 고치기 전 실패), 카메라 시험의 가짜 노드가 `callback_group` 을 받음. 전체 pytest 514 통과 · 4 건너뜀.
     - 눈금 녹화 모의(정답 라벨 재방문, 검색 top-5, 유의, 항법 예측 대비 χ² 관문; 설계 단계 값 σ_κ 0.098 · 배율 0.0128):
       45ff41a 관문 통과 57 중 > 1 m 4 → 이 판 관문 통과 82 중 10, 정밀도 요구 통과 28 중 0(최대 0.58 m). 연속 쌍 위치
       오차 중앙 0.47 → 0.19 m, > 1 m 0.23 → 0.04. 재방문 NIS3 중앙(관문 통과) 4.68 — 재방문 공분산은 분산으로 약 2 배

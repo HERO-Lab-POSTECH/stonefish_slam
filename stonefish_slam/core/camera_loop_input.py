@@ -5,7 +5,12 @@ The SLAM node asks ``CameraLoopInput.create`` for one together with the loop mod
 slam mode, odom_type 'odometry'). It is None — the loop module runs on the sonar alone — when
 ``loop.camera.image_topic`` is empty or the vocabulary cannot be read (logged as an error). Otherwise
 it subscribes to the left image and its CameraInfo, buffering a few seconds; image callbacks only
-store the message. The calibration recordings' null pool (``loop.camera.null_prior``, '' = the package's
+store the message (and count it: ``count['received']``, the arrival rate in the node's [INSTR] line).
+Both subscriptions are in a callback group of their own, which the node spins on a thread of its own
+(core/slam.py main). In the default group, behind the sonar and keyframe callbacks, an image reached
+27-48 of 266-311 keyframes, with fewer than two buffered at about two thirds of them (live replays
+12-09, lawnmower r3/r4, server load 37-49). The buffer is shared with the keyframe thread under a
+lock. The calibration recordings' null pool (``loop.camera.null_prior``, '' = the package's
 config/camera_null_prior.npz) tests candidates until the run's own pool is ready; unreadable, it is an
 error in the log and the run waits for its own pool as before. Poses come from the node's own navigation pairing (``SonarNavPairer.pose_at``: the
 dead-reckoning samples the keyframes are paired with, 30 s of history). At each keyframe the image
@@ -20,6 +25,7 @@ only — no ground truth.
 """
 
 import os
+import threading
 import time
 import zipfile
 from collections import deque
@@ -27,6 +33,7 @@ from collections import deque
 import cv2
 import gtsam
 import numpy as np
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from sensor_msgs.msg import CameraInfo, Image
 
 from stonefish_slam.core.camera_place_recognition import CameraPlaceRecognition, Vocabulary, level_from_body
@@ -114,10 +121,13 @@ class CameraLoopInput:
         self.rpy = np.asarray(g('loop.camera.camera_rpy'), np.float64)
         self.recognition = recognition
         self.images = deque()
+        self._lock = threading.Lock()   # the image buffer: image thread appends, keyframe thread reads
         self.pose3_at = pose3_at
-        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, stale=0, no_floor=0, error=0)
-        node.create_subscription(CameraInfo, g('loop.camera.camera_info_topic'), self._on_info, qos)
-        node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos)
+        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, stale=0, no_floor=0, error=0, received=0)
+        group = MutuallyExclusiveCallbackGroup()   # not the default group: the keyframe processing is there
+        node.create_subscription(CameraInfo, g('loop.camera.camera_info_topic'), self._on_info, qos,
+                                 callback_group=group)
+        node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos, callback_group=group)
         r = recognition
         self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {vocabulary_path}, ground_sigma "
                       f"{r.ground_sigma} m (gate {r.gate:.3f} m), covariance_scale {r.cov_scale}, scale_sigma "
@@ -135,8 +145,10 @@ class CameraLoopInput:
 
     def _on_image(self, msg) -> None:
         t = _stamp_s(msg.header.stamp)
-        self.images.append((t, msg))
-        self._prune(t)
+        with self._lock:
+            self.images.append((t, msg))
+            self.count['received'] += 1
+            self._prune(t)
 
     def _pose(self, t: float):
         p = self.pose3_at(int(round(t * 1e9)))
@@ -160,17 +172,19 @@ class CameraLoopInput:
             self.recognition.last_add_s = time.perf_counter() - t0
 
     def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
-        self._prune(max(t_kf, self.images[-1][0]) if self.images else t_kf)
-        if len(self.images) < 2 or self.recognition.ground is None:
+        with self._lock:
+            self._prune(max(t_kf, self.images[-1][0]) if self.images else t_kf)
+            images = list(self.images)
+        if len(images) < 2 or self.recognition.ground is None:
             self.count['no_image'] += 1
             return False
-        pick = nearest_covered(self.images, t_kf, self._pose)
+        pick = nearest_covered(images, t_kf, self._pose)
         if pick is None:
             self.count['no_pose'] += 1
             return False
         t_img, msg, T_img = pick
         self.recognition.last_dt_img = t_img - t_kf
-        if abs(t_img - t_kf) > image_period([t for t, _ in self.images]):
+        if abs(t_img - t_kf) > image_period([t for t, _ in images]):
             self.count['stale'] += 1
             return False
         img = _decode(msg)
