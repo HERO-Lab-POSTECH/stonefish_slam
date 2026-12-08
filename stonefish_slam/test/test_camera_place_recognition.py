@@ -203,3 +203,17 @@ def test_the_ros_input_takes_the_nearest_image_its_pose_buffer_covers(load_modul
     assert msg == 'img5' and t == pytest.approx(10.5) and T[0, 0] == pytest.approx(10.5)
     assert m.nearest_covered(images, 10.2, pose_at)[1] == 'img2'
     assert m.nearest_covered(images, 10.2, lambda t: None) is None
+
+
+def test_the_navigation_pairing_answers_poses_inside_its_history(load_module):
+    """SonarNavPairer.pose_at: the camera input's image attitude and D come from the same navigation
+    samples the keyframes are paired with — interpolated inside the history, None outside."""
+    m = load_module('stonefish_slam/core/lignav.py', 'lignav_under_test')
+    pr = m.SonarNavPairer(lambda *a: None, max_gap_s=1.0, max_pending=10)
+    assert pr.pose_at(0) is None
+    pr.add_nav(0, gtsam.Pose3(gtsam.Rot3.Ypr(0.0, 0.02, 0.0), gtsam.Point3(0, 0, 0)))
+    pr.add_nav(1_000_000_000, gtsam.Pose3(gtsam.Rot3.Ypr(0.2, 0.02, 0.0), gtsam.Point3(1, 2, 0)))
+    p = pr.pose_at(500_000_000)
+    assert np.allclose([p.x(), p.y()], [0.5, 1.0]) and p.rotation().yaw() == pytest.approx(0.1, abs=1e-9)
+    assert p.rotation().pitch() == pytest.approx(0.02, abs=1e-9)
+    assert pr.pose_at(1_500_000_000) is None and pr.pose_at(-1) is None
