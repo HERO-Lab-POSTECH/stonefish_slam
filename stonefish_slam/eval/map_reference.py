@@ -15,12 +15,17 @@ Conventions
     reference and map 2D fields line up cell for cell.
 
 Structure / seabed split (fixed before any map was scored)
-    seabed     grey opening of the height field with a ball larger than the
-               widest structure: what a ball of that radius rolling under the
-               surface can reach (rolling-ball ground filter). The ball follows
-               slopes and undulations of the seabed whose curvature radius
-               exceeds its own; a flat disk of the same radius cannot, and on
-               the evaluation world it sat below the seabed (`seabed_from_top`).
+    seabed     grey opening of the height field with a ball: what a ball of
+               that radius rolling under the surface can reach (rolling-ball
+               ground filter). The ball follows slopes and undulations of the
+               seabed whose curvature radius exceeds its own; a flat disk of the
+               same radius cannot, and on the evaluation world it sat below the
+               seabed (`seabed_from_top`). Unlike a flat disk, the ball also
+               rises under every structure, by radius - sqrt(radius^2 - w^2) at
+               distance w from the nearest seabed column: small for the
+               evaluation world's objects (cm), large for a wide structure (up
+               to 3.4 m under the 8 m wide archived infrastructure mesh at
+               7.5 m), so the radius bounds the structures it measures whole.
     structure  connected cells standing more than `min_height` above it. The
                default min_height is two voxels: a structure lower than that
                has no measurable volume at the map's resolution.
