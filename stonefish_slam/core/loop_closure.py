@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict, defaultdict, deque
+from math import comb
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -354,6 +355,23 @@ def thin(points: np.ndarray, rho: float) -> np.ndarray:
     return points[idx]
 
 
+def pcm_min_independent(window: int, confidence: float) -> int:
+    """Smallest k with C(window, k) * alpha^k <= alpha, alpha = 1 - confidence.
+
+    PCM accepts a clique only if it holds k loops sharing no sensor data. A wrong clique needs k
+    of the window's loops to be wrong at once: each passes the significance test by chance with
+    probability alpha, and (the conservative bound) any k of them agree with each other. So
+    P(wrong clique) <= C(window, k) alpha^k, and k is the first that brings it to the level the
+    whole module works at, alpha. Window 20 at 0.99 gives 3 (k = 2 would be 0.019, k = 3 is
+    0.0011). The bound inherits the nominal level of the significance test (known limit there).
+    """
+    alpha = 1.0 - confidence
+    k = 1
+    while k < window and comb(int(window), k) * alpha ** k > alpha:
+        k += 1
+    return k
+
+
 class LoopClosure:
     """Uncertainty-gated loop closure with PCM. One instance per SLAM node.
 
@@ -362,7 +380,8 @@ class LoopClosure:
         localization: Localization — only its ``point_resolution`` is read (rho = half of it).
         sonar: dict with horizontal_fov, vertical_fov, tilt (rad), range_min, range_max (m).
         confidence: one level for every test here (significance, verification, PCM).
-        min_pcm: minimum clique size to accept (kept from the legacy path, finding/048).
+        min_pcm: minimum clique size to accept; None (the node's way) = ``pcm_min_independent``
+            of the window and ``confidence``. An explicit value is for offline experiments.
         pcm_window: number of verified candidates kept for PCM (a compute bound for the
             max-clique search, not a decision threshold). Raised to min_pcm x source_frames:
             sonar loops of consecutive keyframes share their source clouds, so a window of
@@ -392,7 +411,7 @@ class LoopClosure:
     """
 
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
-                 min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
+                 min_pcm: Optional[int] = None, pcm_window: int = 20, source_frames: int = 5,
                  null_per_attempt: int = 5, cov_scale: float = 1.0,
                  log: Optional[Callable[[str], None]] = None,
                  dump_path: str = '', camera: Optional[Callable] = None,
@@ -413,9 +432,9 @@ class LoopClosure:
         self._targets = OrderedDict()   # j -> (window poses, target cloud, k-d tree)
         self.null_per_attempt = max(1, int(null_per_attempt))
         self.cov_scale = float(cov_scale)
-        self.min_pcm = int(min_pcm)
+        self.min_pcm = pcm_min_independent(pcm_window, confidence) if min_pcm is None else int(min_pcm)
         self.source_frames = max(1, int(source_frames))
-        self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm) * self.source_frames))
+        self.queue = deque(maxlen=max(int(pcm_window), self.min_pcm * self.source_frames))
         self.log = log or _log.info
         self.band = {}        # key -> footprint band (g_min, g_max)
         self.samples = {}     # key -> footprint samples in its own frame

@@ -331,6 +331,13 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **루프 PCM 의 최소 개수 `loop.min_pcm` 4 를 확률 상한에서 유도 (기본 동작 변경, 통합 판 12-08)** — 파라미터 `loop.min_pcm` 삭제.
+  자료를 공유하지 않는 루프의 최소 개수 k 는 C(W, k)·α^k ≤ α 를 만족하는 가장 작은 수다(W = PCM 창, α = 1 − `loop.confidence`;
+  틀린 루프 k 개가 창 안에서 각각 유의성을 우연히 통과해 서로 일관일 확률의 보수적 상한 — 신뢰수준 · 창에서 값이 나오고 손으로 고른 수가
+  없어진다). W = 20, α = 0.01 이면 k = 3(k = 2 는 0.019, 3 은 0.0011). `loop.pcm_window` 기본은 10 → 20 이다(쓰이던 창은
+  max(10, 4 × 5) = 20 으로 그대로). `scripts/loop_closure_offline.py --min-pcm` 은 실험용 덮어쓰기로 남고 기본은 유도값.
+  판정과 수치는 krit 작업 폴더 `tracks/loop.md` §12.8.
+
 - **SLAM 자세 출력을 항법 속도로 (동작 변경)** (`feat/slam-nav-rate-output`, 12-08). `/stonefish_slam/slam/odom` ·
   `/slam/pose` 를 소나 처리 흐름이 아니라 항법 표본마다 낸다. 자세 = 최신 최적화 키프레임 자세 ⊕ (그 키프레임
   시각의 항법 ⊖ 지금 항법)(SE(2), REP-105 의 map→odom 보정과 같은 꼴), 높이 · roll · pitch 는 항법 표본의 것 —

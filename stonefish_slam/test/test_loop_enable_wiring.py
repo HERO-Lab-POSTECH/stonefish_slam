@@ -15,8 +15,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 GONE_PARAMS = ('nssm.enable', 'nssm.min_st_sep', 'nssm.min_points', 'nssm.max_translation', 'nssm.max_rotation',
                'nssm.source_frames', 'nssm.cov_samples', 'nssm.try_interval', 'pcm_queue_size', 'min_pcm',
-               'slam_loop_along_sigma_scale', 'loop.method')
-LOOP_PARAMS = ('loop.enable', 'loop.source_frames', 'loop.try_interval', 'loop.min_pcm', 'loop.confidence',
+               'slam_loop_along_sigma_scale', 'loop.method', 'loop.min_pcm')
+LOOP_PARAMS = ('loop.enable', 'loop.source_frames', 'loop.try_interval', 'loop.confidence',
                'loop.pcm_window', 'loop.null_per_attempt', 'loop.covariance_scale', 'loop.dump_path')
 
 
@@ -74,7 +74,8 @@ def test_the_module_is_built_only_under_loop_enable_in_slam_mode_and_called_once
 def test_profiles_use_the_new_names_and_loop_closure_is_on_by_default():
     base = _yaml('config/slam.yaml')
     assert base['loop']['enable'] is True and base['loop']['try_interval'] == 1
-    assert base['loop']['source_frames'] == 5 and base['loop']['min_pcm'] == 4
+    assert base['loop']['source_frames'] == 5 and base['loop']['pcm_window'] == 20
+    assert 'min_pcm' not in base['loop']   # derived from the window and the confidence
     assert 'nssm' not in base and 'pcm_queue_size' not in base and 'min_pcm' not in base
     for rel in ('config/real_bag_overrides.yaml', 'config/v2_7_scenario_overrides.yaml',
                 'config/sim_eval_fusion.yaml'):

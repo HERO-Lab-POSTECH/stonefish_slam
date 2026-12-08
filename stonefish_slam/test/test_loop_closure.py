@@ -4,6 +4,7 @@ Expected values are mathematical: Monte-Carlo spreads for the covariance algebra
 closed-form footprint bands, a synthetic two-lane pose graph for PCM.
 """
 import importlib.util
+import math
 import re
 import sys
 from pathlib import Path
@@ -184,6 +185,22 @@ def test_pcm_window_can_hold_min_pcm_independent_loops(lc):
     assert lc.LoopClosure(fg, loc, sonar, min_pcm=4, pcm_window=10, source_frames=5).queue.maxlen == 20
     assert lc.LoopClosure(fg, loc, sonar, min_pcm=4, pcm_window=50, source_frames=5).queue.maxlen == 50
     assert lc.LoopClosure(fg, loc, sonar, min_pcm=3, pcm_window=10, source_frames=1).queue.maxlen == 10
+
+
+def test_pcm_minimum_is_derived_from_the_window_and_the_confidence(lc):
+    # smallest k with C(W, k) alpha^k <= alpha, alpha = 1 - confidence
+    f = lc.pcm_min_independent
+    assert f(20, 0.99) == 3 and f(10, 0.99) == 2 and f(100, 0.99) == 5
+    assert f(20, 0.95) == 4 and f(20, 0.999) == 2 and f(1, 0.99) == 1
+    for W, c in [(20, 0.99), (35, 0.9), (60, 0.999)]:
+        a, k = 1 - c, f(W, c)
+        assert math.comb(W, k) * a ** k <= a < math.comb(W, k - 1) * a ** (k - 1)
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=30.0)
+    fg, loc = SimpleNamespace(keyframes=[]), SimpleNamespace(point_resolution=0.5)
+    assert lc.LoopClosure(fg, loc, sonar).min_pcm == 3                      # the node's defaults
+    assert lc.LoopClosure(fg, loc, sonar, min_pcm=2).min_pcm == 2           # an offline override
+    assert lc.LoopClosure(fg, loc, sonar, confidence=0.95).min_pcm == 4
 
 
 def test_pcm_needs_min_pcm_candidates(lc, load_localization):

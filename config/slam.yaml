@@ -175,12 +175,12 @@
       enable: true
       source_frames: 5       # keyframes aggregated into each side of a registration
       try_interval: 1        # attempt every N keyframes; every keyframe is observed for eligibility
-      min_pcm: 4             # min loops in the PCM clique that share no sensor data (finding/048)
       confidence: 0.99       # one level for the null test, verification and PCM (chi2, 3 dof);
                              # 0.99 = the PCM operating point (Mangelson et al., ICRA 2018).
                              # The FFT seed gate (fft_localization) uses the same level.
-      pcm_window: 10         # verified candidates kept for PCM; the window used is max(this, min_pcm x
-                             # source_frames) = 20 by default, so 10 has no effect unless raised
+      pcm_window: 20         # verified candidates kept for PCM. The minimum clique size of loops sharing no
+                             # sensor data is derived from it: smallest k with C(window, k) (1-confidence)^k
+                             # <= 1-confidence (3 here). The window used is max(this, k x source_frames)
       null_per_attempt: 5    # null draws added per attempt once the pool holds 1/(1-confidence)-1
                              # distinct values — compute bound
       covariance_scale: 0.041  # loop measurement covariance = this x the overlap's inverse Laplace

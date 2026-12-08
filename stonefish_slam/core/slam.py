@@ -181,9 +181,8 @@ class SLAMNode(Node):
         self.declare_parameter('loop.enable', True)
         self.declare_parameter('loop.source_frames', 5)
         self.declare_parameter('loop.try_interval', 1)
-        self.declare_parameter('loop.min_pcm', 4)
         self.declare_parameter('loop.confidence', 0.99)
-        self.declare_parameter('loop.pcm_window', 10)
+        self.declare_parameter('loop.pcm_window', 20)
         self.declare_parameter('loop.null_per_attempt', 5)
         self.declare_parameter('loop.covariance_scale', 0.041)
         self.declare_parameter('loop.dump_path', '')  # '' = off; LoopClosure.dump
@@ -492,7 +491,6 @@ class SLAMNode(Node):
                        'range_min': self.get_parameter('sonar.range_min').value,
                        'range_max': self.get_parameter('sonar.range_max').value},
                 confidence=self.get_parameter('loop.confidence').value,
-                min_pcm=self.get_parameter('loop.min_pcm').value,
                 pcm_window=self.get_parameter('loop.pcm_window').value,
                 source_frames=self.get_parameter('loop.source_frames').value,
                 null_per_attempt=self.get_parameter('loop.null_per_attempt').value,

@@ -8,7 +8,7 @@ dropped frames) does not enter an on/off comparison — at a fraction of a bag r
 
 usage:
   loop_closure_offline.py DUMP OUT.npz [--method off|probabilistic] [--try-interval N]
-      [--confidence 0.99] [--min-pcm 4] [--pcm-window 10] [--source-frames 5] [--null-per-attempt 5]
+      [--confidence 0.99] [--min-pcm K] [--pcm-window 20] [--source-frames 5] [--null-per-attempt 5]
       [--icp-config FILE] [--sonar TILT_DEG,VFOV_DEG,HFOV_DEG,RMIN,RMAX] [--prior|--odom|--icp sigmas]
       [--base dump|odometry] [--nav-bias MODE:K --nav-dr TRAJ.npz] [--cov-scale S] [--log OUT.log]
       [--calibrate CAL.json]
@@ -91,8 +91,8 @@ def main():
     ap.add_argument('--method', default='probabilistic', choices=['off', 'probabilistic'])
     ap.add_argument('--try-interval', type=int, default=1)
     ap.add_argument('--confidence', type=float, default=0.99)
-    ap.add_argument('--min-pcm', type=int, default=4)
-    ap.add_argument('--pcm-window', type=int, default=10)
+    ap.add_argument('--min-pcm', type=int, default=None, help='override; default = derived from the window and confidence')
+    ap.add_argument('--pcm-window', type=int, default=20)
     ap.add_argument('--source-frames', type=int, default=5)   # the node's loop.source_frames
     ap.add_argument('--null-per-attempt', type=int, default=5)
     ap.add_argument('--cov-scale', type=float, default=0.041)   # the node's loop.covariance_scale
