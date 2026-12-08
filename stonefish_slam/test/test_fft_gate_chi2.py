@@ -5,13 +5,25 @@ Expected values are closed forms (Mahalanobis distance of diagonal covariances, 
 quantiles), not outputs of the code under test.
 """
 import ast
+import importlib.util
 import pathlib
+import sys
 
 import numpy as np
 import pytest
 from scipy.stats import chi2
 
-from stonefish_slam.core.nav_covariance import agreement_d2
+
+def _by_path(rel, name):
+    """A pure core module by file path, as conftest's load_module does: stonefish_slam.core's __init__
+    imports rclpy (mapping_2d), which the CI runner does not have."""
+    spec = importlib.util.spec_from_file_location(name, str(pathlib.Path(__file__).resolve().parents[2] / rel))
+    mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+agreement_d2 = _by_path('stonefish_slam/core/nav_covariance.py', 'nav_covariance_under_test').agreement_d2
 
 PKG = pathlib.Path(__file__).resolve().parents[1]
 CFG = PKG.parent / 'config'

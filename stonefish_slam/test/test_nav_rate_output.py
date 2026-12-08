@@ -12,18 +12,30 @@
    main() spins one thread per callback group.
 """
 import ast
+import importlib.util
 import math
 import sys
 import threading
 import time
 import types
-from stonefish_slam.core.lignav import NavInbox
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 gtsam = pytest.importorskip("gtsam")
+
+
+def _by_path(rel, name):
+    """A pure core module by file path, as conftest's load_module does: stonefish_slam.core's __init__
+    imports rclpy (mapping_2d), which the CI runner does not have."""
+    spec = importlib.util.spec_from_file_location(name, str(Path(__file__).resolve().parents[2] / rel))
+    mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+NavInbox = _by_path('stonefish_slam/core/lignav.py', 'lignav_under_test').NavInbox
 
 PKG = Path(__file__).resolve().parents[1]
 

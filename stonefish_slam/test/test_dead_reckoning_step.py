@@ -6,13 +6,26 @@ on a circle (constant yaw rate w, constant body velocity) each step's direction 
 exceeds the chord by (w dt)^2 / 24 of a step; the step-start heading it replaces is first order.
 """
 import ast
+import importlib.util
 import math
 import pathlib
+import sys
 
 import numpy as np
 import pytest
 
-from stonefish_slam.core.nav_covariance import rot2, step_displacement
+
+def _by_path(rel, name):
+    """A pure core module by file path, as conftest's load_module does: stonefish_slam.core's __init__
+    imports rclpy (mapping_2d), which the CI runner does not have."""
+    spec = importlib.util.spec_from_file_location(name, str(pathlib.Path(__file__).resolve().parents[2] / rel))
+    mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_nc = _by_path('stonefish_slam/core/nav_covariance.py', 'nav_covariance_under_test')
+rot2, step_displacement = _nc.rot2, _nc.step_displacement
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / 'core' / 'dead_reckoning.py'
 V = 0.4      # m/s, about the eval recordings' speed
