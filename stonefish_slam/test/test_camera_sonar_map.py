@@ -197,54 +197,25 @@ def test_sonar_frames_carve_down_to_the_floor(mods):
 
 # ----------------------------------------------------------------------------- signed-distance map
 
-D_SEARCH = 16.0          # SGBM search width of the synthetic camera (px)
-
-
-def _down_camera(rng, position, plane_z, sigma, eps=0.05, f=60.0, size=(48, 40), baseline=0.12):
-    """A synthetic stereo frame (`StereoDepth.measure` layout) of the plane z = plane_z (NED), seen by a
-    camera at `position` looking straight down (camera axes = world axes). `sigma` is the range deviation
-    at the plane; the noise is drawn on the disparity, as SGBM's is. Returns (T, measurement, sigma_d)."""
+def _down_camera(rng, position, plane_z, sigma, eps=0.05, f=60.0, size=(48, 40)):
+    """A synthetic stereo frame (`StereoDepth.measure` layout) of the plane z = plane_z (NED),
+    seen by a camera at `position` looking straight down (camera axes = world axes)."""
     w, h = size
     u, v = (a.ravel() for a in np.meshgrid(np.arange(w), np.arange(h)))
     d = np.stack([(u - w / 2) / f, (v - h / 2) / f, np.ones(len(u))], axis=1)
     d /= np.linalg.norm(d, axis=1)[:, None]
     T = np.eye(4)
     T[:3, 3] = position
-    depth = plane_z - position[2]
-    sigma_d = sigma * f * baseline / depth ** 2                  # sigma_Z = Z^2 sigma_d / (f B)
-    disparity = f * baseline / depth + rng.normal(scale=sigma_d, size=len(u))
-    z = f * baseline / disparity
-    m = {'directions': d, 'ranges': z / d[:, 2], 'sigmas': z * z * sigma_d / (f * baseline) / d[:, 2],
-         'eps': np.full(len(u), eps), 'pixels': np.stack([u, v], axis=1), 'disparity': disparity,
-         'baseline': baseline, 'rect_rotation': np.eye(3), 'rect_projection': (f, w / 2, h / 2), 'image_size': (w, h)}
-    return T, m, sigma_d
+    r = (plane_z - position[2]) / d[:, 2]
+    m = {'directions': d, 'ranges': r + rng.normal(scale=sigma, size=len(r)), 'sigmas': np.full(len(r), sigma),
+         'eps': np.full(len(r), eps), 'pixels': np.stack([u, v], axis=1), 'rect_rotation': np.eye(3),
+         'rect_projection': (f, w / 2, h / 2), 'image_size': (w, h)}
+    return T, m
 
 
-def _set_depth(m, rows, depth, f=60.0):
-    """Make the rays of the selected pixels measure a surface at camera depth `depth`."""
-    m['disparity'][rows] = f * m['baseline'] / depth
-    m['ranges'][rows] = depth / m['directions'][rows, 2]
-
-
-def _drop(m, keep):
-    """Keep only the selected rays (the others had no disparity)."""
-    out = dict(m)
-    for k in ('directions', 'ranges', 'sigmas', 'eps', 'pixels', 'disparity'):
-        out[k] = m[k][keep]
-    return out
-
-
-def _add_camera_frame(cam, g, T, m, prior, max_range=200.0):
+def _add_camera_frame(cam, g, T, m, max_range=200.0):
     keep = cam.one_ray_per_voxel(T[:3, 3] + m['directions'] * m['ranges'][:, None], m['eps'], g.resolution)
-    return g.add_votes(*cam.signed_distance_votes(g, m, T, max_range, prior, keep))
-
-
-def _flat_prior(cam, height, sigma_d):
-    """The old ray model's prior: first-surface disparity uniform on [0, D], every ray meets a surface."""
-    bins = int(round(D_SEARCH / cam.DisparityPrior.STEP)) + 1
-    d = np.arange(bins) * cam.DisparityPrior.STEP
-    return cam.DisparityPrior(np.full((height, bins), 1.0 / D_SEARCH), np.tile((D_SEARCH - d) / D_SEARCH, (height, 1)),
-                              cam.DisparityPrior.STEP, D_SEARCH, sigma_d)
+    return g.add_votes(*cam.signed_distance_votes(g, m, T, max_range, keep))
 
 
 def _render_floor(sonar, geom, rng, floor, T):
@@ -297,6 +268,28 @@ def test_signed_distance_top_needs_an_observed_outside_voxel_directly_above(mods
     assert occ[1].tolist() == [False, False, False, True]
 
 
+def test_a_block_with_a_rare_disparity_keeps_its_top(mods):
+    """A 2 m block on the floor, its top weakly textured (eps 0.3), seen by 20 frames: the top is mapped in
+    the block's voxel. The per-row disparity prior of 2026-12-08 (c21d2c5), fitted on frames that saw only
+    the floor, read the block's disparity as a mismatch and voted its top free (tracks/map-m1.md 13)."""
+    G, cam = mods["grid"], mods["cam"]
+    plane, top, half = 9.92, 7.85, 1.0                      # top voxel [7.8, 8.1): centre 7.95, 1 sigma behind
+    g = G.SignedDistanceGrid((-6, -6, -1), (6, 6, 13), 0.3)
+    rng = np.random.RandomState(9)
+    for k in range(20):
+        T, m = _down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, 0.1)
+        t = top / m['directions'][:, 2]                       # camera at depth 0
+        x, y = T[0, 3] + m['directions'][:, 0] * t, T[1, 3] + m['directions'][:, 1] * t
+        on = (np.abs(x) < half) & (np.abs(y) < half)
+        m['ranges'][on] = t[on] + rng.normal(scale=0.1, size=on.sum())
+        m['eps'][on] = 0.3
+        _add_camera_frame(cam, g, T, m)
+    xs, ys = g.column_centers()
+    block = (np.abs(xs[:, None]) < half - 0.3) & (np.abs(ys[None, :]) < half - 0.3)
+    assert block.sum() == 16
+    assert np.all(np.isclose(g.top_surface()[block], 7.95))
+
+
 def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_voxel(mods):
     """Range noise sigma 0.5 m over voxels of 0.3 m: the surface must sit in the plane's voxel and
     cover the plane. The log-odds camera model turns a slab around the plane occupied and lifts the
@@ -307,11 +300,9 @@ def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_vo
     g = G.SignedDistanceGrid((-6, -6, -1), (6, 6, 13), 0.3)
     old = G.EvidenceGrid((-6, -6, -1), (6, 6, 13), 0.3, 0.03)
     rng = np.random.RandomState(4)
-    calib = [_down_camera(rng, (0.0, 0.0, 0.0), plane, sigma) for _ in range(10)]
-    prior = cam.DisparityPrior.fit([m for _, m, _ in calib], D_SEARCH, calib[0][2])
     for k in range(100):
-        T, m, _ = _down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, sigma)
-        _add_camera_frame(cam, g, T, m, prior)
+        T, m = _down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, sigma)
+        _add_camera_frame(cam, g, T, m)
         keep = cam.one_ray_per_voxel(T[:3, 3] + m['directions'] * m['ranges'][:, None], m['eps'], 0.3)
         old.add_frame(*cam.ray_evidence(T[:3, 3], m['directions'][keep], m['ranges'][keep], m['sigmas'][keep],
                                         m['eps'][keep], 200.0, old.prior, old.resolution))
@@ -320,54 +311,6 @@ def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_vo
     assert np.isfinite(top).mean() > 0.95                     # coverage kept
     assert np.mean(np.isclose(top, 10.05)) > 0.95             # the top is the plane's voxel
     assert np.nanmedian(old.top_surface()[centre]) <= 10.05 - 0.3   # the log-odds slab: a voxel or more high
-
-
-def test_disparity_prior_counts_every_pixel_of_a_row(mods):
-    """Rows that never match (open water) get no prior mass; rows on the floor peak at its disparity, with
-    the share of their pixels that matched (weighted by 1 - eps) as total mass."""
-    cam = mods["cam"]
-    rng = np.random.RandomState(7)
-    frames = []
-    for _ in range(8):
-        _, m, sigma_d = _down_camera(rng, (0.0, 0.0, 0.0), 9.92, 0.3)
-        frames.append(_drop(m, m['pixels'][:, 1] >= 10))        # rows 0-9: no disparity
-    prior = cam.DisparityPrior.fit(frames, D_SEARCH, sigma_d)
-    d0 = 60.0 * 0.12 / 9.92
-    grid = np.arange(prior.density.shape[1]) * prior.step
-    assert prior.density.shape[0] == 40
-    assert np.all(prior.density[:10] == 0.0) and np.all(prior.tail[:10] == 0.0)
-    peak = grid[np.argmax(prior.density[20])]
-    assert abs(peak - d0) <= 2 * prior.step
-    assert prior.tail_at([20], [0.0])[0] == pytest.approx(0.95, abs=0.02)      # all pixels matched, eps 0.05
-    assert prior.tail_at([20], [d0 + 4 * sigma_d])[0] < 0.01
-
-
-def test_near_match_in_an_open_water_row_makes_no_surface(mods):
-    """A precise, left-right consistent (eps 0.1) match 3 m away, in image rows that in calibration never
-    met a surface, is a mismatch by its implausibility: with the run's own prior it votes free water. With
-    the old flat prior (U on [0, D]: every range equally likely) the same frame leaves a surface in the
-    water — the false surfaces at vehicle depth of 2026-12-08 (A-r2, tracks/map-m1.md 10.9)."""
-    G, cam = mods["grid"], mods["cam"]
-    rng = np.random.RandomState(8)
-    calib = []
-    for _ in range(8):       # sigma 0.5 m at the floor: sigma_d 0.037 px, a 3-sigma band of 0.14 m at 3 m
-        _, m, sigma_d = _down_camera(rng, (0.0, 0.0, 0.0), 9.92, 0.5)
-        calib.append(_drop(m, m['pixels'][:, 1] >= 10))
-    prior = cam.DisparityPrior.fit(calib, D_SEARCH, sigma_d)
-    T, m, _ = _down_camera(rng, (0.0, 0.0, 0.0), 9.92, 0.5)
-    patch = (m['pixels'][:, 1] < 8) & (np.abs(m['pixels'][:, 0] - 24) < 6)
-    m['eps'][patch] = 0.1
-    _set_depth(m, patch, 3.05)                                  # voxel centres at 3.15 lie in its band
-    m = _drop(m, patch | (m['pixels'][:, 1] >= 10))             # the rest of the water rows: no disparity
-    surfaces = {}
-    for name, p in (('empirical', prior), ('flat', _flat_prior(cam, 40, sigma_d))):
-        g = G.SignedDistanceGrid((-6, -6, -1), (6, 6, 13), 0.3)
-        _add_camera_frame(cam, g, T, m, p)
-        z = g.centers(g.occupied())[:, 2]
-        surfaces[name] = (np.sum(z < 5.0), np.sum(np.isclose(z, 10.05)))
-    assert surfaces['flat'][0] > 0                               # the old model's false surface
-    assert surfaces['empirical'][0] == 0                         # gone with the run's prior
-    assert surfaces['empirical'][1] > 50                         # the floor is still there
 
 
 def test_sonar_free_votes_spare_a_voxel_whose_centre_is_inside(mods):
@@ -401,18 +344,13 @@ def test_fused_signed_distance_keeps_the_camera_surface_and_drops_a_false_one(mo
     G, cam, sonar = mods["grid"], mods["cam"], mods["sonar"]
     plane, res = 9.92, 0.3
     rng = np.random.RandomState(6)
-    # calibration frames see the floor and, half the time, a structure 3 m higher: a surface at depth 7 is
-    # plausible to the camera's prior, so only the sonar can tell that this one is in open water
-    calib = [_down_camera(rng, (0.0, 0.0, 0.0), plane if k % 2 else 7.0, 0.1) for k in range(10)]
-    prior = cam.DisparityPrior.fit([m for _, m, _ in calib], D_SEARCH, calib[1][2])
     camera = G.SignedDistanceGrid((-6, -6, -1), (12, 6, 13), res)
     for k in range(20):
-        T, m, _ = _down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, 0.1)
-        _add_camera_frame(cam, camera, T, m, prior)
-    T, m, _ = _down_camera(rng, (8.0, 0.0, 0.0), plane, 0.1)    # one frame alone over x = 8 ...
+        _add_camera_frame(cam, camera, *_down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, 0.1))
+    T, m = _down_camera(rng, (8.0, 0.0, 0.0), plane, 0.1)    # one frame alone over x = 8 ...
     patch = (np.abs(m['pixels'][:, 0] - 24) < 4) & (np.abs(m['pixels'][:, 1] - 20) < 4)
-    _set_depth(m, patch, 7.0)                                   # ... sees a false surface at z = 7
-    _add_camera_frame(cam, camera, T, m, prior)
+    m['ranges'][patch] = 7.0 / m['directions'][patch, 2]     # ... sees a false surface at z = 7
+    _add_camera_frame(cam, camera, T, m)
     geom = sonar.FlsGeometry(60.0, 20.0, 64, 300, 0.5, 30.0, 30.0)
     poses = []
     for x0 in list(np.arange(-20.0, -11.0, 1.0)) + [-5.0, -4.0, -3.0]:

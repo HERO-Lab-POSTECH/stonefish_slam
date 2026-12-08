@@ -19,92 +19,21 @@ no hit/miss constant to tune.
 
 `signed_distance_votes` gives the same ray model to a signed-distance map
 (`evidence_grid.SignedDistanceGrid`): one vote per voxel and frame, read at
-the voxel centre through the pixel it projects to, and the vote is the
-posterior of the first surface under an empirical prior per image row
-(`DisparityPrior`; tracks/map-m1.md 10, 11).
+the voxel centre through the pixel it projects to (tracks/map-m1.md 10).
 """
 import numpy as np
-from scipy.special import logit, ndtr
+from scipy.special import erf, logit, ndtr
 
 # Rays are sampled up to r + TAIL_SIGMAS * sigma. Beyond that P(Z* < a) differs
 # from 1 by less than ndtr(-3) = 0.13 %, i.e. |evidence| < 0.0014: numerically
 # nothing, so the truncation changes no voxel's decision.
 TAIL_SIGMAS = 3.0
 
-
-class DisparityPrior:
-    """Empirical prior of the first-surface disparity d*, one per rectified image row.
-
-    Rows are elevation bands of a camera fixed to the body: a low row meets the
-    near seabed, a top row the far seabed or open water. From calibration
-    frames, every pixel of row v counts in N_v (also those without a
-    disparity) and every matched pixel adds its (1 - eps) at its disparity; the
-    counts are spread by the disparity noise sigma_d (the measurement's own
-    noise, no bandwidth of choice):
-
-        h_v(d) = (1 / N_v) sum_i (1 - eps_i) N(d; d_i, sigma_d^2)
-
-    h_v integrates to the share of row-v rays that meet a surface, so a row that
-    looks into open water has h_v near 0. H_v(d) = P(d* > d) is its upper tail.
-    The same empirical-Bayes idea as the voxel prior p0 (from measured ranges).
-    Disparities sit on SGBM's 1/16 px grid; the spreading stops at TAIL_SIGMAS.
-
-    Attributes:
-        density: (rows, bins) h_v at d = k * step (per px).
-        tail: (rows, bins) H_v at d = k * step.
-        step: grid spacing (px). num_disparities: SGBM search width D (px).
-        sigma_d: disparity noise (px).
-    """
-
-    STEP = 1.0 / 16.0                       # SGBM disparity unit
-
-    def __init__(self, density, tail, step, num_disparities, sigma_d):
-        self.density, self.tail = np.asarray(density, dtype=float), np.asarray(tail, dtype=float)
-        self.step, self.num_disparities, self.sigma_d = float(step), float(num_disparities), float(sigma_d)
-
-    @classmethod
-    def fit(cls, measurements, num_disparities, sigma_d):
-        """Fit from `StereoDepth.measure` outputs of calibration frames (an iterable; same image size)."""
-        bins = int(round(num_disparities / cls.STEP)) + 1
-        mass, frames = None, 0
-        for m in measurements:
-            width, height = m['image_size']
-            if mass is None:
-                mass = np.zeros((height, bins))
-            k = np.clip(np.rint(np.asarray(m['disparity']) / cls.STEP).astype(np.int64), 0, bins - 1)
-            np.add.at(mass, (np.asarray(m['pixels'])[:, 1], k), 1.0 - np.asarray(m['eps'], dtype=float))
-            frames += 1
-        if mass is None:
-            raise ValueError("no calibration frame to fit the disparity prior from")
-        mass /= width * frames                                  # N_v: every pixel of the row
-        half = int(np.ceil(TAIL_SIGMAS * sigma_d / cls.STEP))
-        kernel = np.exp(-0.5 * (np.arange(-half, half + 1) * cls.STEP / sigma_d) ** 2)
-        kernel /= kernel.sum()
-        mass = np.stack([np.convolve(row, kernel, mode='same') for row in mass])
-        upper = np.cumsum(mass[:, ::-1], axis=1)[:, ::-1]       # mass at or above each bin
-        return cls(mass / cls.STEP, upper - 0.5 * mass, cls.STEP, num_disparities, sigma_d)
-
-    def _lookup(self, table, rows, d):
-        pos = np.clip(np.asarray(d, dtype=float) / self.step, 0.0, table.shape[1] - 1.0)
-        k = np.minimum(np.floor(pos).astype(np.int64), table.shape[1] - 2)
-        a = pos - k
-        rows = np.clip(np.asarray(rows, dtype=np.int64), 0, table.shape[0] - 1)
-        return (1.0 - a) * table[rows, k] + a * table[rows, k + 1]
-
-    def density_at(self, rows, d):
-        return self._lookup(self.density, rows, d)
-
-    def tail_at(self, rows, d):
-        return self._lookup(self.tail, rows, d)
-
-    def save(self, path):
-        np.savez_compressed(path, density=self.density, tail=self.tail, step=self.step,
-                            num_disparities=self.num_disparities, sigma_d=self.sigma_d)
-
-    @classmethod
-    def load(cls, path):
-        z = np.load(path)
-        return cls(z['density'], z['tail'], float(z['step']), float(z['num_disparities']), float(z['sigma_d']))
+# Signed-distance votes lighter than this are not cast: 1e-3 of a sure vote, the
+# same numerical pruning as the sonar's `negligible` pixels. A vote that light is
+# an observation that is almost surely invalid, and alone it would still mark
+# its voxel as observed.
+NEGLIGIBLE_WEIGHT = 1e-3
 
 
 def first_surface_cdf(x, r, sigma, eps, max_range):
@@ -172,39 +101,32 @@ def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, res
     return points, logit(p) - logit(prior)
 
 
-def signed_distance_votes(grid, measurement, T_world_cam, max_range, prior, keep=None, limits=None):
-    """One signed vote per voxel from one stereo frame: the projective TSDF of KinectFusion, voted as a posterior.
+def signed_distance_votes(grid, measurement, T_world_cam, max_range, keep=None, limits=None):
+    """One signed vote per voxel from one stereo frame: the projective TSDF of KinectFusion.
 
     Voxels visited: those the rays in `keep` pass on the way to r + TAIL_SIGMAS * sigma.
-    Each voxel centre c is projected into the rectified left image; the pixel j
-    it lands on (row v, nearest, not interpolated, as in KinectFusion) gives the
-    measured disparity d_j and mismatch probability eps_j. The centre's own
-    disparity is d_c = f B / z_c. Generative model of the pixel: the first
-    surface has disparity d* ~ prior h_v (`DisparityPrior`); a right match
-    measures d_j ~ N(d*, sigma_d^2), a mismatch d_j ~ U(0, D). Then
+    Each voxel centre c is projected into the rectified left image, and the
+    pixel it lands on (nearest, not interpolated, as in KinectFusion) gives the
+    measured range r, its deviation sigma and mismatch probability eps. With
+    eta = r - |c - o|, the centre's distance in front of the measured surface:
 
-        eps'  = eps (1/D) / [(1 - eps) h_v(d_j) + eps (1/D)]      mismatch, given d_j's plausibility
-        P     = (1 - eps') Phi((d_j - d_c) / sigma_d) + eps' H_v(d_c)
-        F     = 1 - 2 P,  w = 1
+        eta < -TAIL_SIGMAS * sigma   no vote: so far behind the measured surface the
+                                     ray says nothing (KinectFusion's null region;
+                                     TAIL_SIGMAS sigma bounds the range error to 99.73 %)
+        otherwise                    F = erf(eta / (sqrt(2) sigma)) = 1 - 2 P(Z* < |c - o|),
+                                     w = 1 - eps
 
-    P is the posterior that c lies behind the first surface: a right match
-    places the surface around d_j (the likelihood; the row prior is not applied
-    there, so rare structures keep the disparity they were measured at); a
-    mismatch carries no information, so its share falls back to the prior. A
-    near match in a row that looks into open water is implausible (h_v ~ 0),
-    eps' -> 1, and the vote becomes the row's prior: free water. With a flat
-    prior on [0, R] this is the old Gaussian-plus-U(0, R) ray model.
-
-    d_c < d_j - TAIL_SIGMAS sigma_d: no vote — so far behind the measured surface
-    the ray says nothing (KinectFusion's null region; 99.73 % of the Gaussian).
+    F is KinectFusion's truncated distance Psi with the straight ramp replaced by
+    the range likelihood itself, so the ramp width is sigma, not a set value. A
+    mismatch says nothing about this voxel, so it does not vote: its share eps
+    leaves the weight. Votes lighter than NEGLIGIBLE_WEIGHT are not cast.
 
     Args:
         grid: SignedDistanceGrid (geometry only is read).
-        measurement: `StereoDepth.measure` output of the frame (rays, rectified
-            pixels and disparities, baseline, rectifying rotation and projection).
+        measurement: `StereoDepth.measure` output of the frame (camera frame rays,
+            rectified pixels, rectifying rotation and projection, image size).
         T_world_cam: 4x4 pose of the left camera.
         max_range: R of the outlier model (m); rays are not followed beyond it.
-        prior: DisparityPrior of the run (its sigma_d and D are the stereo model's).
         keep: indices of the rays that enumerate voxels (default all).
         limits: optional distance at which each kept ray leaves the grid.
 
@@ -212,7 +134,7 @@ def signed_distance_votes(grid, measurement, T_world_cam, max_range, prior, keep
         (flat voxel indices, F, w) for `SignedDistanceGrid.add_votes`.
     """
     m = measurement
-    ranges, sigmas, eps, disparity = (np.asarray(m[k], dtype=float) for k in ('ranges', 'sigmas', 'eps', 'disparity'))
+    ranges, sigmas, eps = (np.asarray(m[k], dtype=float) for k in ('ranges', 'sigmas', 'eps'))
     R, o = np.asarray(T_world_cam, dtype=float)[:3, :3], np.asarray(T_world_cam, dtype=float)[:3, 3]
     idx = np.arange(len(ranges)) if keep is None else np.asarray(keep, dtype=np.int64)
     lengths = np.minimum(ranges[idx] + TAIL_SIGMAS * sigmas[idx], max_range)
@@ -236,12 +158,9 @@ def signed_distance_votes(grid, measurement, T_world_cam, max_range, prior, keep
     ray[seen] = table[v[seen].astype(np.int64), u[seen].astype(np.int64)]
     has = ray >= 0
     j = ray[has]
-    d_c = f * float(m['baseline']) / z[has]
-    sigma_d = prior.sigma_d
-    vote = d_c >= disparity[j] - TAIL_SIGMAS * sigma_d
-    j, d_c = j[vote], d_c[vote]
-    row = pix[j, 1]
-    uniform = eps[j] / prior.num_disparities
-    eps_post = uniform / ((1.0 - eps[j]) * prior.density_at(row, disparity[j]) + uniform)
-    p = (1.0 - eps_post) * ndtr((disparity[j] - d_c) / sigma_d) + eps_post * prior.tail_at(row, d_c)
-    return flat[has][vote], 1.0 - 2.0 * p, np.ones(len(j))
+    eta = ranges[j] - np.linalg.norm(centre[has], axis=1)
+    vote = eta >= -TAIL_SIGMAS * sigmas[j]
+    j, eta = j[vote], eta[vote]
+    weight = 1.0 - eps[j]
+    cast = weight >= NEGLIGIBLE_WEIGHT
+    return (flat[has][vote][cast], erf(eta[cast] / (np.sqrt(2.0) * sigmas[j][cast])), weight[cast])

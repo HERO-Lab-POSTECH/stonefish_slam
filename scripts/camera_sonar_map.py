@@ -307,20 +307,8 @@ def build(args):
                 else SignedDistanceGrid(lower, upper, res))
 
     camera, sonar = grid('camera'), grid('sonar')
-    # Signed-distance channels (tracks/map-m1.md 10, 11): camera votes both ways under the run's own
-    # first-surface prior per image row, sonar votes free space.
+    # Signed-distance channels (tracks/map-m1.md 10): camera votes both ways, sonar votes free space.
     sdf = {name: sdf_grid(name) for name in ('camera_sdf', 'sonar_sdf') if name in args.channels}
-    prior_path = os.path.join(args.out, 'disparity_prior.npz')
-    disparity_prior = None
-    if 'camera_sdf' in sdf:
-        if k_chunk > 0:
-            disparity_prior = camera_ism.DisparityPrior.load(prior_path)
-        else:       # the calibration frames of calibrate_models, measured with the fitted noise model
-            calib_cam = [i for i in cam_idx[::max(1, len(cam_idx) // args.calibration_frames)] if i + 1 < len(left_t)]
-            measured = (stereo.measure(cv2.imread(left_files[i]), cv2.imread(right_of(i)[1]),
-                                       motion(left_t[i], right_of(i)[0])) for i in calib_cam)
-            disparity_prior = camera_ism.DisparityPrior.fit(measured, stereo.num_disparities, stereo.sigma_d)
-            disparity_prior.save(prior_path)
     deployed = None
     if 'deployed' in args.channels:
         if n_chunks > 1:
@@ -356,7 +344,7 @@ def build(args):
                     seq['fused_seq'].add_frame(pts, ev)
             if 'camera_sdf' in sdf:
                 sdf['camera_sdf'].add_votes(*camera_ism.signed_distance_votes(
-                    sdf['camera_sdf'], m, T_wc, stereo.max_range(), disparity_prior, keep, limits))
+                    sdf['camera_sdf'], m, T_wc, stereo.max_range(), keep, limits))
         else:
             image = cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE)
             T_wb = poses.at(fls_t[i])
