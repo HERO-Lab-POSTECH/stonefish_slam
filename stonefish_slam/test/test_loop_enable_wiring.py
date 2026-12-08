@@ -84,3 +84,35 @@ def test_profiles_use_the_new_names_and_loop_closure_is_on_by_default():
     assert _yaml('config/v2_7_scenario_overrides.yaml')['loop.enable'] is False
     launch = (ROOT.parent / 'launch/slam.launch.py').read_text(encoding='utf-8')
     assert "'nssm.enable'" not in launch and launch.count("'loop.enable': False") == 2
+
+
+def test_the_camera_source_comes_with_the_loop_module_and_is_fed_before_each_attempt():
+    """The camera is the loop module's second source (core/camera_loop_input.py): built only where the
+    loop module is (and the dead reckoning gives the image attitude), handed to it, fed each keyframe's
+    image right before on_keyframe — no switch of its own."""
+    tree = _tree('core/slam.py')
+    ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+           and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == 'CameraLoopInput'
+                   for b in n.body for c in ast.walk(b))]
+    assert len(ifs) == 1
+    test = ast.dump(ifs[0].test)
+    assert "attr='loop_closure'" in test and "'odometry'" in test
+    body = ast.dump(ifs[0])
+    assert "attr='camera'" in body and "attr='recognition'" in body
+    feeds = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == 'keyframe' and 'camera_loop' in ast.dump(n.func.value)]
+    assert len(feeds) == 1
+    src = (ROOT / 'core/slam.py').read_text(encoding='utf-8')
+    assert src.index('self.camera_loop.keyframe(') < src.index('self.loop_closure.on_keyframe(')
+    assert 'camera.enable' not in src and 'loop.camera.enable' not in src
+    declared = {n.args[0].value for n in ast.walk(_tree('core/camera_loop_input.py'))   # d = node.declare_parameter
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'd'
+                and n.args and isinstance(n.args[0], ast.Constant)}
+    cam = _yaml('config/slam.yaml')['loop']['camera']
+    for k in cam:
+        assert f'loop.camera.{k}' in declared, k
+    assert cam['alpha'] == 0.001 and cam['top_k'] == 5 and cam['vocabulary'] == ''
+    assert cam['ground_sigma'] > 0 and cam['covariance_scale'] > 0
+    import numpy as np
+    voc = np.load(ROOT.parent / 'config/camera_vocabulary.npz')
+    assert voc['words'].shape == (1024, 32) and voc['words'].dtype == np.uint8 and voc['idf'].shape == (1024,)

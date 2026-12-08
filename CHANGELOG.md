@@ -77,6 +77,44 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **카메라를 루프 모듈의 둘째 원천으로 (12-08, 운영자 「카메라도 중요함」)**. 평평한 바닥에서 소나가 점을 다시 보지
+  못해 닫지 못하는 재방문을 카메라가 바닥 무늬로 닫는다(`core/camera_place_recognition.py`, ROS 연결
+  `core/camera_loop_input.py`). 따로 켜는 스위치는 없다 — 루프 모듈이 만들어지고(`loop.enable`, slam 모드) 항법이
+  `odom_type: odometry` 이면 함께 만들어지며, 영상이 오지 않으면 아무것도 하지 않는다(소나만으로 돈다).
+  - 키프레임마다: 왼쪽 영상의 ORB 낱말 가방(낱말장 `config/camera_vocabulary.npz` — eval-a-r1 + eval-b-r1 영상으로 학습,
+    `scripts/train_camera_vocabulary.py`) → 카메라 자국을 차량이 떠난 키프레임 중 점수 상위 `loop.camera.top_k`(5) →
+    조감도(DVL 고도의 수평 바닥에 추측항법 자세의 롤 · 피치로 펼친 왼쪽 영상) ORB 점의 2-D 강체 RANSAC → 인라이어 수를
+    경험 귀무(그래프 사전에서 카메라 자국 기대 겹침이 0 인 키프레임과의 같은 정합, 쌍마다 한 번)에 견줘
+    p ≤ `loop.camera.alpha`(0.001) → 소나와 같은 χ² 관문 · PCM 창 · 삽입(`add_icp_factor`, robust). 풀이 최소
+    (1/α − 1 = 999)에 닿기 전 후보는 소나처럼 PCM 밖에서 기다렸다가 다시 검정한다. PCM 독립 세기에서 카메라 루프와
+    소나 루프는 자료를 공유하지 않는다.
+  - 공분산 = `loop.camera.covariance_scale` × σ_g² × (JᵀJ/n)⁻¹(인라이어 배치가 모양, 개수로는 정보가 늘지 않음).
+    σ_g(`loop.camera.ground_sigma`, 관문 √χ²₂ × σ_g)와 배율은 정답 없이 eval-a-r1 · a-r2 · b-r1 에서 맞췄다
+    (`scripts/loop_closure_offline.py --camera-calibrate`: 연속 키프레임 · 항법 상대 자세 · 가우스 + 균등 EM, 이어서
+    연속 정합의 항법만 예측 대비 NIS 중앙 = χ²₃ 중앙): σ_g 0.503 m(녹화별 0.450 · 0.488 · 0.680, 잔차 수 × 짝 비율
+    가중), 배율 0.353(묶은 σ_g 에서 녹화별 0.30 · 0.41 · 0.82, 188 짝).
+  - 판정(오프라인, 떼어 둔 잔디깎기 r1 · r2, 규격 편향 deviation 실현 0, 소나만 대 소나 + 카메라, 통합 판 db85d37 위):
+    매끈 평균 위치 오차 r1 0.216 → 0.117 m · r2 0.242 → 0.239 m, 끝 오차 0.580 → 0.292 · 0.553 → 0.430 m(편향 DR
+    0.235 / 0.727 · 0.315 / 0.768 m), 인과 평균 −0.008 · +0.002 m. 넣은 루프 11 → 40(카메라 26) · 11 → 29(카메라 17).
+    명백히 틀린 루프(정답 대비 > 1 m) 0, 라벨 모호 1(r1 키 9 → 1, 0.996 m · 8.4°, GT 시각 ±0.1 s 에서 0.53 m · 0.06°).
+    1 m 또는 5° 로 미리 정한 더 엄격한 규칙은 이 하나 때문에 통과하지 못했고, lead 가 소나 모듈과 같은 채택 기준
+    (명백 틀림 0, 모호는 따로)으로 채택했다. 카메라 루프 오차 중앙 0.40 m(소나 0.09 m). 소나만 판은 통합 판과 `[LOOP]`
+    줄이 같다(krit tracks/camera-loop.md §3.2).
+  - 바뀐 것: 루프 모듈의 옛 `camera(i, j)` · `camera_band(k)` 호출 고리(노드에 연결된 적 없음, 스테레오
+    `loop_measurement` 용 — 실제 재방문에서 1–3.5 m 틀린 자세를 내 쓰지 않기로 한 것)를 이 원천 객체(`camera=`)로
+    바꿈. 오프라인 도구의 `--camera-table` · `--camera-footprint` · `--camera-log-pairs` → `--camera` · `--camera-*` ·
+    `--camera-calibrate`. 새 도구 `scripts/camera_keyframes_offline.py`(덤프 키프레임마다 카메라 입력) ·
+    `scripts/camera_bag.py`. 계수 `cam_null_warmup` · `cam_no_structure` · `cam_input_*`(`[INSTR] loop`), 키프레임마다
+    `[LOOPCAM] key=… stage=time` 한 줄.
+  - 알려진 한계: 키프레임 콜백 안에서 동기로 돈다 — 키프레임당 카메라 시도 중앙 0.6 s, 귀무 준비 중(첫 약 50
+    키프레임) 최대 3 s(오프라인 1 코어, 서버 부하 40–50, 키프레임 간격 약 2.1 s). 작업 스레드로 옮기는 것은 다음 일.
+    σ_g 가 장면마다 다르다(A/B 0.45–0.68 m, 잔디깎기 0.34–0.40 m). 같은 방향 재방문만 닫는다(교차 · 반대 방향은 조감도
+    정합이 못 맞춘다). 영상 시각 어긋남(`camera_vo.time_offset`)은 쓰지 않는다(약 1–2 cm). 키프레임 항목을 모두
+    기억한다(키프레임당 약 85 kB).
+  - 시험: `test_camera_place_recognition.py` 8(그린 바닥 영상으로 조감도 정합 · D 옮김 · 검색, 귀무 산술 · 뽑기, 공분산
+    몬테카를로, EM · 배율 맞춤, 낱말장), `test_loop_closure.py` 의 카메라 시험 둘을 새 원천으로 바꿈,
+    `test_loop_enable_wiring.py` 하나(만들어지는 자리 · 키프레임 공급 순서 · 파라미터 · 낱말장 파일). 전체 492 통과 · 4 건너뜀(light).
+
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
   DVL 메시지만 `velocity_covariance=[-1]*9` · `velocity=99` 로 다시 직렬화(`dvl_outage_relay.py` 와 같은 뜻). 끊김 시작을 미리 정한
