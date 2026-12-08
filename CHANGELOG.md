@@ -239,7 +239,8 @@ All notable changes to this project will be documented in this file.
   `set_parameters` 기하와 콜백 자르기까지).
 - **노드가 실시간보다 느리다.** KEEP_ALL 이면 항법을 잃지는 않지만, 노드가 실시간보다 느린 동안은 DDS
   읽기 큐와 대기 소나 프레임이 늘어난다(코드로 막지 못한다). v2.7 120 s 재생 끝에 소나 307 프레임이
-  대기 중이었다. 고칠 길은 항법 · 소나 구독을 처리와 분리하는 다중 스레드 실행기(콜백 그룹)다.
+  대기 중이었다. 출력(`/slam/odom` · `/slam/pose`)은 다중 스레드 실행기의 별도 콜백 그룹으로 처리에서
+  떼었다(Changed 「SLAM 자세 출력을 항법 속도로」). 처리 자체(소나 프레임 · 키프레임)는 아직 실시간보다 느리다.
 - **`PoseBuffer` 시각 되감김의 한계.** 30 s 버퍼 안에서 되감긴 시각은 비워지지 않고 순서 어긋남으로
   무시된다. 비운 뒤에도 `SonarNavPairer._pending` 에 남은 옛 소나 프레임이 앞을 막을 수 있다. 노드를 매번
   새로 띄우는 `run_v2_7_scenario.sh` 에서는 닿지 않는다.
@@ -259,6 +260,19 @@ All notable changes to this project will be documented in this file.
   같은 원인으로 추정하나 확인하지 않았다.
 
 ### Changed
+
+- **SLAM 자세 출력을 항법 속도로 (동작 변경)** (`feat/slam-nav-rate-output`, 12-08). `/stonefish_slam/slam/odom` ·
+  `/slam/pose` 를 소나 처리 흐름이 아니라 항법 표본마다 낸다. 자세 = 최신 최적화 키프레임 자세 ⊕ (그 키프레임
+  시각의 항법 ⊖ 지금 항법)(SE(2), REP-105 의 map→odom 보정과 같은 꼴), 높이 · roll · pitch 는 항법 표본의 것 —
+  옛 출력이 키프레임 아닌 소나 프레임에 계산하던 식 그대로다(`core/nav_rate_output.py`). 보정은 처리가 끝난
+  프레임마다(최적화가 키프레임을 옮기면) 바뀐다. stamp 는 항법 표본의 것(전에는 소나 프레임), 공분산은 전과 같이
+  최신 키프레임의 것. 항법 토픽을 두 번째로 읽는 구독(KEEP_ALL)이 자기 콜백 그룹에 있고 `main()` 은 두 스레드
+  `MultiThreadedExecutor` 로 돈다. 소나–항법 짝과 키프레임 처리(피처 · FFT · ICP · 그래프 · 루프 · 카메라)는
+  기본 콜백 그룹에서 그대로 돈다 — 두 그룹이 나누는 것은 잠금 하나로 지키는 기준(키프레임 자세 · 그 항법 자세 ·
+  공분산)과 한 번 정해지면 안 바뀌는 LIGnav 기준 T0 뿐이다. 옛 출력 경로는 남기지 않았다(스위치 없음).
+  까닭: 출력이 키프레임을 처리하는 동안 멈췄다 — 평가 녹화 B 라이브 재생에서 최대 3.5 s 끊긴 뒤 최대 2.1 m
+  건너뛰었고, 6 분에 0.3 m 넘는 건너뜀이 107 번이었다(운영자가 영상에서 본 「갑자기 확확 꺾이는」 곳).
+  시험 `test_nav_rate_output.py`(옛 출력과 비트 같음 · 경쟁 읽기 · 배선 AST · 콜백).
 
 - **FFT 시드 게이트를 χ² 검정으로 (동작 변경)** (`fix/fft-gate-chi2`, 카메라 가 갈래, 12-08). FFT 위치를
   추측항법 증분과 고정 거리(`fft_localization.max_position_error` 0.25 m, real bag 1.0 m)로 견주던 것을

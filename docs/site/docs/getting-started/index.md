@@ -39,8 +39,8 @@ flowchart LR
 
 | 토픽 | 메시지 타입 | 발행 시점 |
 |---|---|---|
-| `/stonefish_slam/slam/pose` | `PoseWithCovarianceStamped` | keyframe마다 |
-| `/slam/odom` | `Odometry` | 매 frame |
+| `/stonefish_slam/slam/pose` | `PoseWithCovarianceStamped` | 항법 표본마다 |
+| `/slam/odom` | `Odometry` | 항법 표본마다 |
 | `/slam/traj` | `PointCloud2` | 궤적 |
 | `/mapping/map_2d_image` | `Image` | 2D 점유 그리드 |
 | `/mapping/map_3d_octomap` | `Octomap` | 3D OctoMap |

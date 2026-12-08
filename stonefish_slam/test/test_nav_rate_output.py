@@ -1,0 +1,267 @@
+"""SLAM output at the navigation rate (core/nav_rate_output.py, wiring in core/slam.py).
+
+1. The composition is the old per-frame output: at any navigation pose it equals, bit for
+   bit, what `Keyframe.update` gave a sonar frame that was not a keyframe. The output
+   changes in when and how often it is published, not in what it computes.
+2. The shared reference is read whole: a reader racing the writer gets the pose and the
+   covariance of one keyframe, never a mix of two.
+3. Wiring (AST — slam.py imports rclpy at module top): a second reader of the navigation
+   topic, in a callback group of its own, is the only publisher of /slam/pose and
+   /slam/odom; it reads no estimation state; the keyframe path moves the reference;
+   main() spins one thread per callback group.
+"""
+import ast
+import math
+import sys
+import threading
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+gtsam = pytest.importorskip("gtsam")
+
+PKG = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def mods(load_factor_graph, load_module):
+    """(nav_rate_output, core.types) — conversions/types loaded with the ROS stubs."""
+    kt = sys.modules["stonefish_slam.core.types"]
+    nro = load_module("stonefish_slam/core/nav_rate_output.py", "stonefish_slam.core.nav_rate_output")
+    return nro, kt
+
+
+def _pose3(rng):
+    roll, pitch = rng.uniform(-0.2, 0.2, 2)
+    yaw = rng.uniform(-math.pi, math.pi)
+    return gtsam.Pose3(gtsam.Rot3.Ypr(yaw, pitch, roll), gtsam.Point3(*rng.normal(scale=20.0, size=3)))
+
+
+def _xyz_rpy(p):
+    r = p.rotation()
+    return np.array([p.x(), p.y(), p.z(), r.roll(), r.pitch(), r.yaw()])
+
+
+def test_composition_is_the_old_non_keyframe_output_bit_for_bit(mods):
+    nro, kt = mods
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        kf = kt.Keyframe(True, None, _pose3(rng))
+        kf.update(gtsam.Pose2(*rng.normal(scale=5.0, size=3)))      # optimized != navigation
+        nav3 = _pose3(rng)
+        frame = kt.Keyframe(False, None, nav3)
+        # slam.py before this change, for every frame after the first keyframe:
+        frame.update(kf.pose.compose(kf.dr_pose.between(frame.dr_pose)))
+        got = nro.compose_output_pose(kf.pose, kf.dr_pose, nav3)
+        assert np.array_equal(got.matrix(), frame.pose3.matrix())
+
+
+def test_without_a_correction_the_output_is_the_navigation(mods):
+    nro, _ = mods
+    rng = np.random.default_rng(1)
+    for _ in range(50):
+        kf_nav = gtsam.Pose2(*rng.normal(scale=5.0, size=3))
+        nav3 = _pose3(rng)
+        got = nro.compose_output_pose(kf_nav, kf_nav, nav3)
+        assert np.allclose(_xyz_rpy(got), _xyz_rpy(nav3), atol=1e-9)
+
+
+def test_at_the_keyframe_stamp_the_output_is_the_optimized_keyframe(mods):
+    nro, kt = mods
+    rng = np.random.default_rng(2)
+    for _ in range(50):
+        kf = kt.Keyframe(True, None, _pose3(rng))
+        kf.update(gtsam.Pose2(*rng.normal(scale=5.0, size=3)))
+        got = nro.compose_output_pose(kf.pose, kf.dr_pose, kf.dr_pose3)
+        assert np.allclose(got.matrix(), kf.pose3.matrix(), atol=1e-9)
+
+
+def test_the_correction_moves_rigidly_with_the_navigation(mods):
+    """A body-frame step of the navigation is the same body-frame step of the output."""
+    nro, _ = mods
+    kf_pose, kf_nav = gtsam.Pose2(10.0, -3.0, 1.2), gtsam.Pose2(9.0, -2.0, 1.0)
+    nav0 = gtsam.Pose3(gtsam.Rot3.Ypr(0.7, 0.0, 0.0), gtsam.Point3(4.0, 5.0, 2.0))
+    step = gtsam.Pose3(gtsam.Rot3.Ypr(0.1, 0.0, 0.0), gtsam.Point3(0.3, 0.05, 0.0))
+    a = nro.compose_output_pose(kf_pose, kf_nav, nav0)
+    b = nro.compose_output_pose(kf_pose, kf_nav, nav0.compose(step))
+    assert np.allclose(a.between(b).matrix(), step.matrix(), atol=1e-12)
+
+
+def test_no_output_before_the_first_keyframe_then_the_reference_and_its_covariance(mods):
+    nro, _ = mods
+    out = nro.NavRateOutput()
+    nav3 = gtsam.Pose3(gtsam.Rot3.Ypr(0.2, 0.0, 0.0), gtsam.Point3(1.0, 2.0, 3.0))
+    assert out.pose_at(nav3) is None
+    cov = [float(i) for i in range(36)]
+    kf_pose, kf_nav = gtsam.Pose2(1.0, 2.0, 0.3), gtsam.Pose2(0.5, 1.0, 0.1)
+    out.set_reference(kf_pose, kf_nav, cov)
+    cov[0] = -1.0                                            # the caller's list is not shared
+    pose, got_cov = out.pose_at(nav3)
+    assert got_cov == [float(i) for i in range(36)]
+    assert np.array_equal(pose.matrix(), nro.compose_output_pose(kf_pose, kf_nav, nav3).matrix())
+
+
+def test_a_reader_racing_the_writer_gets_one_keyframe_whole(mods):
+    nro, _ = mods
+    out = nro.NavRateOutput()
+    nav3 = gtsam.Pose3(gtsam.Rot3.Ypr(0.3, 0.0, 0.0), gtsam.Point3(5.0, 1.0, 2.0))
+    refs = [(gtsam.Pose2(1.0, 2.0, 0.1), gtsam.Pose2(0.0, 0.0, 0.0), [1.0] * 36),
+            (gtsam.Pose2(-4.0, 7.0, 2.0), gtsam.Pose2(3.0, -1.0, -1.0), [2.0] * 36)]
+    expected = {c[0]: nro.compose_output_pose(p, n, nav3).matrix() for p, n, c in refs}
+    out.set_reference(*refs[0])
+    stop = threading.Event()
+
+    def writer():
+        i = 0
+        while not stop.is_set():
+            out.set_reference(*refs[i % 2])
+            i += 1
+
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    t = threading.Thread(target=writer)
+    t.start()
+    try:
+        seen = set()
+        for _ in range(5000):
+            pose, cov = out.pose_at(nav3)
+            assert len(set(cov)) == 1, "covariance of two keyframes"
+            assert np.array_equal(pose.matrix(), expected[cov[0]]), "pose of one keyframe, covariance of another"
+            seen.add(cov[0])
+    finally:
+        stop.set()
+        t.join()
+        sys.setswitchinterval(old)
+    assert seen == {1.0, 2.0}, "the reader never saw the writer switch — the race was not exercised"
+
+
+# ---- wiring in slam.py (AST) --------------------------------------------------------
+
+def _slam_tree():
+    return ast.parse((PKG / "core" / "slam.py").read_text(encoding="utf-8"))
+
+
+def _func(tree, name):
+    return next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def _self_attrs(func):
+    return {n.attr for n in ast.walk(func) if isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name) and n.value.id == "self"}
+
+
+def _lift(name, namespace):
+    """Execute a method of slam.py (its real source) in `namespace`; return it."""
+    module = ast.fix_missing_locations(ast.Module(body=[_func(_slam_tree(), name)], type_ignores=[]))
+    exec(compile(module, "slam.py", "exec"), namespace)
+    return namespace[name]
+
+
+def test_the_output_reads_the_navigation_topic_in_a_callback_group_of_its_own():
+    func = _func(_slam_tree(), "_init_subscribers_and_publishers")
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
+                and getattr(n.func, "attr", None) == "create_subscription"
+                and any(getattr(a, "attr", None) == "_publish_nav_rate_pose" for a in n.args))
+    args = [ast.unparse(a) for a in call.args]
+    assert args[:2] == ["odom_msg_type", "odom_topic"], "the same navigation stream the pairer reads"
+    assert "odom_qos_profile" in args, "KEEP_ALL like the pairer's reader: no sample is skipped"
+    keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+    assert keywords.get("callback_group") == "MutuallyExclusiveCallbackGroup()"
+
+
+def test_main_spins_one_thread_per_callback_group():
+    tree = _slam_tree()
+    groups = [k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "callback_group"]
+    assert len(groups) == 1, "one group besides the node's default; main() counts on it"
+    calls = [n for n in ast.walk(_func(tree, "main")) if isinstance(n, ast.Call)]
+    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=2)" for c in calls)
+    assert not any(ast.unparse(c.func) == "rclpy.spin" for c in calls)
+    assert any(ast.unparse(c.func) == "executor.shutdown" for c in calls), \
+        "shutdown must wait for a keyframe still being processed before the node is destroyed"
+
+
+def test_slam_pose_and_odom_are_published_only_from_the_navigation_path():
+    tree = _slam_tree()
+    publishers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                  for n in ast.walk(f) if isinstance(n, ast.Call)
+                  and getattr(n.func, "attr", None) == "publish"
+                  and isinstance(n.func.value, ast.Attribute) and n.func.value.attr in ("pose_pub", "odom_pub")}
+    assert publishers == {"publish_pose"}
+    callers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+               for n in ast.walk(f) if isinstance(n, ast.Call)
+               and getattr(n.func, "attr", None) == "publish_pose"}
+    assert callers == {"_publish_nav_rate_pose"}
+
+
+def test_the_navigation_path_reads_no_estimation_state():
+    """It runs while a keyframe is processed: only the locked reference and the fixed anchor."""
+    tree = _slam_tree()
+    assert _self_attrs(_func(tree, "_publish_nav_rate_pose")) <= {
+        "odom_type", "lignav_anchor", "nav_output", "publish_pose"}
+    assert _self_attrs(_func(tree, "publish_pose")) <= {"pose_pub", "odom_pub", "rov_id"}
+
+
+def test_the_keyframe_path_moves_the_reference_after_every_processed_frame():
+    tree = _slam_tree()
+    assert "_set_output_reference" in {getattr(n.func, "attr", None) for n in ast.walk(_func(tree, "publish_all"))
+                                       if isinstance(n, ast.Call)}
+    ref = ast.unparse(_func(tree, "_set_output_reference"))
+    assert "self.nav_output.set_reference(kf.pose, kf.dr_pose," in ref
+
+
+def _nav_msg(**fields):
+    return types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"), **fields)
+
+
+def test_navigation_callback_publishes_the_composed_pose_at_the_navigation_stamp(mods):
+    nro, _ = mods
+    out = nro.NavRateOutput()
+    published = []
+    node = types.SimpleNamespace(odom_type="odometry", nav_output=out,
+                                 publish_pose=lambda *a: published.append(a))
+    nav3 = gtsam.Pose3(gtsam.Rot3.Ypr(0.4, 0.01, -0.02), gtsam.Point3(3.0, 4.0, 5.0))
+    msg = _nav_msg(pose=types.SimpleNamespace(pose="POSE_MSG"), twist=types.SimpleNamespace(twist="TWIST"))
+    callback = _lift("_publish_nav_rate_pose", {"r2g": lambda p: nav3, "lignav_local_pose3": None, "Twist": None})
+    callback(node, msg)
+    assert published == [], "nothing before the first keyframe"
+    kf_pose, kf_nav = gtsam.Pose2(1.0, 1.0, 0.5), gtsam.Pose2(0.0, 0.0, 0.2)
+    out.set_reference(kf_pose, kf_nav, [0.5] * 36)
+    callback(node, msg)
+    (stamp, pose, cov, twist), = published
+    assert (stamp, cov, twist) == ("STAMP", [0.5] * 36, "TWIST")
+    assert np.array_equal(pose.matrix(), nro.compose_output_pose(kf_pose, kf_nav, nav3).matrix())
+
+
+def test_lignav_output_waits_for_the_anchor_and_composes_in_the_anchored_frame(mods):
+    nro, _ = mods
+    out = nro.NavRateOutput()
+    kf_pose, kf_nav = gtsam.Pose2(1.0, 1.0, 0.5), gtsam.Pose2(0.0, 0.0, 0.2)
+    out.set_reference(kf_pose, kf_nav, [0.0] * 36)
+    published = []
+    anchor = types.SimpleNamespace(T0=None)
+    node = types.SimpleNamespace(odom_type="lignav", lignav_anchor=anchor, nav_output=out,
+                                 publish_pose=lambda *a: published.append(a))
+    local = gtsam.Pose3(gtsam.Rot3.Ypr(0.1, 0.0, 0.0), gtsam.Point3(2.0, 0.0, 1.0))
+
+    class Twist:
+        def __init__(self):
+            self.linear = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+    msg = _nav_msg(velocity_vehicle=types.SimpleNamespace(vx=0.4, vy=-0.1, vz=0.02))
+    callback = _lift("_publish_nav_rate_pose", {"r2g": None, "lignav_local_pose3": lambda m: local, "Twist": Twist})
+    callback(node, msg)
+    assert published == [], "anchor asked for but not fixed yet: the keyframe path has not used a frame either"
+    anchor.T0 = gtsam.Pose3(gtsam.Rot3.Ypr(1.0, 0.0, 0.0), gtsam.Point3(-5.0, 3.0, 0.0))
+    callback(node, msg)
+    (_, pose, _, twist), = published
+    want = nro.compose_output_pose(kf_pose, kf_nav, anchor.T0.compose(local))
+    assert np.array_equal(pose.matrix(), want.matrix())
+    assert (twist.linear.x, twist.linear.y, twist.linear.z) == (0.4, -0.1, 0.02)
+
+    published.clear()
+    node.lignav_anchor = None                                         # anchor off: the LIGnav frame as it is
+    callback(node, msg)
+    (_, pose, _, _), = published
+    assert np.array_equal(pose.matrix(), nro.compose_output_pose(kf_pose, kf_nav, local).matrix())
