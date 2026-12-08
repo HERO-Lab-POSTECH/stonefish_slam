@@ -5,9 +5,10 @@
    changes in when and how often it is published, not in what it computes.
 2. The shared reference is read whole: a reader racing the writer gets the pose and the
    covariance of one keyframe, never a mix of two.
-3. Wiring (AST — slam.py imports rclpy at module top): a second reader of the navigation
-   topic, in a callback group of its own, is the only publisher of /slam/pose and
-   /slam/odom; it reads no estimation state; the keyframe path moves the reference;
+3. Wiring (AST — slam.py imports rclpy at module top): the navigation reader runs in a
+   callback group of its own and is the only publisher of /slam/pose and /slam/odom; it
+   reads no estimation state; it hands every sample to the pairing through a queue the
+   sonar callback drains (tested across threads); the keyframe path moves the reference;
    main() spins one thread per callback group.
 """
 import ast
@@ -15,6 +16,7 @@ import math
 import sys
 import threading
 import types
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -159,16 +161,19 @@ def _lift(name, namespace):
     return namespace[name]
 
 
-def test_the_output_reads_the_navigation_topic_in_a_callback_group_of_its_own():
+def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
+    """One KEEP_ALL reader feeds both the output and the pairing; a second reader in the default
+    group lost the executor's turns to the sonar (live replay B: overflow 0 -> 82)."""
     func = _func(_slam_tree(), "_init_subscribers_and_publishers")
-    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
-                and getattr(n.func, "attr", None) == "create_subscription"
-                and any(getattr(a, "attr", None) == "_publish_nav_rate_pose" for a in n.args))
-    args = [ast.unparse(a) for a in call.args]
-    assert args[:2] == ["odom_msg_type", "odom_topic"], "the same navigation stream the pairer reads"
-    assert "odom_qos_profile" in args, "KEEP_ALL like the pairer's reader: no sample is skipped"
-    keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+    sub = next(n for n in ast.walk(func) if isinstance(n, ast.Assign)
+               and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
+    keywords = {k.arg: ast.unparse(k.value) for k in sub.value.keywords}
     assert keywords.get("callback_group") == "MutuallyExclusiveCallbackGroup()"
+    assert keywords.get("qos_profile") == "odom_qos_profile"
+    readers = [n for n in ast.walk(func) if isinstance(n, ast.Call)
+               and (getattr(n.func, "id", None) == "Subscriber" or getattr(n.func, "attr", None) == "create_subscription")
+               and "odom_topic" in [ast.unparse(a) for a in n.args]]
+    assert len(readers) == 1, "one reader of the navigation topic in slam.py"
 
 
 def test_main_spins_one_thread_per_callback_group():
@@ -198,6 +203,7 @@ def test_slam_pose_and_odom_are_published_only_from_the_navigation_path():
 def test_the_navigation_path_reads_no_estimation_state():
     """It runs while a keyframe is processed: only the locked reference and the fixed anchor."""
     tree = _slam_tree()
+    assert _self_attrs(_func(tree, "_nav_callback")) <= {"odom_type", "_nav_inbox", "_publish_nav_rate_pose"}
     assert _self_attrs(_func(tree, "_publish_nav_rate_pose")) <= {
         "odom_type", "lignav_anchor", "nav_output", "publish_pose"}
     assert _self_attrs(_func(tree, "publish_pose")) <= {"pose_pub", "odom_pub", "rov_id"}
@@ -223,12 +229,12 @@ def test_navigation_callback_publishes_the_composed_pose_at_the_navigation_stamp
                                  publish_pose=lambda *a: published.append(a))
     nav3 = gtsam.Pose3(gtsam.Rot3.Ypr(0.4, 0.01, -0.02), gtsam.Point3(3.0, 4.0, 5.0))
     msg = _nav_msg(pose=types.SimpleNamespace(pose="POSE_MSG"), twist=types.SimpleNamespace(twist="TWIST"))
-    callback = _lift("_publish_nav_rate_pose", {"r2g": lambda p: nav3, "lignav_local_pose3": None, "Twist": None})
-    callback(node, msg)
+    callback = _lift("_publish_nav_rate_pose", {"Twist": None})
+    callback(node, msg, nav3)
     assert published == [], "nothing before the first keyframe"
     kf_pose, kf_nav = gtsam.Pose2(1.0, 1.0, 0.5), gtsam.Pose2(0.0, 0.0, 0.2)
     out.set_reference(kf_pose, kf_nav, [0.5] * 36)
-    callback(node, msg)
+    callback(node, msg, nav3)
     (stamp, pose, cov, twist), = published
     assert (stamp, cov, twist) == ("STAMP", [0.5] * 36, "TWIST")
     assert np.array_equal(pose.matrix(), nro.compose_output_pose(kf_pose, kf_nav, nav3).matrix())
@@ -250,11 +256,11 @@ def test_lignav_output_waits_for_the_anchor_and_composes_in_the_anchored_frame(m
             self.linear = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
 
     msg = _nav_msg(velocity_vehicle=types.SimpleNamespace(vx=0.4, vy=-0.1, vz=0.02))
-    callback = _lift("_publish_nav_rate_pose", {"r2g": None, "lignav_local_pose3": lambda m: local, "Twist": Twist})
-    callback(node, msg)
+    callback = _lift("_publish_nav_rate_pose", {"Twist": Twist})
+    callback(node, msg, local)
     assert published == [], "anchor asked for but not fixed yet: the keyframe path has not used a frame either"
     anchor.T0 = gtsam.Pose3(gtsam.Rot3.Ypr(1.0, 0.0, 0.0), gtsam.Point3(-5.0, 3.0, 0.0))
-    callback(node, msg)
+    callback(node, msg, local)
     (_, pose, _, twist), = published
     want = nro.compose_output_pose(kf_pose, kf_nav, anchor.T0.compose(local))
     assert np.array_equal(pose.matrix(), want.matrix())
@@ -262,6 +268,38 @@ def test_lignav_output_waits_for_the_anchor_and_composes_in_the_anchored_frame(m
 
     published.clear()
     node.lignav_anchor = None                                         # anchor off: the LIGnav frame as it is
-    callback(node, msg)
+    callback(node, msg, local)
     (_, pose, _, _), = published
     assert np.array_equal(pose.matrix(), nro.compose_output_pose(kf_pose, kf_nav, local).matrix())
+
+
+def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_order():
+    """The navigation group appends, the sonar callback drains: nothing lost, doubled or reordered."""
+    nav_cb = _lift("_nav_callback", {"_stamp_to_ns": lambda s: s, "lignav_local_pose3": None, "r2g": lambda p: p})
+    sonar_cb = _lift("_sonar_callback", {"_stamp_to_ns": lambda s: s})
+    got = []
+    node = types.SimpleNamespace(
+        odom_type="odometry", _nav_inbox=deque(), _publish_nav_rate_pose=lambda *a: None,
+        nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None))
+    n = 20000
+
+    def producer():
+        for i in range(n):
+            nav_cb(node, types.SimpleNamespace(header=types.SimpleNamespace(stamp=i), pose=types.SimpleNamespace(pose=i)))
+
+    frame = types.SimpleNamespace(header=types.SimpleNamespace(stamp=-1))
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    t = threading.Thread(target=producer)
+    t.start()
+    try:
+        drains = 0
+        while t.is_alive():
+            sonar_cb(node, frame)
+            drains += 1
+    finally:
+        t.join()
+        sys.setswitchinterval(old)
+    sonar_cb(node, frame)
+    assert got == list(range(n))
+    assert drains > 1, "the consumer never ran while the producer did"

@@ -1,5 +1,6 @@
 # python imports
 import os
+from collections import deque
 import numpy as np
 import yaml
 import rclpy
@@ -752,10 +753,9 @@ class SLAMNode(Node):
                     f"(no ground truth in the estimation path)")
         else:
             raise ValueError(f"Invalid odom_type: {self.odom_type!r} (odometry | lignav)")
-        # The navigation subscription keeps every sample (KEEP_ALL). While a keyframe is
-        # processed the node's default callback group (this reader, the sonar, the pairing)
-        # does not run, and a bounded history loses
-        # whatever arrives beyond it: 20 messages of 100 Hz /lig_nav are 0.2 s, a 5 Hz dead
+        # The navigation subscription keeps every sample (KEEP_ALL). When it shared the
+        # single-threaded executor with keyframe processing, a bounded history lost
+        # whatever arrived beyond it: 20 messages of 100 Hz /lig_nav are 0.2 s, a 5 Hz dead
         # reckoning loses samples over every stall longer than 4 s, and even depth 1000
         # overflowed in replays slower than real time (v2.7: 77 % of the sonar frames fell
         # into holes, eval-loc ana_pairloss.py; evaluation recordings: 77-207 frames a run
@@ -763,11 +763,21 @@ class SLAMNode(Node):
         # small and the pairing keeps only a fixed window, so nothing needs to be thrown
         # away at the reader. Sonar keeps depth 20: big images, and a node that falls
         # behind should drop old frames rather than queue them.
+        # The reader runs in a callback group of its own (main() spins one thread per group),
+        # so keyframe processing in the default group never holds it up: every sample is
+        # published at once as the SLAM output (core/nav_rate_output.py) and queued for the
+        # pairing, which the sonar callback feeds first (_nav_callback, _sonar_callback).
+        # A second reader of the topic in the default group, feeding the pairing directly, was
+        # tried and lost: the executor yields ready subscriptions in creation order, so
+        # while frames were backed up the sonar won every turn, navigation reached the
+        # pairing late and waiting frames overflowed (live replay of evaluation recording B:
+        # waiting frames median 4 -> 9, overflow 0 -> 82, frames paired 2915 -> 2595).
         odom_qos_profile = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_ALL,
         )
-        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=odom_qos_profile)
+        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=odom_qos_profile,
+                                   callback_group=MutuallyExclusiveCallbackGroup())
 
         # 고도계 — sonar.projection == 'altitude' 의 입력이자, 다른 모드에서도
         # 계측 줄에 실려 투영 오차를 사후에 해석할 수 있게 한다. 동기화 대상이
@@ -800,6 +810,11 @@ class SLAMNode(Node):
         # registration order.
         self.nav_pairer = SonarNavPairer(
             self._paired, self.feature_odom_sync_max_delay, self.sync_queue_size)
+        # Navigation samples on their way from the navigation group to the pairing, in arrival
+        # order: one producer (_nav_callback), one consumer (_sonar_callback); deque append and
+        # popleft are thread-safe. The output's reference is locked inside NavRateOutput.
+        self._nav_inbox = deque()
+        self.nav_output = NavRateOutput()
         self.sonar_sub.registerCallback(self._sonar_callback)
         self.odom_sub.registerCallback(self._nav_callback)
         self.get_logger().info(
@@ -813,19 +828,6 @@ class SLAMNode(Node):
 
         # dead reckoning topic
         self.odom_pub = self.create_publisher(Odometry, SLAM_ODOM_TOPIC, 10)
-
-        # SLAM pose and odom at the navigation rate (core/nav_rate_output.py): a second
-        # reader of the navigation topic, in a callback group of its own, publishes on every
-        # navigation sample the latest optimized keyframe composed with the navigation since
-        # it (REP-105's map -> odom correction). Keyframe processing (features, FFT, ICP,
-        # graph, loop, camera) stays in the default group and only moves the reference when
-        # it finishes; main() spins one thread per group. Published from the sonar path, the
-        # output stopped for every keyframe (evaluation recording B, live replay: gaps up to
-        # 3.5 s, then jumps up to 2.1 m).
-        self.nav_output = NavRateOutput()
-        self.nav_output_sub = self.create_subscription(
-            odom_msg_type, odom_topic, self._publish_nav_rate_pose, odom_qos_profile,
-            callback_group=MutuallyExclusiveCallbackGroup())
 
         # SLAM trajectory topic
         self.traj_pub = self.create_publisher(
@@ -1373,26 +1375,37 @@ class SLAMNode(Node):
         self.lignav_anchor.add_ground_truth(_stamp_to_ns(msg.header.stamp), r2g(msg.pose.pose))
 
     def _sonar_callback(self, sonar_msg) -> None:
-        """Sonar frame -> the pairer (waits there until odometry reaches its stamp)."""
+        """Sonar frame -> the pairer, after the navigation received so far (default group).
+
+        The queued navigation samples go in first, in arrival order; each may complete a
+        waiting frame, which the pairer emits into the SLAM callback. The frame then waits in
+        the pairer until navigation reaches its stamp.
+        """
+        while self._nav_inbox:
+            self.nav_pairer.add_nav(*self._nav_inbox.popleft())
         self.nav_pairer.add_sonar(_stamp_to_ns(sonar_msg.header.stamp), sonar_msg)
 
     def _nav_callback(self, msg) -> None:
-        """Odometry sample (Odometry | LIGnav) -> the pairer, which emits every sonar frame it completes."""
+        """Odometry sample (Odometry | LIGnav), navigation group: the SLAM output, and the pairing's queue."""
         pose = lignav_local_pose3(msg) if self.odom_type == 'lignav' else r2g(msg.pose.pose)
-        self.nav_pairer.add_nav(_stamp_to_ns(msg.header.stamp), pose, msg)
+        self._nav_inbox.append((_stamp_to_ns(msg.header.stamp), pose, msg))
+        self._publish_nav_rate_pose(msg, pose)
 
-    def _publish_nav_rate_pose(self, msg) -> None:
-        """Navigation sample (Odometry | LIGnav) -> /slam/pose + /slam/odom at its stamp.
+    def _publish_nav_rate_pose(self, msg, pose) -> None:
+        """Navigation sample -> /slam/pose + /slam/odom at its stamp.
 
         The latest optimized keyframe composed with the navigation since it
-        (core/nav_rate_output.py). Runs in a callback group of its own, while a keyframe
-        may be processed in the default group: it reads only `nav_output` (locked) and the
-        LIGnav anchor's T0, which the keyframe path fixes once and never changes, and
-        writes no estimation state. Nothing is published before the first keyframe nor,
-        anchor on, before the anchor is fixed.
+        (core/nav_rate_output.py). Runs in the navigation group, while a keyframe may be
+        processed in the default group: it reads only `nav_output` (locked) and the LIGnav
+        anchor's T0, which the keyframe path fixes once and never changes, and writes no
+        estimation state. Nothing is published before the first keyframe nor, anchor on,
+        before the anchor is fixed.
+
+        Args:
+            msg (Odometry | LIGnav): the navigation message
+            pose (gtsam.Pose3): its pose, as `_nav_callback` read it (LIGnav: its own frame)
         """
         if self.odom_type == 'lignav':
-            pose = lignav_local_pose3(msg)
             if self.lignav_anchor is not None:
                 T0 = self.lignav_anchor.T0
                 if T0 is None:
@@ -1403,7 +1416,6 @@ class SLAMNode(Node):
             twist.linear.y = float(msg.velocity_vehicle.vy)
             twist.linear.z = float(msg.velocity_vehicle.vz)
         else:
-            pose = r2g(msg.pose.pose)
             twist = msg.twist.twist
         out = self.nav_output.pose_at(pose)
         if out is not None:

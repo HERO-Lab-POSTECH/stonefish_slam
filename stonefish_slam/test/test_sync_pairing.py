@@ -12,6 +12,7 @@ slam.py cannot be imported without rclpy, so this file pins the wiring by AST.
 """
 import ast
 import types
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -71,33 +72,45 @@ def _lift(name, namespace):
     return namespace[name]
 
 
-def test_nav_callback_hands_the_stamp_pose_and_message_to_the_pairer_in_order():
-    calls = []
-    node = types.SimpleNamespace(odom_type="lignav", nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
+def _nav_node(odom_type):
+    """A node whose navigation callback queues for the pairer and publishes (both recorded)."""
+    published = []
+    node = types.SimpleNamespace(odom_type=odom_type, _nav_inbox=deque(),
+                                 _publish_nav_rate_pose=lambda *a: published.append(a))
+    return node, published
+
+
+def test_nav_callback_queues_the_stamp_pose_and_message_for_the_pairer_in_order():
+    node, published = _nav_node("lignav")
     msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
     _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
                             "lignav_local_pose3": lambda m: ("pose", m)})(node, msg)
-    assert calls == [("ns(STAMP)", ("pose", msg), msg)], "(stamp, pose, message): the pairer's add_nav order"
+    assert list(node._nav_inbox) == [("ns(STAMP)", ("pose", msg), msg)], \
+        "(stamp, pose, message): the pairer's add_nav order"
+    assert published == [(msg, ("pose", msg))], "the same pose goes to the navigation-rate output"
 
 
 def test_nav_callback_gives_the_pairer_the_odometry_pose_for_odom_type_odometry():
-    calls = []
-    node = types.SimpleNamespace(odom_type="odometry",
-                                 nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
+    node, published = _nav_node("odometry")
     msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"),
                                 pose=types.SimpleNamespace(pose="POSE_MSG"))
     _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
                             "lignav_local_pose3": None,
                             "r2g": lambda p: ("g", p)})(node, msg)
-    assert calls == [("ns(STAMP)", ("g", "POSE_MSG"), msg)]
+    assert list(node._nav_inbox) == [("ns(STAMP)", ("g", "POSE_MSG"), msg)]
+    assert published == [(msg, ("g", "POSE_MSG"))]
 
 
-def test_sonar_callback_hands_the_stamp_and_frame_to_the_pairer():
+def test_sonar_callback_feeds_the_queued_navigation_first_then_the_frame():
     calls = []
-    node = types.SimpleNamespace(nav_pairer=types.SimpleNamespace(add_sonar=lambda *a: calls.append(a)))
+    pairer = types.SimpleNamespace(add_nav=lambda *a: calls.append(("nav",) + a),
+                                   add_sonar=lambda *a: calls.append(("sonar",) + a))
+    node = types.SimpleNamespace(nav_pairer=pairer,
+                                 _nav_inbox=deque([("n1", "p1", "m1"), ("n2", "p2", "m2")]))
     frame = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
     _lift("_sonar_callback", {"_stamp_to_ns": lambda s: f"ns({s})"})(node, frame)
-    assert calls == [("ns(STAMP)", frame)]
+    assert calls == [("nav", "n1", "p1", "m1"), ("nav", "n2", "p2", "m2"), ("sonar", "ns(STAMP)", frame)]
+    assert not node._nav_inbox
 
 
 def test_paired_converts_with_the_sonar_stamp_and_the_nearer_message_then_runs_slam():
