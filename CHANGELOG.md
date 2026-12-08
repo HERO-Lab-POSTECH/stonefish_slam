@@ -48,6 +48,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
+  넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
+  DVL 메시지만 `velocity_covariance=[-1]*9` · `velocity=99` 로 다시 직렬화(`dvl_outage_relay.py` 와 같은 뜻). 끊김 시작을 미리 정한
+  규칙으로 고르는 `find_clear_outage.py`(첫 DVL stamp + 120 s 이후 첫 DVL stamp 중 고도 센서가 뒤 60 s 내내 ≥ 3.0 m). 추정 경로
+  코드 변경 없음. 시험 `test_eval_bag_tools.py`.
+
 - **확률 루프 클로저 (`core/loop_closure.py`, `loop.enable` 기본 켬 — 기본 동작 변경)**. 손 문턱 대신 자세 불확실도와
   하나의 신뢰수준(`loop.confidence` 0.99, PCM 과 같은 값; FFT 시드 검정도 같은 값을 읽는다)으로 판정한다. 정답은
   읽지 않는다(시험이 소스를 확인). 개발 갈래 `feat/loop-closure` 의 설계 · 측정은 krit 작업 폴더 `tracks/loop.md`.
