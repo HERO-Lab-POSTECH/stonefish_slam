@@ -107,6 +107,13 @@ All notable changes to this project will be documented in this file.
     물체 꼭대기가 1.3–1.9 voxel 낮다 — 옛 모형은 판 두께가 이를 메웠다. 지도 표현이 아니라 깊이 측정 쪽 한계. (2) 사전이
     없어 차량 깊이의 약한 오정합 표 하나가 가짜 표면을 만든다(A-r2 정답 box_flat 발자국 위 6.6 m, 그 칸만으로 M1b −0.77).
     자세한 표와 다음 일 제안은 `tracks/map-m1.md` §10.8–§10.9.
+  - **v2 (12-08 밤, §11): 카메라 표를 첫 표면의 사후확률로 — 줄마다의 경험 사전.** `camera_ism.DisparityPrior`: 보정 프레임
+    (기존 60 쌍)에서 정류 영상 줄 v 마다 h_v(d) = (1/N_v) Σ (1 − ε_i) N(d; d_i, σ_d²) — N_v 는 그 줄의 모든 화소(시차 없는 화소
+    포함)라 물을 보는 줄은 h_v ≈ 0. 표: ε' = ε/D / ((1 − ε)·h_v(d_j) + ε/D)(측정의 그럴듯함으로 고친 오정합 확률, D = SGBM 탐색
+    폭 — 기존 좌우 혼합의 균일 성분), P(뒤) = (1 − ε')·Φ((d_j − d_c)/σ_d) + ε'·H_v(d_c)(오정합이면 사전), F = 1 − 2P, w = 1. 평평한
+    사전이면 옛 가우스 + U(0, R) 광선 모형이다. 지도 폴더에 `disparity_prior.npz`. `StereoDepth.measure` 가 화소 시차 ·
+    기준선도 돌려준다. `NEGLIGIBLE_WEIGHT` 삭제(카메라 표 무게가 1). 시험 둘 추가(사전 적합, 물 줄의 가까운 정합이 표면을 안
+    만듦 — 평평한 사전이면 만듦), 카메라 시험 둘은 새 표로.
 
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
