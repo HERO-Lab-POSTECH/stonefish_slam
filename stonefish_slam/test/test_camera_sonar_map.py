@@ -195,6 +195,145 @@ def test_sonar_frames_carve_down_to_the_floor(mods):
     assert np.mean(np.abs(z - floor) <= 0.5) > 0.8
 
 
+# ----------------------------------------------------------------------------- signed-distance map
+
+def _down_camera(rng, position, plane_z, sigma, eps=0.05, f=60.0, size=(48, 40)):
+    """A synthetic stereo frame (`StereoDepth.measure` layout) of the plane z = plane_z (NED),
+    seen by a camera at `position` looking straight down (camera axes = world axes)."""
+    w, h = size
+    u, v = (a.ravel() for a in np.meshgrid(np.arange(w), np.arange(h)))
+    d = np.stack([(u - w / 2) / f, (v - h / 2) / f, np.ones(len(u))], axis=1)
+    d /= np.linalg.norm(d, axis=1)[:, None]
+    T = np.eye(4)
+    T[:3, 3] = position
+    r = (plane_z - position[2]) / d[:, 2]
+    m = {'directions': d, 'ranges': r + rng.normal(scale=sigma, size=len(r)), 'sigmas': np.full(len(r), sigma),
+         'eps': np.full(len(r), eps), 'pixels': np.stack([u, v], axis=1), 'rect_rotation': np.eye(3),
+         'rect_projection': (f, w / 2, h / 2), 'image_size': (w, h)}
+    return T, m
+
+
+def _add_camera_frame(cam, g, T, m, max_range=200.0):
+    keep = cam.one_ray_per_voxel(T[:3, 3] + m['directions'] * m['ranges'][:, None], m['eps'], g.resolution)
+    return g.add_votes(*cam.signed_distance_votes(g, m, T, max_range, keep))
+
+
+def _render_floor(sonar, geom, rng, floor, T):
+    """FLS image of a horizontal floor z = floor (NED) seen from pose T: noise, echoes at the floor."""
+    img = _noise(rng, (geom.num_bins, geom.num_beams))
+    step = (geom.range_max - geom.range_min) / geom.num_bins
+    for j, b in enumerate(geom.bearings):
+        for e in np.linspace(-geom.vertical_fov / 2, geom.vertical_fov / 2, 81):
+            d = T[:3, :3] @ geom.T_base_sonar[:3, :3] @ np.array([np.cos(e) * np.cos(b), np.cos(e) * np.sin(b), np.sin(e)])
+            if d[2] <= 0:
+                continue
+            row = int(round((geom.range_max - (floor - T[2, 3]) / d[2]) / step))
+            if 0 <= row < geom.num_bins:
+                img[row, j] = min(255.0, 10.0 + rng.gamma(4.0, 25.0))
+    return img.astype(np.uint8)
+
+
+def test_signed_distance_grid_counts_a_frame_once_and_needs_observed_neighbours(mods):
+    G = mods["grid"]
+    g = G.SignedDistanceGrid((0, 0, 0), (1, 1, 3), 1.0)
+    # one frame, two votes on voxel z0: averaged, counted once
+    g.add_votes([0, 0], [1.0, 0.5], [1.0, 0.5])
+    assert g.weight[0, 0, 0] == pytest.approx(0.75) and g.weighted[0, 0, 0] == pytest.approx(0.625)
+    g.add_votes([1], [-0.4], [1.0])                       # z1 behind the surface
+    occ = g.occupied()[0, 0]
+    assert occ.tolist() == [False, True, False]           # z1 is inside and borders the observed z0
+    h = G.SignedDistanceGrid((0, 0, 0), (1, 1, 3), 1.0)
+    h.add_votes([1], [-0.4], [1.0])                       # inside, but its neighbours are unknown
+    assert not h.occupied().any() and h.inside()[0, 0, 1]
+    f = G.fuse_signed_distance(g, h)
+    assert f.weighted[0, 0, 1] == pytest.approx(-0.8) and f.occupied()[0, 0, 1]
+
+
+def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_voxel(mods):
+    """Range noise sigma 0.5 m over voxels of 0.3 m: the surface must sit in the plane's voxel and
+    cover the plane. The log-odds camera model turns a slab around the plane occupied and lifts the
+    top (checked here on the same rays); the once-per-voxel posterior of 2026-12-08 (bebb704) kept
+    the top but lost the coverage, because no voxel's surface probability passed 0.5."""
+    G, cam = mods["grid"], mods["cam"]
+    plane, sigma = 9.92, 0.5                                  # plane voxel [9.9, 10.2), centre 10.05 behind it
+    g = G.SignedDistanceGrid((-6, -6, -1), (6, 6, 13), 0.3)
+    old = G.EvidenceGrid((-6, -6, -1), (6, 6, 13), 0.3, 0.03)
+    rng = np.random.RandomState(4)
+    for k in range(100):
+        T, m = _down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, sigma)
+        _add_camera_frame(cam, g, T, m)
+        keep = cam.one_ray_per_voxel(T[:3, 3] + m['directions'] * m['ranges'][:, None], m['eps'], 0.3)
+        old.add_frame(*cam.ray_evidence(T[:3, 3], m['directions'][keep], m['ranges'][keep], m['sigmas'][keep],
+                                        m['eps'][keep], 200.0, old.prior, old.resolution))
+    centre = (slice(12, 28), slice(12, 28))                   # the central 4.8 m x 4.8 m
+    top = g.top_surface()[centre]
+    assert np.isfinite(top).mean() > 0.95                     # coverage kept
+    assert np.mean(np.isclose(top, 10.05)) > 0.95             # the top is the plane's voxel
+    assert np.nanmedian(old.top_surface()[centre]) <= 10.05 - 0.3   # the log-odds slab: a voxel or more high
+
+
+def test_sonar_free_votes_spare_a_voxel_whose_centre_is_inside(mods):
+    """Arc samples in front of the first return fall into the water part of the voxels the floor
+    passes through, so a sample-based free update carves voxels whose centre is under the floor
+    (the trimmed round tops of route B). Votes read at the centre never do."""
+    G, sonar = mods["grid"], mods["sonar"]
+    geom = sonar.FlsGeometry(60.0, 20.0, 64, 200, 0.5, 20.0, 30.0)
+    floor, res = 6.05, 0.5                                    # floor voxel [6.0, 6.5), centre 6.25 under it
+    rng = np.random.RandomState(5)
+    img = _render_floor(sonar, geom, rng, floor, np.eye(4))
+    echo = sonar.EchoModel.fit(np.bincount(img.ravel(), minlength=256))
+    g = G.SignedDistanceGrid((-2, -12, -2), (30, 12, 9), res)
+    flat, value, weight = sonar.free_space_votes(img, np.eye(4), echo, geom, 0.03, res, g)
+    z = g.flat_centers(flat)[:, 2]
+    assert np.all(value == 1.0) and len(z) > 100
+    assert not np.any(z > floor)                              # no free vote on a centre under the floor
+    assert np.sum((z == 5.75) & (weight > 0.5)) > 20          # the water layer right above is voted free
+    # the arcs of the same free pixels do reach into the floor voxels' water part
+    p_reflect, unshadowed, _, _ = sonar._reflect_and_shadow(img, echo, geom, 0.03, res)
+    rows, cols = np.nonzero(unshadowed * (1 - p_reflect) > 0.5)
+    pts, _ = sonar._arc_samples(rows, cols, geom, geom.bearings, res, np.eye(4))
+    in_floor_voxel = (np.floor(pts[:, 2] / res) * res == 6.0) & (pts[:, 2] < floor)
+    assert in_floor_voxel.sum() > 0
+
+
+def test_fused_signed_distance_keeps_the_camera_surface_and_drops_a_false_one(mods):
+    """Sonar free space must not erase the camera's surface (2026-12-08 evening, 0aa3729: the camera
+    surface counted once against sonar free evidence summed per frame), and must erase a surface
+    the camera put in open water (close-range mismatch, seen by one frame only)."""
+    G, cam, sonar = mods["grid"], mods["cam"], mods["sonar"]
+    plane, res = 9.92, 0.3
+    rng = np.random.RandomState(6)
+    camera = G.SignedDistanceGrid((-6, -6, -1), (12, 6, 13), res)
+    for k in range(20):
+        _add_camera_frame(cam, camera, *_down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, 0.1))
+    T, m = _down_camera(rng, (8.0, 0.0, 0.0), plane, 0.1)    # one frame alone over x = 8 ...
+    patch = (np.abs(m['pixels'][:, 0] - 24) < 4) & (np.abs(m['pixels'][:, 1] - 20) < 4)
+    m['ranges'][patch] = 7.0 / m['directions'][patch, 2]     # ... sees a false surface at z = 7
+    _add_camera_frame(cam, camera, T, m)
+    geom = sonar.FlsGeometry(60.0, 20.0, 64, 300, 0.5, 30.0, 30.0)
+    poses = []
+    for x0 in list(np.arange(-20.0, -11.0, 1.0)) + [-5.0, -4.0, -3.0]:
+        P = np.eye(4)
+        P[0, 3] = x0
+        poses.append(P)
+    images = [_render_floor(sonar, geom, rng, plane, P) for P in poses]
+    echo = sonar.EchoModel.fit(sum(np.bincount(im.ravel(), minlength=256) for im in images))
+    free = G.SignedDistanceGrid.like(camera)
+    for P, im in zip(poses, images):
+        free.add_votes(*sonar.free_space_votes(im, P, echo, geom, 0.03, res, free))
+    fused = G.fuse_signed_distance(camera, free)
+    false = lambda grid: grid.centers(grid.occupied())
+    near_false = lambda p: np.sum((p[:, 2] < 9.0) & (np.abs(p[:, 0] - 8.0) < 1.5) & (np.abs(p[:, 1]) < 1.5))
+    assert near_false(false(camera)) > 0                      # the camera alone keeps the false surface
+    assert near_false(false(fused)) == 0                      # the sonar's free space removes it
+    centre = (slice(12, 28), slice(12, 28))                   # x, y in [-2.4, 2.4]: camera and sonar both see it
+    assert free.observed()[centre].any()
+    top_cam, top_fused = camera.top_surface()[centre], fused.top_surface()[centre]
+    assert np.isfinite(top_cam).mean() > 0.95
+    assert np.array_equal(np.isfinite(top_fused), np.isfinite(top_cam))
+    assert np.allclose(top_fused[np.isfinite(top_fused)], 10.05)
+
+
 def test_fls_mounting_read_from_the_scene_origin(load_module):
     sonar = load_module(SONAR, "sonar_under_test")
     st = load_module(STEREO, "stereo_under_test")

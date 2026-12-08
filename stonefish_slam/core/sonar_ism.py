@@ -269,6 +269,57 @@ def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_
     return points, logit(p) - logit(q)
 
 
+def free_space_votes(image, T_world_base, echo, geometry, prior, resolution, grid, beam_stride=1,
+                     negligible=1e-3):
+    """One free-space vote per voxel from one FLS image, for a signed-distance map.
+
+    The first return gives the range of the nearest reflector in a beam, not its
+    elevation, so the image says one thing for sure about a voxel: its centre is
+    water when nothing in that beam reflects at or nearer than the centre's
+    range. That probability is S'_k = S_k (1 - P(A_k | I)) for the centre's
+    pixel (range bin k, nearest beam), from the same echo mixture and shadow
+    model as `image_evidence`. Behind the first return the beam is in shadow:
+    unknown, not inside matter, so the sonar casts no inside votes (space
+    carving: only the free space before the first return is used; Arnold &
+    Wehbe, arXiv:2206.02840, sec. I).
+
+    The vote is read at the voxel centre, projected into the image (as in
+    KinectFusion). A voxel whose centre lies inside an object is never in front
+    of the first return of any beam that sees it, so free votes cannot trim a
+    partly filled top voxel the way arc samples falling into its water part did.
+
+    Voxels visited: the arcs (`_arc_samples`) of pixels with S' >= `negligible`,
+    every `beam_stride`-th beam; each visited centre is read back from the
+    unstrided image. Votes lighter than `negligible` are not cast.
+
+    Returns:
+        (flat voxel indices, F = +1, w = S') for `SignedDistanceGrid.add_votes`.
+    """
+    image = np.asarray(image)
+    if image.shape != (geometry.num_bins, geometry.num_beams):
+        raise ValueError(f"image shape {image.shape} != ({geometry.num_bins}, {geometry.num_beams})")
+    p_reflect, unshadowed, _, _ = _reflect_and_shadow(image, echo, geometry, prior, resolution)
+    free = unshadowed * (1.0 - p_reflect)
+    rows, cols = np.nonzero(free[:, ::beam_stride] >= negligible)
+    if len(rows) == 0:
+        return np.empty(0, np.int64), np.empty(0), np.empty(0)
+    samples, _ = _arc_samples(rows, cols, geometry, geometry.bearings[::beam_stride], resolution, T_world_base)
+    flat = np.unique(grid.index(samples)[0])
+    T = np.asarray(T_world_base, dtype=float) @ geometry.T_base_sonar
+    local = (grid.flat_centers(flat) - T[:3, 3]) @ T[:3, :3]
+    rho = np.linalg.norm(local, axis=1)
+    elevation = np.arcsin(np.clip(local[:, 2] / np.maximum(rho, 1e-12), -1.0, 1.0))
+    bearing = np.arctan2(local[:, 1], local[:, 0])
+    col = np.rint((bearing - geometry.bearings[0]) / (geometry.bearings[1] - geometry.bearings[0])).astype(np.int64)
+    bin_width = (geometry.range_max - geometry.range_min) / geometry.num_bins
+    row = np.rint((geometry.range_max - rho) / bin_width).astype(np.int64)
+    ok = ((np.abs(elevation) <= geometry.vertical_fov / 2) & (col >= 0) & (col < geometry.num_beams)
+          & (row >= 0) & (row < geometry.num_bins))
+    weight = free[row[ok], col[ok]]
+    cast = weight >= negligible
+    return flat[ok][cast], np.ones(int(cast.sum())), weight[cast]
+
+
 def _arc_samples(rows, cols, geometry, bearings, resolution, T_world_base):
     """World points across the vertical aperture of each pixel, half a voxel apart, and their pixel index."""
     r = geometry.ranges[rows]

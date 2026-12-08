@@ -77,6 +77,28 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **부호 거리 지도 채널 `camera_sdf` · `sonar_sdf` 와 통합 `fused_sdf` (지도 쪽 치우침 셋째 시도, 12-08 밤,
+  `tracks/map-m1.md` §10)** — 점유 확률 문턱 대신 융합한 부호 거리의 0 지점에서 표면을 뽑는다.
+  - 표현(`core/evidence_grid.SignedDistanceGrid`): voxel 마다 W = Σ w, WF = Σ w·F(float64). 센서 프레임 하나가 voxel 하나에
+    많아야 한 표 — F = 1 − 2·P(칸 중심이 그 센서 광선의 첫 표면 뒤 | 관측 유효), w = P(관측 유효). WF < 0 이면 안(모은
+    P(뒤) > 0.5), W = 0 이면 모름. 채점이 읽는 `occupied` = 관측된 밖 이웃을 가진 안 칸(0 지점 바로 뒤 껍질). Curless &
+    Levoy(SIGGRAPH 1996) 식 (3)(4)의 무게 평균, KinectFusion(ISMAR 2011)의 투영형 갱신(칸 중심을 영상에 투영, 최근접 화소).
+    같은 표면을 같은 시점에서 여러 번 본 상관된 관측은 평균이라 확신이 곱해지지 않는다 — 광선마다 증거를 더해 판이
+    두꺼워지던 것(옛 카메라 모형)도, 카메라 표면은 한 번 · 소나 빈 곳은 프레임마다 세던 것(0aa3729)도 없다.
+  - 카메라(`camera_ism.signed_distance_votes`): η = r − ‖c − o‖, F = erf(η / (√2 σ)), w = 1 − ε, η < −3σ 면 표 없음.
+    KinectFusion 의 Ψ 경사를 거리 우도의 누적분포로 바꾼 것이라 자름 폭이 σ(데이터로 맞춘 스테레오 잡음)에서 나온다.
+    3 = 기존 `TAIL_SIGMAS`. `StereoDepth.measure` 가 칸 중심 투영에 필요한 R1 · (f, cx, cy) · 영상 크기도 돌려준다.
+  - 소나(`sonar_ism.free_space_votes`): 칸 중심의 화소(거리 bin, 최근접 빔)에서 S' = S·(1 − P(A|I)) — 그 빔에서 칸 중심
+    거리까지 반사체가 없을 확률 — 를 무게로 빈 곳 표(F = +1)만. 첫 귀환은 고각을 주지 않아 그 뒤는 모름이다(space
+    carving, Arnold & Wehbe arXiv:2206.02840 §I). 칸 중심이 물체 속이면 빈 곳 표를 받지 않아, 호 표본이 부분 voxel 의
+    물 쪽에 떨어져 둥근 꼭대기를 깎던 일이 없다.
+  - 무게 1e-3 미만 표는 던지지 않는다(소나 화소 가지치기와 같은 수치 절단). 새 손값 없음.
+  - `VoxelGrid` 기반 클래스로 격자 기하를 두 격자가 같이 쓴다(동작 보존). build 채널 `camera_sdf,sonar_sdf`, evaluate 는
+    `camera_sdf` 와 `fused_sdf` 를 낸다(소나 채널은 빈 곳 표뿐이라 단독 채점 안 함). 옛 채널은 그대로다.
+  - 시험 넷(고치기 전 실패): 한 프레임 한 표 · 무게 0 이웃은 표면 아님, σ 0.5 m ≫ voxel 0.3 m 평면에서 꼭대기가 평면 칸이고
+    덮음 유지(같은 광선의 옛 모형은 3 칸 높음), 소나 빈 곳 표가 중심이 바닥 아래인 칸에 안 감(같은 화소의 호 표본은 그
+    칸에 떨어짐), 소나가 카메라 표면을 안 지우고 물속 가짜 표면(한 프레임 오정합)은 지움.
+
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
   DVL 메시지만 `velocity_covariance=[-1]*9` · `velocity=99` 로 다시 직렬화(`dvl_outage_relay.py` 와 같은 뜻). 끊김 시작을 미리 정한

@@ -234,7 +234,10 @@ class StereoDepth:
 
         Returns:
             dict with 'directions' (N, 3) unit vectors, 'ranges', 'sigmas' (m),
-            'eps' (mismatch probability) and 'pixels' (N, 2) rectified (u, v).
+            'eps' (mismatch probability), 'pixels' (N, 2) rectified (u, v), and
+            what projects a point of the left camera frame onto those pixels:
+            'rect_rotation' R1 (rectified = R1 x), 'rect_projection' (f, cx, cy)
+            and 'image_size' (width, height).
         """
         if self.sigma_d is None:
             raise RuntimeError("calibrate() first: the noise model comes from the data")
@@ -251,4 +254,5 @@ class StereoDepth:
         rng = np.linalg.norm(pts, axis=1)
         sigma_z = z * z * self.sigma_d / (f * baseline)
         return {'directions': pts / rng[:, None], 'ranges': rng, 'sigmas': sigma_z * rng / z,
-                'eps': eps_map[v, u].astype(float), 'pixels': np.stack([u, v], axis=1)}
+                'eps': eps_map[v, u].astype(float), 'pixels': np.stack([u, v], axis=1),
+                'rect_rotation': R1, 'rect_projection': (f, cx, cy), 'image_size': self.size}
