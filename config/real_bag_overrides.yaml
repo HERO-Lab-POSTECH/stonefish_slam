@@ -26,14 +26,16 @@
     filter.threshold: 40
     filter.skip: 2
 
-    # ---- Loop closure: relaxed gates, bounded cost ----
-    nssm.enable: true          # kept on for real bags as before (slam.yaml turned the default off 12-08)
-    nssm.min_points: 50
-    nssm.max_translation: 10.0
-    nssm.max_rotation: 1.047   # 60 degrees
-    nssm.source_frames: 3
-    nssm.cov_samples: 0        # skip covariance sampling (too slow on real data)
-    nssm.try_interval: 5       # try a loop closure every 5 keyframes only
+    # ---- Loop closure (core/loop_closure.py, on by default) ----
+    # The old NSSM search and its relaxed gates for real bags (min_points 50, max_translation 10 m,
+    # max_rotation 60 deg, cov_samples 0, try_interval 5) went with it on 2026-12-08. With
+    # cov_samples 0 that search could never accept a loop (no covariance, no PCM edge).
+    loop.source_frames: 3
+    # The covariance scale depends on how many frames the source cloud stacks; this is the GT-free fit
+    # at source_frames 3 (scripts/loop_closure_offline.py --calibrate on the three sim evaluation
+    # recordings pooled: 0.065; per recording 0.057-0.086). Not fitted on real sonar: rerun --calibrate
+    # on a real-bag dump (loop.dump_path) to fit it there.
+    loop.covariance_scale: 0.065
 
     # ---- Output ----
     # Cloud topic unused during bag runs; publishing was measured blocking the

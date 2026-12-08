@@ -12,7 +12,7 @@
 # evaluation (59152 = start of the FLS/camera z-descent leg); bags end at ~59725.
 #
 # From 김민종 colcon_ws2 (08-26~27 work, received 2026-12-07), ported to main's launch:
-#   - data source + nssm off come from config/v2_7_scenario_overrides.yaml stacked on
+#   - data source + loop closure off come from config/v2_7_scenario_overrides.yaml stacked on
 #     config/real_bag_overrides.yaml (main's slam.launch.py has no ssm/nssm_enable args)
 #   - ICP chain icp_real_bag.yaml, which equals the icp.yaml his run used
 #   - SLANT_CORRECTION is gone: his 'floor' is main's default sonar.projection: altitude

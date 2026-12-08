@@ -1,0 +1,1002 @@
+"""Probabilistic loop closure for the forward-looking-sonar pose graph.
+
+Replaced (2026-12-08) the hand gates of the old NSSM search, deleted with this change,
+with tests derived from the pose uncertainty and from the run's own data, at one confidence
+level shared with PCM:
+
+1. **Eligibility** — a past keyframe j can close a loop only after the vehicle's sonar
+   footprint has left j's footprint entirely once (estimated poses). This replaces the
+   ``min_st_sep`` keyframe count: "came back" is the definition itself. A footprint is the
+   range band the keyframe's own points span (central 90 %) over the horizontal FOV.
+2. **Candidate** — for every eligible j, the expected footprint overlap E[ov] between the
+   newest keyframe i and j under the relative-pose distribution N(mu, Sigma) (unscented
+   sigma points). The j with the largest E[ov] is tried; E[ov] == 0 means no attempt.
+3. **Registration** — the local maximum, nearest the graph's prediction mu, of the overlap
+   f(x) = fraction of source points with a target point within rho (Nelder-Mead from mu).
+   rho is half the configured voxel size (``point_downsample_resolution``): a point and its
+   re-observation fall within half a voxel. Measured on v2.7 (tracks/loop.md §6.3): the
+   previous global search (SHGO grid + ICP) locked onto the sonar fan's shape 6 m off; the
+   local maximum from mu is within 1 m of the true relative pose for 77 % of candidates.
+4. **Significance** — f at the result against an empirical null: the same local search from
+   the same mu against keyframes that cannot share the view (E[ov] = 0), each drawn at most once
+   per attempt (the search is deterministic: a target drawn twice is the same value twice).
+   p = (1 + #{null >= observed}) / (N + 1) <= 1 - confidence. No test is made until the pool
+   holds 1/(1 - confidence) - 1 distinct values (99 at 0.99). A candidate met before that (the
+   warm-up) is registered, given its covariance and gated, then waits untested in the PCM
+   window, out of PCM; once the pool is ready it is tested against it like every waiting
+   candidate. The pool mixes sources and mu, so the draws are not exchangeable with the
+   observation and the level is nominal (known limit).
+   The pool grows with every attempt, so candidates still waiting for PCM are re-tested
+   against it before each PCM run (on v2.7 the three candidates verified against the first
+   ~100 draws were the three wrong ones).
+5. **Covariance** — Laplace: -log f is taken as an unnormalised negative log-likelihood and
+   its Hessian at the registration (central differences on x, y and theta, steps rho, rho,
+   rho / median source range) is the measurement information. A direction with no curvature
+   (a floor that slides along-track) carries no information: there the variance is the
+   prior's chi-square box, the region the local search explores. -log f is a log-likelihood
+   only up to a scale (how many independent observations the overlap holds), so the
+   covariance is ``cov_scale`` x the inverse Hessian. The scale is fitted without ground
+   truth on short baselines (``fit_cov_scale``): every keyframe registered, exactly as a
+   loop, against the nearest keyframe whose data it does not share, where the navigation's
+   own prediction is accurate and its covariance small — median NIS = median chi2_3. On a
+   long loop the graph's prediction covariance swamps the measurement's and the scale
+   cannot be told apart (fitted there it sticks at 0).
+6. **Verification** — Mahalanobis test against the graph prediction,
+   d^2 = e^T (Sigma_prior + Sigma_z)^-1 e <= chi2_3(confidence).
+7. **Consistency** — PCM (Mangelson et al., ICRA 2018) with the paper's error covariance:
+   both measurements plus the two path covariances (target-target and source-source),
+   taken from the joint marginals of the iSAM2 graph, added as independent (known limit:
+   in one robot's graph the two paths are correlated). The window counts candidates, so
+   it no longer collapses when ``loop.try_interval`` > 1; the minimum is counted over loops
+   that share no sensor data.
+
+An optional second registration of the same candidate (``camera``, e.g. stereo place
+recognition) takes the same verification (6) and joins the same PCM window (7).
+
+Ground truth is never read here: inputs are keyframe estimates, their marginal
+covariances, the sonar points and the altimeter.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import OrderedDict, defaultdict, deque
+from types import SimpleNamespace
+from typing import Callable, Optional
+
+import gtsam
+import numpy as np
+from scipy.optimize import brentq, minimize
+from scipy.spatial import cKDTree
+from scipy.stats import chi2
+
+from stonefish_slam.utils.conversions import X
+
+_log = logging.getLogger('LoopClosure')
+
+
+# --------------------------------------------------------------------------- SE(2) helpers
+def se2_adjoint(pose: gtsam.Pose2) -> np.ndarray:
+    """Adjoint of a Pose2 in GTSAM's (x, y, theta) tangent ordering (== Pose2.AdjointMap)."""
+    c, s = np.cos(pose.theta()), np.sin(pose.theta())
+    return np.array([[c, -s, pose.y()], [s, c, -pose.x()], [0.0, 0.0, 1.0]])
+
+
+def between_cov(rel: gtsam.Pose2, cov_a: np.ndarray, cov_b: np.ndarray,
+                cov_ab: Optional[np.ndarray] = None) -> np.ndarray:
+    """Covariance of rel = a^-1 b in rel's tangent space (GTSAM right perturbations).
+
+    delta_rel = -Ad(rel^-1) delta_a + delta_b, so
+    Sigma = Ad S_aa Ad^T + S_bb - Ad S_ab - S_ab^T Ad^T. Without ``cov_ab`` the two poses
+    are taken as independent, which over-states the spread of a SLAM graph (its poses
+    are positively correlated through shared history) — the conservative side.
+    """
+    A = se2_adjoint(rel.inverse())
+    S = A @ cov_a @ A.T + cov_b
+    if cov_ab is not None:
+        S = S - A @ cov_ab - cov_ab.T @ A.T
+    return 0.5 * (S + S.T)
+
+
+def se2_exp_batch(xi: np.ndarray) -> np.ndarray:
+    """Exp map of an (N, 3) twist array to (N, 3) poses (x, y, theta)."""
+    vx, vy, w = xi[:, 0], xi[:, 1], xi[:, 2]
+    small = np.abs(w) < 1e-9
+    ws = np.where(small, 1.0, w)
+    a = np.where(small, 1.0, np.sin(ws) / ws)
+    b = np.where(small, 0.0, (1.0 - np.cos(ws)) / ws)
+    return np.c_[a * vx - b * vy, b * vx + a * vy, w]
+
+
+def compose_batch(mu: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """mu (x, y, theta) composed with each row of d (N, 3)."""
+    c, s = np.cos(mu[2]), np.sin(mu[2])
+    return np.c_[mu[0] + c * d[:, 0] - s * d[:, 1], mu[1] + s * d[:, 0] + c * d[:, 1], mu[2] + d[:, 2]]
+
+
+def sigma_offsets(cov: np.ndarray) -> np.ndarray:
+    """Symmetric unscented sigma offsets (6, 3) of a 3x3 covariance.
+
+    Scaled unscented transform with alpha = 1, kappa = 0 (lambda = 0): points at
+    +-sqrt(n) columns of a matrix square root, equal weights 1/(2n), centre weight 0.
+    The symmetric square root (eigen-decomposition, negative round-off clipped to 0)
+    keeps a semi-definite marginal from raising where Cholesky would.
+    """
+    w, V = np.linalg.eigh(0.5 * (cov + cov.T))
+    root = V * np.sqrt(np.clip(w, 0.0, None))  # columns = scaled eigenvectors
+    k = np.sqrt(3.0)
+    return np.vstack([k * root.T, -k * root.T])
+
+
+# --------------------------------------------------------------------------- sonar footprint
+def footprint_band(altitude: Optional[float], tilt: float, vfov: float,
+                   range_min: float, range_max: float):
+    """Ground-range band (g_min, g_max) the FLS beam hits on a flat floor.
+
+    The beam spans depression angles tilt +- vfov/2 (sensor mounting + beam aperture).
+    Without an altitude the whole slant range is used — no floor model, widest footprint.
+    """
+    if altitude is None or not np.isfinite(altitude) or altitude <= 0.0:
+        return float(range_min), float(range_max)
+    h = float(altitude)
+    dep_lo, dep_hi = tilt - vfov / 2.0, tilt + vfov / 2.0
+    g_floor_max = np.sqrt(max(range_max ** 2 - h ** 2, 0.0))
+    g_floor_min = np.sqrt(max(range_min ** 2 - h ** 2, 0.0))
+    g_min = max(h / np.tan(dep_hi), g_floor_min) if dep_hi > 0 else g_floor_min
+    g_max = min(h / np.tan(dep_lo), g_floor_max) if dep_lo > 0 else g_floor_max
+    return float(g_min), float(max(g_max, g_min))
+
+
+def footprint_samples(band, half_fov: float, n_range: int = 12, n_bearing: int = 26) -> np.ndarray:
+    """Area-uniform sample points (M, 2) of the footprint sector, sensor frame."""
+    g0, g1 = band
+    u = (np.arange(n_range) + 0.5) / n_range
+    r = np.sqrt(g0 ** 2 + u * (g1 ** 2 - g0 ** 2))
+    b = (np.arange(n_bearing) + 0.5) / n_bearing * 2.0 * half_fov - half_fov
+    R, B = np.meshgrid(r, b, indexing='ij')
+    return np.c_[(R * np.cos(B)).ravel(), (R * np.sin(B)).ravel()]
+
+
+def in_footprint(points: np.ndarray, band, half_fov: float) -> np.ndarray:
+    """Which points (..., 2), in the footprint owner's frame, lie inside its sector."""
+    r = np.hypot(points[..., 0], points[..., 1])
+    return (r >= band[0]) & (r <= band[1]) & (np.abs(np.arctan2(points[..., 1], points[..., 0])) <= half_fov)
+
+
+def expected_overlap(samples_i: np.ndarray, mu: np.ndarray, cov: np.ndarray,
+                     bands_j: np.ndarray, half_fov: float) -> np.ndarray:
+    """E[ov(i -> j)] for J candidates at once.
+
+    Args:
+        samples_i: (M, 2) footprint samples of keyframe i in i's frame.
+        mu: (J, 3) mean of j^-1 i (pose of i in j's frame).
+        cov: (J, 3, 3) covariance of that relative pose.
+        bands_j: (J, 2) footprint band of each j.
+
+    Returns:
+        (J,) expected fraction of i's footprint inside j's footprint.
+    """
+    out = np.zeros(len(mu))
+    for k in range(len(mu)):
+        poses = compose_batch(mu[k], se2_exp_batch(sigma_offsets(cov[k])))  # (6, 3)
+        c, s = np.cos(poses[:, 2])[:, None], np.sin(poses[:, 2])[:, None]
+        px = poses[:, 0:1] + c * samples_i[None, :, 0] - s * samples_i[None, :, 1]
+        py = poses[:, 1:2] + s * samples_i[None, :, 0] + c * samples_i[None, :, 1]
+        out[k] = in_footprint(np.stack([px, py], -1), bands_j[k], half_fov).mean()
+    return out
+
+
+def sector_samples(sector, n_range: int = 12, n_bearing: int = 26) -> np.ndarray:
+    """Area-uniform samples (M, 2) of a sector (g_min, g_max, bearing_min, bearing_max), own frame.
+
+    The asymmetric form of footprint_samples, for a sensor whose footprint is measured per
+    keyframe in range and bearing (the stereo camera: its triangulated points' percentiles).
+    """
+    g0, g1, b0, b1 = sector
+    u = (np.arange(n_range) + 0.5) / n_range
+    r = np.sqrt(g0 ** 2 + u * (g1 ** 2 - g0 ** 2))
+    b = b0 + (np.arange(n_bearing) + 0.5) / n_bearing * (b1 - b0)
+    R, B = np.meshgrid(r, b, indexing='ij')
+    return np.c_[(R * np.cos(B)).ravel(), (R * np.sin(B)).ravel()]
+
+
+def in_sector(points: np.ndarray, sector) -> np.ndarray:
+    g0, g1, b0, b1 = sector
+    r = np.hypot(points[..., 0], points[..., 1])
+    b = np.arctan2(points[..., 1], points[..., 0])
+    return (r >= g0) & (r <= g1) & (b >= b0) & (b <= b1)
+
+
+def expected_sector_overlap(samples_i: np.ndarray, mu: np.ndarray, cov: np.ndarray, sectors_j) -> np.ndarray:
+    """expected_overlap for per-keyframe sectors (see sector_samples)."""
+    out = np.zeros(len(mu))
+    for k in range(len(mu)):
+        poses = compose_batch(mu[k], se2_exp_batch(sigma_offsets(cov[k])))
+        c, s = np.cos(poses[:, 2])[:, None], np.sin(poses[:, 2])[:, None]
+        px = poses[:, 0:1] + c * samples_i[None, :, 0] - s * samples_i[None, :, 1]
+        py = poses[:, 1:2] + s * samples_i[None, :, 0] + c * samples_i[None, :, 1]
+        out[k] = in_sector(np.stack([px, py], -1), sectors_j[k]).mean()
+    return out
+
+
+# --------------------------------------------------------------------------- PCM
+def pcm_error(z_a: gtsam.Pose2, z_b: gtsam.Pose2, path_t: gtsam.Pose2, path_s: gtsam.Pose2):
+    """Cycle error of two loops a, b (z = target^-1 source).
+
+    path_t = x_tb^-1 x_ta, path_s = x_sa^-1 x_sb. Predicted z_b = path_t z_a path_s.
+    Returns (e, E) with E = z_b^-1 * prediction and e = Log(E).
+    """
+    E = z_b.between(path_t.compose(z_a).compose(path_s))
+    return gtsam.Pose2.Logmap(E), E
+
+
+def pcm_error_cov(E: gtsam.Pose2, z_a: gtsam.Pose2, path_s: gtsam.Pose2,
+                  cov_za, cov_zb, cov_path_t, cov_path_s) -> np.ndarray:
+    """First-order covariance of the PCM cycle error (Mangelson et al. 2018, Sec. IV).
+
+    All four terms enter as right perturbations of E:
+      z_b    : -Ad(E^-1)           z_a    : Ad(path_s^-1)
+      path_s : I                    path_t : Ad((z_a path_s)^-1)
+    The four are taken as independent, as in the paper's block-diagonal Sigma.
+    """
+    Ae = se2_adjoint(E.inverse())
+    As = se2_adjoint(path_s.inverse())
+    At = se2_adjoint(z_a.compose(path_s).inverse())
+    S = Ae @ cov_zb @ Ae.T + As @ cov_za @ As.T + cov_path_s + At @ cov_path_t @ At.T
+    return 0.5 * (S + S.T)
+
+
+def mahalanobis2(e: np.ndarray, cov: np.ndarray) -> float:
+    """Squared Mahalanobis norm e^T cov^-1 e (inf if cov is singular)."""
+    try:
+        return float(e @ np.linalg.solve(cov, e))
+    except np.linalg.LinAlgError:
+        return float('inf')
+
+
+def robust_parts(factor):
+    """(base covariance, Cauchy constant) of a robust BetweenFactorPose2.
+
+    The python wrapper exposes neither, so both are read back through the factor itself:
+    linearised at its own measurement the Cauchy weight is 1 and the information block of the
+    second key is the base information; at a one-sigma offset error() = c^2/2 log(1 + e^2/c^2)
+    is solved for c. Cauchy is the only kernel the SLAM node puts on pose factors.
+    """
+    k0, k1 = factor.keys()
+    m = factor.measured()
+    v = gtsam.Values()
+    v.insert(k0, gtsam.Pose2())
+    v.insert(k1, m)
+    cov = np.linalg.inv(np.asarray(factor.linearize(v).information())[3:6, 3:6])
+    cov = 0.5 * (cov + cov.T)
+    v.update(k1, m.compose(gtsam.Pose2.Expmap(np.sqrt(np.diag(cov)))))
+    e = np.asarray(factor.unwhitenedError(v))
+    e2, err = float(e @ np.linalg.solve(cov, e)), float(factor.error(v))
+    c = brentq(lambda c: 0.5 * c * c * np.log1p(e2 / (c * c)) - err, 1e-3, 1e3)
+    return cov, float(c)
+
+
+def measurement_cov(H: np.ndarray, cov_prior: np.ndarray, scale: float, box_k: float) -> np.ndarray:
+    """scale x H^-1, each eigen-direction of H capped at the prior's chi-square box.
+
+    H is the Laplace information of the overlap at scale 1. Along an eigen-direction with less
+    curvature than the box (a floor sliding along-track, or z not a strict maximum) the local
+    search could find nothing: the variance there is the box's, box_k^2 v' Sigma_prior v.
+    """
+    w, V = np.linalg.eigh(np.asarray(H, float) / float(scale))
+    box = box_k ** 2 * np.asarray(cov_prior, float)
+    floor = np.array([1.0 / max(float(v @ box @ v), 1e-12) for v in V.T])
+    w = np.maximum(w, floor)
+    return V @ np.diag(1.0 / w) @ V.T
+
+
+def fit_cov_scale(records, box_k: float, lo: float = 1e-6, hi: float = 1e6):
+    """Scale s with median(nu' (Sigma_pred + measurement_cov(H, Sigma_prior, s))^-1 nu) = median(chi2_3).
+
+    No reference: each record (nu, H, Sigma_prior, Sigma_pred) is a registration's innovation
+    against a prediction that does not use the registered data, with that prediction's own
+    covariance. Medians, so that the tail (wrong registrations) does not set the scale — the
+    form of eval/noise_calibration.icp_scale_from_innovation. The median NIS falls
+    monotonically in s; returns (s, median NIS at s, median NIS of the prediction alone), with
+    s = lo when the prediction alone already explains the innovations (not identified) and hi
+    when no scale in range does.
+    """
+    target = float(chi2.ppf(0.5, 3))
+    recs = [(np.asarray(nu, float), np.asarray(H, float), np.asarray(cp, float), np.asarray(cq, float))
+            for nu, H, cp, cq in records]
+
+    def nis(s):
+        return float(np.median([mahalanobis2(nu, cq + measurement_cov(H, cp, s, box_k)) for nu, H, cp, cq in recs]))
+
+    pred_only = float(np.median([mahalanobis2(nu, cq) for nu, _, _, cq in recs]))
+    if nis(lo) <= target:
+        return lo, nis(lo), pred_only
+    if nis(hi) > target:
+        return hi, nis(hi), pred_only
+    a, b = np.log(lo), np.log(hi)
+    for _ in range(50):   # log-bisection: 27.6 / 2^50 in log s
+        m = 0.5 * (a + b)
+        a, b = (m, b) if nis(np.exp(m)) > target else (a, m)
+    s = float(np.exp(0.5 * (a + b)))
+    return s, nis(s), pred_only
+
+
+def _stamp(t) -> float:
+    """Seconds from a builtin_interfaces Time, an rclpy Time or a number."""
+    if hasattr(t, 'sec'):
+        return t.sec + t.nanosec * 1e-9
+    if hasattr(t, 'nanoseconds'):
+        return t.nanoseconds * 1e-9
+    return float(t)
+
+
+# --------------------------------------------------------------------------- the module
+
+
+def overlap_fn(source: np.ndarray, target: np.ndarray, rho: float, tree=None):
+    """f(x) = fraction of source points, placed at pose x in the target frame, with a target
+    point within rho. ``tree``: a k-d tree already built on ``target``."""
+    tree = cKDTree(target) if tree is None else tree
+
+    def f(x) -> float:
+        c, s = np.cos(x[2]), np.sin(x[2])
+        q = np.c_[x[0] + c * source[:, 0] - s * source[:, 1], x[1] + s * source[:, 0] + c * source[:, 1]]
+        d, _ = tree.query(q, distance_upper_bound=rho)
+        return float(np.mean(np.isfinite(d)))
+    return f
+
+
+def thin(points: np.ndarray, rho: float) -> np.ndarray:
+    """One point per rho x rho cell."""
+    if len(points) == 0:
+        return points
+    _, idx = np.unique(np.floor(points / rho).astype(np.int64), axis=0, return_index=True)
+    return points[idx]
+
+
+class LoopClosure:
+    """Uncertainty-gated loop closure with PCM. One instance per SLAM node.
+
+    Args:
+        fg: FactorGraph (keyframes, ISAM2, factor insertion, Bron-Kerbosch).
+        localization: Localization — only its ``point_resolution`` is read (rho = half of it).
+        sonar: dict with horizontal_fov, vertical_fov, tilt (rad), range_min, range_max (m).
+        confidence: one level for every test here (significance, verification, PCM).
+        min_pcm: minimum clique size to accept (kept from the legacy path, finding/048).
+        pcm_window: number of verified candidates kept for PCM (a compute bound for the
+            max-clique search, not a decision threshold). Raised to min_pcm x source_frames:
+            sonar loops of consecutive keyframes share their source clouds, so a window of
+            fewer entries can never hold min_pcm independent ones when every keyframe verifies.
+        source_frames: keyframes aggregated into each side's cloud.
+        null_per_attempt: null draws added per attempt once the pool holds the minimum
+            (a compute bound; the first attempt draws the whole minimum).
+        cov_scale: measurement covariance = cov_scale x the overlap's inverse Laplace
+            information. Fitted without ground truth (``fit_cov_scale`` on ``short_baseline``
+            pairs, ``scripts/loop_closure_offline.py --calibrate``); the node's value is
+            ``loop.covariance_scale``.
+        log: callable for one-line instrumentation (the node passes get_logger().info).
+        camera: optional second registration of the same candidate, ``camera(i, j)`` ->
+            (gtsam.Pose2 z of i in j's frame, 3x3 covariance) or None — e.g. the camera lane's
+            ``CameraVOInput.loop_measurement``. Its result takes the same chi-square gate and
+            joins the same PCM window; it is not re-tested against the sonar overlap null.
+        camera_band: optional per-keyframe camera footprint, ``camera_band(key)`` ->
+            (range_min, range_max, bearing_min, bearing_max) in the keyframe frame or None —
+            e.g. the 5th-95th percentiles of the keyframe's triangulated stereo points. With it,
+            the camera gets its own candidate (largest expected camera-footprint overlap among
+            keyframes whose camera footprint the vehicle has left); without it the camera is
+            asked about the sonar's candidate.
+        dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
+            and every factor pushed to ISAM2 is appended to this file (pickle records), so the
+            graph can be rebuilt offline and loop-closure variants compared on identical input
+            (scripts/loop_closure_offline.py).
+    """
+
+    def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
+                 min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
+                 null_per_attempt: int = 5, cov_scale: float = 1.0,
+                 log: Optional[Callable[[str], None]] = None,
+                 dump_path: str = '', camera: Optional[Callable] = None,
+                 camera_band: Optional[Callable] = None):
+        self.fg = fg
+        self.camera = camera
+        self.camera_band = camera_band
+        self.cam_sector, self.cam_samples, self.cam_pending, self.cam_left = {}, {}, [], []
+        self.loc = localization
+        self.rho = 0.5 * float(getattr(localization, 'point_resolution', 0.5) or 0.5)
+        self.half_fov = 0.5 * sonar['horizontal_fov']
+        self.sonar = sonar
+        self.confidence = confidence
+        self.chi2_3 = float(chi2.ppf(confidence, 3))
+        self.box_k = float(np.sqrt(self.chi2_3))
+        self.null_min = int(np.ceil(1.0 / (1.0 - confidence))) - 1   # 99 at 0.99
+        self.null = deque(maxlen=10 * self.null_min)   # memory of the pool (x10: a hand bound)
+        self._targets = OrderedDict()   # j -> (window poses, target cloud, k-d tree)
+        self.null_per_attempt = max(1, int(null_per_attempt))
+        self.cov_scale = float(cov_scale)
+        self.min_pcm = int(min_pcm)
+        self.source_frames = max(1, int(source_frames))
+        self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm) * self.source_frames))
+        self.log = log or _log.info
+        self.band = {}        # key -> footprint band (g_min, g_max)
+        self.samples = {}     # key -> footprint samples in its own frame
+        self.pending = []     # keys whose footprint the vehicle has not left yet
+        self.left = []        # keys it has left (eligible targets), ascending
+        self.observed_upto = -1
+        self.dump_path = dump_path
+        self.dumped_keys = 0
+        self.dumped_factors = 0
+        self.counters = {k: 0 for k in (
+            'attempted', 'no_candidate', 'few_points', 'null_warmup', 'no_structure', 'gate_reject',
+            'verified', 'retest_drop', 'inserted', 'insert_failed', 'pcm_runs', 'marginals_fallback',
+            'error', 'dump_error',
+            'cam_no_candidate', 'cam_none', 'cam_gate_reject', 'cam_verified', 'cam_inserted')}
+
+    # ----------------------------------------------------------------- eligibility
+    def _register(self, key: int, altitude) -> None:
+        """Footprint of a keyframe: where its sonar actually returned points.
+
+        The ground-range band is the central 90 % (5th-95th percentile) of the keyframe's
+        own point ranges — measured, so a mounting that differs from ``sonar.*`` (the v2.7
+        FLS returns 12-36 m where tilt 30 deg / vfov 20 deg predicts 6-14 m at 4.7 m
+        altitude) does not mislead it. With too few points it falls back to the beam
+        geometry of ``sonar.*`` at the current altitude.
+        """
+        s = self.sonar
+        pts = np.asarray(getattr(self.fg.keyframes[key], 'points', np.zeros((0, 2))))
+        if len(pts) >= 20:
+            r = np.hypot(pts[:, 0], pts[:, 1])
+            band = (float(np.percentile(r, 5)), float(np.percentile(r, 95)))
+        else:
+            band = footprint_band(altitude, s['tilt'], s['vertical_fov'], s['range_min'], s['range_max'])
+        self.band[key] = band
+        self.samples[key] = footprint_samples(band, self.half_fov)
+
+    def observe(self, altitude) -> None:
+        """Register every keyframe added since the last call and update eligibility."""
+        kfs = self.fg.keyframes
+        for k in range(self.observed_upto + 1, len(kfs)):
+            self._register(k, altitude)
+            pose_k = kfs[k].pose
+            still = []
+            for j in self.pending:
+                rel = kfs[j].pose.between(pose_k)  # k in j's frame
+                c, s = np.cos(rel.theta()), np.sin(rel.theta())
+                P = self.samples[k]
+                pts = np.c_[rel.x() + c * P[:, 0] - s * P[:, 1], rel.y() + s * P[:, 0] + c * P[:, 1]]
+                if in_footprint(pts, self.band[j], self.half_fov).any():
+                    still.append(j)
+                else:
+                    self.left.append(j)
+            self.pending = still + [k]
+            if self.camera_band is not None:
+                self._observe_camera(k)
+            self.observed_upto = k
+        self.left.sort()
+        self.cam_left.sort()
+
+    def _observe_camera(self, k: int) -> None:
+        """The same eligibility for the camera footprint (a keyframe without one never becomes
+        a camera candidate, and cannot tell whether earlier footprints have been left)."""
+        sector = self.camera_band(k)
+        if sector is None:
+            return
+        self.cam_sector[k] = tuple(float(v) for v in sector)
+        self.cam_samples[k] = sector_samples(self.cam_sector[k])
+        kfs = self.fg.keyframes
+        still = []
+        for j in self.cam_pending:
+            rel = kfs[j].pose.between(kfs[k].pose)
+            c, s = np.cos(rel.theta()), np.sin(rel.theta())
+            P = self.cam_samples[k]
+            pts = np.c_[rel.x() + c * P[:, 0] - s * P[:, 1], rel.y() + s * P[:, 0] + c * P[:, 1]]
+            (still if in_sector(pts, self.cam_sector[j]).any() else self.cam_left).append(j)
+        self.cam_pending = still + [k]
+
+    def select_camera_candidate(self, i: int):
+        """Camera-left j with the largest expected camera-footprint overlap, or None -> (j, E[ov], Sigma_rel)."""
+        if i not in self.cam_samples:
+            return None
+        eligible = [j for j in self.cam_left if j < i]
+        if not eligible:
+            return None
+        kfs = self.fg.keyframes
+        pose_i, cov_i = kfs[i].pose, self._cov(i)
+        mus, covs = [], []
+        for j in eligible:
+            rel = kfs[j].pose.between(pose_i)
+            mus.append([rel.x(), rel.y(), rel.theta()])
+            covs.append(between_cov(rel, self._cov(j), cov_i))
+        mus, covs = np.asarray(mus), np.asarray(covs)
+        eov = expected_sector_overlap(self.cam_samples[i], mus, covs, [self.cam_sector[j] for j in eligible])
+        k = int(np.argmax(eov))
+        if eov[k] <= 0.0:
+            return None
+        return eligible[k], float(eov[k]), covs[k]
+
+    # ----------------------------------------------------------------- candidate
+    def _cov(self, key: int) -> np.ndarray:
+        cov = self.fg.keyframes[key].cov
+        return np.asarray(cov) if cov is not None else self.fg._default_covariance()
+
+    def select_candidate(self, i: int):
+        """Eligible j with the largest expected footprint overlap, or None.
+
+        Returns (j, E[ov], Sigma_rel, keys with E[ov] = 0) — the last are the null pool's
+        source: places the newest keyframe cannot be seeing.
+        """
+        first_source = i - self.source_frames + 1
+        half = self.source_frames // 2
+        eligible = [j for j in self.left if j + half < first_source]
+        if not eligible:
+            return None
+        kfs = self.fg.keyframes
+        pose_i, cov_i = kfs[i].pose, self._cov(i)
+        mus, covs = [], []
+        for j in eligible:
+            rel = kfs[j].pose.between(pose_i)
+            mus.append([rel.x(), rel.y(), rel.theta()])
+            covs.append(between_cov(rel, self._cov(j), cov_i))
+        mus, covs = np.asarray(mus), np.asarray(covs)
+        bands = np.asarray([self.band[j] for j in eligible])
+        eov = expected_overlap(self.samples[i], mus, covs, bands, self.half_fov)
+        k = int(np.argmax(eov))
+        if eov[k] <= 0.0:
+            return None
+        unseen = [j for j, e in zip(eligible, eov) if e == 0.0]
+        return eligible[k], float(eov[k]), covs[k], unseen
+
+    # ----------------------------------------------------------------- registration
+    def cloud(self, ref: int, keys) -> np.ndarray:
+        """Points of ``keys`` in keyframe ``ref``'s frame (current estimates), thinned at rho."""
+        kfs = self.fg.keyframes
+        out = []
+        for k in keys:
+            if 0 <= k < len(kfs):
+                rel = kfs[ref].pose.between(kfs[k].pose)
+                c, s = np.cos(rel.theta()), np.sin(rel.theta())
+                p = np.asarray(kfs[k].points, np.float64)
+                if len(p):
+                    out.append(np.c_[rel.x() + c * p[:, 0] - s * p[:, 1], rel.y() + s * p[:, 0] + c * p[:, 1]])
+        return thin(np.vstack(out), self.rho) if out else np.zeros((0, 2))
+
+    # ponytail: least-recently-used cap on cached target clouds (~50 kB each); a long mission
+    # rebuilds the oldest ones on demand. Raise it if profiling shows misses on revisits.
+    TARGET_CACHE = 256
+
+    def _target(self, j: int):
+        """Target cloud of keyframe j and its k-d tree, reused while every pose of the window is
+        unchanged bit for bit (a stored keyframe pose moves only when the graph refreshes it), so
+        the result equals cloud(j, target_keys(j)). Most of an attempt's time is null draws whose
+        targets are old keyframes: their clouds and trees no longer need rebuilding."""
+        kfs = self.fg.keyframes
+        keys = tuple(k for k in self.target_keys(j) if 0 <= k < len(kfs))
+        poses = tuple((kfs[k].pose.x(), kfs[k].pose.y(), kfs[k].pose.theta()) for k in (j,) + keys)
+        hit = self._targets.get(j)
+        if hit is not None and hit[0] == poses:
+            self._targets.move_to_end(j)
+            return hit[1], hit[2]
+        cloud = self.cloud(j, keys)
+        tree = cKDTree(cloud) if len(cloud) >= 3 else None
+        self._targets[j] = (poses, cloud, tree)
+        self._targets.move_to_end(j)
+        if len(self._targets) > self.TARGET_CACHE:
+            self._targets.popitem(last=False)
+        return cloud, tree
+
+    def target_keys(self, j: int):
+        half = self.source_frames // 2
+        return range(j - half, j + half + 1)
+
+    def local_max(self, f, mu: np.ndarray, cov: np.ndarray):
+        """Nelder-Mead on -f from the prior mean, initial simplex = the prior's 1-sigma steps.
+
+        xatol rho/4 and maxfev 400 are numerical settings (resolution, compute bound).
+        """
+        sx = float(np.sqrt(max(cov[0, 0], cov[1, 1])))
+        st = float(np.sqrt(cov[2, 2]))
+        simplex = np.array([mu, mu + [sx, 0, 0], mu + [0, sx, 0], mu + [0, 0, st]])
+        res = minimize(lambda x: -f(x), mu, method='Nelder-Mead',
+                       options={'xatol': self.rho / 4, 'fatol': 1e-4, 'initial_simplex': simplex,
+                                'maxfev': 400})
+        return np.asarray(res.x, float), -float(res.fun)
+
+    def add_null(self, source: np.ndarray, mu: np.ndarray, cov: np.ndarray, unseen, seed: int) -> None:
+        """Null draws: the same local search from the same mu against places not in view.
+
+        Each place at most once per attempt. The search is deterministic, so drawing a place
+        twice only copies a value; with few places in the warm-up the pool used to be one
+        value repeated 99 times (review 12-08 #1).
+        """
+        if not unseen:
+            return
+        need = max(self.null_per_attempt, self.null_min - self.null_distinct())
+        rng = np.random.default_rng(seed)
+        for k in rng.choice(unseen, size=min(need, len(unseen)), replace=False):
+            target, tree = self._target(int(k))
+            if len(target) >= 3:
+                self.null.append(self.local_max(overlap_fn(source, target, self.rho, tree), mu, cov)[1])
+
+    def peak_cov(self, f, z: np.ndarray, source: np.ndarray, cov_prior: np.ndarray) -> np.ndarray:
+        """Measurement covariance from the curvature of the overlap at the registration (Laplace):
+        cov_scale x the inverse of laplace_information, capped at the prior's chi-square box."""
+        return measurement_cov(self.laplace_information(f, z, source), cov_prior, self.cov_scale, self.box_k)
+
+    def laplace_information(self, f, z: np.ndarray, source: np.ndarray) -> np.ndarray:
+        """Hessian of g = -log f at z, the overlap's information at scale 1.
+
+        g is an unnormalised negative log-likelihood (no per-point independence is assumed, so
+        the information does not grow with the point count; cov_scale carries the size). Its
+        Hessian at z in the tangent space (right perturbation, as gtsam's Pose2 factors) by
+        central differences, steps rho, rho, rho / median source range — the resolution f is
+        computed at. f is floored at one source point (1/N) so a step off the overlap stays
+        finite.
+        """
+        n = max(len(source), 1)
+        r_typ = float(np.median(np.hypot(source[:, 0], source[:, 1]))) if len(source) else 1.0
+        h = np.array([self.rho, self.rho, self.rho / max(r_typ, self.rho)])
+        zp = gtsam.Pose2(*z)
+
+        def g(d):
+            p = zp.compose(gtsam.Pose2.Expmap(np.asarray(d, float)))
+            return -np.log(max(float(f([p.x(), p.y(), p.theta()])), 1.0 / n))
+
+        g0 = g(np.zeros(3))
+        E = np.diag(h)
+        H = np.zeros((3, 3))
+        for a in range(3):
+            H[a, a] = (g(E[a]) - 2.0 * g0 + g(-E[a])) / h[a] ** 2
+            for b in range(a + 1, 3):
+                H[a, b] = H[b, a] = (g(E[a] + E[b]) - g(E[a] - E[b]) - g(E[b] - E[a]) + g(-E[a] - E[b])) \
+                    / (4.0 * h[a] * h[b])
+        return H
+
+    def short_baseline(self, i: int, rng: Optional[np.random.Generator] = None):
+        """Keyframe i registered against the nearest earlier keyframe it shares no data with — the
+        calibration pair of ``fit_cov_scale``.
+
+        j = i - source_frames - source_frames // 2: its target window ends right before i's source
+        window. Everything else is a loop attempt's: the same clouds, the same local search with
+        the candidate's independent-sum covariance (also the box of measurement_cov). The search
+        starts where a loop's would stand: at the graph's prediction moved by a draw from that
+        covariance (``rng``) — over a short baseline the prediction is far better than a loop's,
+        and a search started on it keeps part of its start (z would agree with the prediction it
+        is checked against and the scale would come out too small). Returns (j, z, ov, H at
+        scale 1, that covariance, start) or None.
+        """
+        j = i - self.source_frames - self.source_frames // 2
+        kfs = self.fg.keyframes
+        if j < 0 or i >= len(kfs):
+            return None
+        rel = kfs[j].pose.between(kfs[i].pose)
+        cov_rel = between_cov(rel, self._cov(j), self._cov(i))
+        source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
+        target, tree = self._target(j)
+        if len(source) < 3 or len(target) < 3:
+            return None
+        if rng is not None:
+            rel = rel.compose(gtsam.Pose2.Expmap(rng.multivariate_normal(np.zeros(3), cov_rel)))
+        start = np.array([rel.x(), rel.y(), rel.theta()])
+        f = overlap_fn(source, target, self.rho, tree)
+        x, ov = self.local_max(f, start, cov_rel)
+        return j, x, ov, self.laplace_information(f, x, source), cov_rel, start
+
+    # ----------------------------------------------------------------- PCM
+    def _path_cov_fn(self):
+        """Joint-marginal relative covariance between two keys, or the independent bound."""
+        keys = sorted({k for r in self.queue for k in (r.source_key, r.target_key)})
+        kfs = self.fg.keyframes
+        jm = None
+        try:
+            marg = gtsam.Marginals(self.fg.isam.getFactorsUnsafe(), self.fg.isam.calculateEstimate())
+            kv = gtsam.KeyVector()
+            for k in keys:
+                kv.append(X(k))
+            jm = marg.jointMarginalCovariance(kv)
+        except (RuntimeError, IndexError) as e:  # indeterminate system / missing key
+            self.counters['marginals_fallback'] += 1
+            _log.warning('joint marginals failed, using independent bound: %s', e)
+
+        def fn(a: int, b: int):
+            rel = kfs[a].pose.between(kfs[b].pose)
+            if a == b:
+                return rel, np.zeros((3, 3))
+            if jm is not None:
+                return rel, between_cov(rel, jm.at(X(a), X(a)), jm.at(X(b), X(b)), jm.at(X(a), X(b)))
+            return rel, between_cov(rel, self._cov(a), self._cov(b))
+        return fn
+
+    def tested(self, r) -> bool:
+        """A queued candidate PCM may use: inserted, not a sonar overlap (camera), or the pool is ready."""
+        return r.inserted or getattr(r, 'ov', None) is None or self.null_distinct() >= self.null_min
+
+    def run_pcm(self):
+        """Max clique of pairwise-consistent candidates in the window (indices into queue).
+
+        Sonar candidates still waiting for the null pool (the warm-up) take no part."""
+        self.counters['pcm_runs'] += 1
+        idx = [k for k, r in enumerate(self.queue) if self.tested(r)]
+        q = [self.queue[k] for k in idx]
+        if len(q) < self.min_pcm:
+            return [], 0
+        path = self._path_cov_fn()
+        G = defaultdict(list)
+        for a in range(len(q)):
+            for b in range(a + 1, len(q)):
+                ra, rb = q[a], q[b]
+                pt, cov_pt = path(rb.target_key, ra.target_key)   # x_tb^-1 x_ta
+                ps, cov_ps = path(ra.source_key, rb.source_key)   # x_sa^-1 x_sb
+                e, E = pcm_error(ra.estimated_transform, rb.estimated_transform, pt, ps)
+                S = pcm_error_cov(E, ra.estimated_transform, ps, ra.cov, rb.cov, cov_pt, cov_ps)
+                if mahalanobis2(e, S) <= self.chi2_3:
+                    G[a].append(b)
+                    G[b].append(a)
+        cliques = list(self.fg.find_cliques(G)) if G else []
+        if not cliques:
+            return [], 0
+        best = max(cliques, key=lambda c: (self.independent_count([q[k] for k in c]), len(c)))
+        n = self.independent_count([q[k] for k in best])
+        return ([idx[k] for k in best] if n >= self.min_pcm else []), n
+
+    def independent_count(self, loops) -> int:
+        """How many of these loops share no sensor data (greedy, so a lower bound).
+
+        A sonar loop is measured from the source keyframes i-source_frames+1..i and the target
+        keyframes j-half..j+half; two sonar loops any of whose windows overlap (source-source,
+        target-target, or one's source with the other's target — a third pass closing onto the
+        second) are partly the same measurement, so their errors agree whether right or wrong — PCM's
+        pairwise test cannot separate them, and min_pcm would be met by one registration
+        counted several times (eval-a-r1: five loops from sources 71-75 onto targets 36-37, all
+        1-2 m off, formed a clique). A camera loop uses the two keyframes only; loops from
+        different sensors share no data. Disjoint data is not independent error: the same
+        terrain repeated can still mislead disjoint windows the same way (known limit).
+        """
+        half = self.source_frames // 2
+
+        def windows(r):
+            if getattr(r, 'source', 'sonar') == 'sonar':
+                return ((r.source_key - self.source_frames + 1, r.source_key),
+                        (r.target_key - half, r.target_key + half))
+            return (r.source_key, r.source_key), (r.target_key, r.target_key)
+
+        def shares(r, k):
+            if getattr(r, 'source', 'sonar') != getattr(k, 'source', 'sonar'):
+                return False
+            return any(a[0] <= b[1] and b[0] <= a[1] for a in windows(r) for b in windows(k))
+
+        kept = []
+        for r in sorted(loops, key=lambda r: r.source_key):
+            if not any(shares(r, k) for k in kept):
+                kept.append(r)
+        return len(kept)
+
+    # ----------------------------------------------------------------- one keyframe
+    def on_keyframe(self, attempt: bool, altitude) -> bool:
+        """Call once per keyframe after the graph update. True if loop factors went in.
+
+        Any failure inside one attempt (a singular covariance, a camera callback's own error)
+        drops that attempt and is counted; the loop module must not take the SLAM callback
+        down with it.
+        """
+        try:
+            return self._on_keyframe(attempt, altitude)
+        except Exception as e:  # noqa: BLE001 — module boundary: count, log, keep the node alive
+            self.counters['error'] += 1
+            self.log(f"[LOOP] error {type(e).__name__}: {e}")
+            return False
+
+    def dump(self, altitude) -> None:
+        """Append new keyframes and new ISAM2 factors to dump_path (no-op when unset)."""
+        if not self.dump_path:
+            return
+        import pickle
+        recs = []
+        kfs = self.fg.keyframes
+        for k in range(self.dumped_keys, len(kfs)):
+            kf = kfs[k]
+            dr = getattr(kf, 'dr_pose', kf.pose)
+            img = getattr(kf, 'image', None)
+            recs.append(('keyframe', k, _stamp(kf.time), (dr.x(), dr.y(), dr.theta()),
+                         (kf.pose.x(), kf.pose.y(), kf.pose.theta()),
+                         np.asarray(kf.points, np.float32), altitude,
+                         None if img is None else np.asarray(img)))
+        factors = self.fg.isam.getFactorsUnsafe()
+        for n in range(self.dumped_factors, factors.size()):
+            f = factors.at(n)
+            if f is None:
+                continue
+            if hasattr(f, 'measured'):    # BetweenFactor
+                m = f.measured()
+            elif hasattr(f, 'prior'):     # PriorFactor
+                m = f.prior()
+            else:
+                continue
+            if not isinstance(m, gtsam.Pose2):  # landmark factors are not part of the dump
+                continue
+            keys = [gtsam.Symbol(k).index() for k in f.keys()]
+            nm = f.noiseModel()
+            if isinstance(nm, gtsam.noiseModel.Robust):
+                try:
+                    cov, robust = robust_parts(f)
+                except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                    # not a two-key Cauchy factor: kept without its noise, as older dumps did
+                    # (the offline rebuild drops it) — the dump must not stop loop closure
+                    cov, robust = None, True
+            else:
+                cov, robust = np.asarray(nm.covariance()), False
+                if not np.all(np.isfinite(cov)) and isinstance(nm, gtsam.noiseModel.Diagonal):
+                    # a direction left free (zero precision, e.g. odom_heading_sigma's position-only
+                    # increment and heading-only prior): covariance() is NaN, keep the precisions (1-D)
+                    cov = np.asarray(nm.precisions())
+            recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
+        with open(self.dump_path, 'ab') as fh:
+            for r in recs:
+                pickle.dump(r, fh)
+        # advanced only after the write: a failed write is retried, not left as a hole
+        self.dumped_keys, self.dumped_factors = len(kfs), factors.size()
+
+
+    def p_value(self, ov: float) -> float:
+        """(1 + #{null >= ov}) / (N + 1): the permutation-style p of an observed overlap."""
+        null = np.asarray(self.null)
+        return float((1.0 + np.sum(null >= ov)) / (len(null) + 1.0))
+
+    def null_distinct(self) -> int:
+        return int(np.unique(np.asarray(self.null)).size)
+
+    def significant(self, ov: float) -> bool:
+        """p <= 1 - confidence, tested only once the pool holds null_min distinct values."""
+        return self.null_distinct() >= self.null_min and self.p_value(ov) <= 1.0 - self.confidence
+
+    def _on_keyframe(self, attempt: bool, altitude) -> bool:
+        try:
+            self.dump(altitude)
+        except Exception as e:  # noqa: BLE001 — a dump problem must not switch loop closure off
+            self.counters['dump_error'] += 1
+            self.log(f"[LOOP] dump_error {type(e).__name__}: {e}")
+        self.observe(altitude)
+        if not attempt or not self.fg.keyframes:
+            return False
+        i = self.fg.current_key - 1
+        self.counters['attempted'] += 1
+        queued = False
+        cand = self.select_candidate(i)
+        if cand is None:
+            self.counters['no_candidate'] += 1
+            self.log(f"[LOOP] key={i} src_t={_stamp(self.fg.keyframes[i].time):.3f} stage=no_candidate "
+                     f"eligible={len(self.left)}")
+        else:
+            j, eov, cov_rel, unseen = cand
+            ctx = self._ctx(i, j, eov, cov_rel)
+            if self.camera is not None and self.camera_band is None:
+                queued = self._camera_candidate(ctx)
+            queued = self._sonar_candidate(ctx, unseen) or queued
+        if self.camera is not None and self.camera_band is not None:
+            cc = self.select_camera_candidate(i)
+            if cc is None:
+                self.counters['cam_no_candidate'] += 1
+            else:
+                queued = self._camera_candidate(self._ctx(i, *cc)) or queued
+        return self._pcm_and_insert() if queued else False
+
+    def _ctx(self, i: int, j: int, eov: float, cov_rel: np.ndarray):
+        kfs = self.fg.keyframes
+        src_t, tgt_t = _stamp(kfs[i].time), _stamp(kfs[j].time)
+        prior = kfs[j].pose.between(kfs[i].pose)
+        pr = f"pred={prior.x():.3f},{prior.y():.3f},{prior.theta():.4f} " \
+             f"sp={np.sqrt(cov_rel[0, 0]):.3f},{np.sqrt(cov_rel[1, 1]):.3f},{np.sqrt(cov_rel[2, 2]):.4f}"
+        head = f"key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
+        return SimpleNamespace(i=i, j=j, prior=prior, cov_rel=cov_rel, head=head, pr=pr, src_t=src_t, tgt_t=tgt_t)
+
+    def _gate(self, ctx, z: gtsam.Pose2, cov: np.ndarray):
+        """d^2 of a measurement against the graph prediction and whether it passes chi2_3."""
+        e = gtsam.Pose2.Logmap(ctx.prior.between(z))
+        d2 = mahalanobis2(e, ctx.cov_rel + cov)
+        return d2, d2 <= self.chi2_3
+
+    def _queue(self, ctx, z: gtsam.Pose2, cov: np.ndarray, ov, source: str) -> None:
+        self.queue.append(SimpleNamespace(source_key=ctx.i, target_key=ctx.j, estimated_transform=z, cov=cov,
+                                          inserted=False, src_t=ctx.src_t, tgt_t=ctx.tgt_t, ov=ov, source=source))
+
+    def _camera_candidate(self, ctx) -> bool:
+        """The same candidate registered by the camera: same chi2 gate, same PCM window.
+
+        No overlap re-test — the camera measurement carries its own inlier test. Logged as
+        [LOOPCAM] so the sonar attempt line stays one per attempt.
+        """
+        m = self.camera(ctx.i, ctx.j)
+        if m is None:
+            self.counters['cam_none'] += 1
+            return False
+        z, cov = m[0], np.asarray(m[1], float)
+        d2, ok = self._gate(ctx, z, cov)
+        zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} " \
+             f"sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
+        if not ok:
+            self.counters['cam_gate_reject'] += 1
+            self.log(f"[LOOPCAM] {ctx.head} stage=gate_reject d2={d2:.2f} {zs} {ctx.pr}")
+            return False
+        self.counters['cam_verified'] += 1
+        self.log(f"[LOOPCAM] {ctx.head} stage=verified d2={d2:.2f} {zs} {ctx.pr}")
+        self._queue(ctx, z, cov, None, 'camera')
+        return True
+
+    def _sonar_candidate(self, ctx, unseen) -> bool:
+        i, j, head, pr = ctx.i, ctx.j, '[LOOP] ' + ctx.head, ctx.pr
+        mu = np.array([ctx.prior.x(), ctx.prior.y(), ctx.prior.theta()])
+        source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
+        target, tree = self._target(j)
+        if len(source) < 3 or len(target) < 3:
+            self.counters['few_points'] += 1
+            self.log(f"{head} stage=few_points src={len(source)} tgt={len(target)} {pr}")
+            return False
+        f = overlap_fn(source, target, self.rho, tree)
+        x, ov = self.local_max(f, mu, ctx.cov_rel)
+        z = gtsam.Pose2(*x)
+        self.add_null(source, mu, ctx.cov_rel, unseen, seed=i * 100003 + j)
+        null = np.asarray(self.null)
+        zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} ov={ov:.3f}"
+        warm = self.null_distinct() < self.null_min   # tested later, against the ready pool
+        if warm:
+            st = f"null={len(null)} distinct={self.null_distinct()}"
+        else:
+            p = self.p_value(ov)
+            crit = float(np.quantile(null, self.confidence))
+            st = f"p={p:.4f} crit={crit:.3f} null_med={np.median(null):.3f}"
+            if not self.significant(ov):
+                self.counters['no_structure'] += 1
+                self.log(f"{head} stage=no_structure {st} {zs} {pr}")
+                return False
+        cov = self.peak_cov(f, x, source, ctx.cov_rel)
+        d2, ok = self._gate(ctx, z, cov)
+        zs += f" sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
+        if not ok:
+            self.counters['gate_reject'] += 1
+            self.log(f"{head} stage=gate_reject d2={d2:.2f} {st} {zs} {pr}")
+            return False
+        stage = 'deferred' if warm else 'verified'
+        self.counters['null_warmup' if warm else 'verified'] += 1
+        self.log(f"{head} stage={stage} d2={d2:.2f} {st} {zs} {pr}")
+        self._queue(ctx, z, cov, ov, 'sonar')
+        return True
+
+    def _pcm_and_insert(self) -> bool:
+        # Re-test the waiting sonar candidates against the pool as it is now: one verified
+        # early was tested against the first ~100 null draws only, one deferred in the warm-up
+        # not at all. Before the pool is ready they wait (run_pcm leaves them out).
+        ready = self.null_distinct() >= self.null_min
+        kept = [r for r in self.queue if r.inserted or r.ov is None or not ready or self.significant(r.ov)]
+        if len(kept) < len(self.queue):
+            self.counters['retest_drop'] += len(self.queue) - len(kept)
+            self.log(f"[LOOP] retest dropped={[(r.source_key, r.target_key) for r in self.queue if r not in kept]}")
+            self.queue = deque(kept, maxlen=self.queue.maxlen)
+        clique, size = self.run_pcm()
+        kfs = self.fg.keyframes
+        new = [self.queue[idx] for idx in clique if not self.queue[idx].inserted]
+        for r in new:
+            self.fg.add_icp_factor(r.source_key, r.target_key, r.estimated_transform, r.cov, robust=True)
+        # A loop moves old poses: push the factors and refresh every keyframe, not only
+        # FactorGraph.update_graph's trailing window. A failed ISAM2 update drops the pending
+        # factors (FactorGraph returns False): then nothing went in and the candidates stay.
+        if new and self.fg.update_graph() is False:
+            self.counters['insert_failed'] += len(new)
+            self.log(f"[LOOP] insert_failed n={len(new)} (ISAM2 update failed, factors dropped)")
+            self.log(f"[LOOP] pcm window={len(self.queue)} clique={size} inserted=0")
+            return False
+        for r in new:
+            kfs[r.source_key].constraints.append((r.target_key, r.estimated_transform))
+            r.inserted = True
+            self.fg.pcm_inserted_count += 1
+            if r.source == 'camera':
+                self.counters['cam_inserted'] += 1
+            self.log(f"[LOOP] insert key={r.source_key} tgt={r.target_key} src_t={r.src_t:.3f} "
+                     f"tgt_t={r.tgt_t:.3f} z={r.estimated_transform.x():.3f},"
+                     f"{r.estimated_transform.y():.3f},{r.estimated_transform.theta():.4f} source={r.source}")
+        self.log(f"[LOOP] pcm window={len(self.queue)} clique={size} inserted={len(new)}")
+        if not new:
+            return False
+        self.counters['inserted'] += len(new)
+        values = self.fg.isam.calculateEstimate()
+        for k in range(len(kfs)):
+            if values.exists(X(k)):
+                kfs[k].update(values.atPose2(X(k)))
+        return True

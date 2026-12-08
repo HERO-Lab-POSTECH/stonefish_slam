@@ -27,6 +27,7 @@ from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_con
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
+from stonefish_slam.core.loop_closure import LoopClosure
 from scipy.stats import chi2
 from stonefish_slam.core.nav_covariance import agreement_d2, increment_position_covariance
 from stonefish_slam.core.nav_rate_output import NavRateOutput
@@ -164,7 +165,6 @@ class SLAMNode(Node):
         self.declare_parameter('ssm.min_points', 50)
         self.declare_parameter('ssm.max_translation', 3.0)
         self.declare_parameter('ssm.max_icp_move', 0.0)
-        self.declare_parameter('slam_loop_along_sigma_scale', 1.0)
         self.declare_parameter('ssm.max_rotation', 0.5236)
         self.declare_parameter('ssm.target_frames', 3)
         # Fusion of navigation and scan matching (config/slam.yaml documents the values).
@@ -177,19 +177,16 @@ class SLAMNode(Node):
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
 
-        # Factor graph parameters (slam.yaml: factor_graph section)
-        self.declare_parameter('nssm.enable', False)
-        self.declare_parameter('nssm.min_st_sep', 15)
-        self.declare_parameter('nssm.min_points', 150)
-        self.declare_parameter('nssm.max_translation', 5.0)
-        self.declare_parameter('nssm.max_rotation', 0.5236)
-        self.declare_parameter('nssm.source_frames', 5)
-        self.declare_parameter('nssm.cov_samples', 30)
-        # Try a loop closure only every N keyframes (1 = every keyframe).
-        # NSSM cost grows O(N) with graph size; >1 bounds it on long runs.
-        self.declare_parameter('nssm.try_interval', 1)
-        self.declare_parameter('pcm_queue_size', 5)
-        self.declare_parameter('min_pcm', 4)
+        # Loop closure = core/loop_closure.py, slam mode only (config/slam.yaml: loop)
+        self.declare_parameter('loop.enable', True)
+        self.declare_parameter('loop.source_frames', 5)
+        self.declare_parameter('loop.try_interval', 1)
+        self.declare_parameter('loop.min_pcm', 4)
+        self.declare_parameter('loop.confidence', 0.99)
+        self.declare_parameter('loop.pcm_window', 10)
+        self.declare_parameter('loop.null_per_attempt', 5)
+        self.declare_parameter('loop.covariance_scale', 0.041)
+        self.declare_parameter('loop.dump_path', '')  # '' = off; LoopClosure.dump
         self.declare_parameter('pose_refresh_window', 10)
 
         # Mapping parameters (slam.yaml: mapping section)
@@ -333,9 +330,6 @@ class SLAMNode(Node):
             'seed_dr_fallback': 0,      # I4 — DR fallback 이 시드로 쓰인 횟수
             'reject_pos': 0,            # I6 — 위치 오차로 기각
             'reject_rot': 0,            # I6 — 회전 오차로 기각
-            'nssm_attempted': 0,        # I7 — 루프 후보 탐색을 실제로 돌린 횟수(분모)
-            'nssm_init_ok': 0,          # I7 — 후보 초기화가 성공한 횟수
-            'nssm_icp_ok': 0,           # I7 — ICP·변환·overlap 검증까지 통과한 횟수
             'feat_frames': 0,           # I8 — 피처 추출이 성공한 소나 프레임 수(분모)
             'feat_points_sum': 0,       # I8 — 그 프레임들의 피처 점 수 합(평균의 분자)
             'icp_inert': 0,             # I12 — ICP 가 시드에서 1 cm 미만 움직인 횟수
@@ -418,7 +412,7 @@ class SLAMNode(Node):
             self.localization.icp_odom_sigmas = icp_odom_sigmas
 
     def _init_sonar_and_scan_matching_params(self) -> None:
-        """Configures sonar hardware, SSM, NSSM, and PCM parameters (loaded from slam.yaml)."""
+        """Configures sonar hardware, SSM and loop closure (loaded from slam.yaml)."""
         # resultion for map downsampling (loaded from slam.yaml)
         point_resolution = self.get_parameter('point_downsample_resolution').value
         if self.localization is not None:
@@ -484,26 +478,28 @@ class SLAMNode(Node):
             f"odom_noise_density={self.odom_noise_density} "
             f"odom_heading_sigma={self.odom_heading_sigma}")
 
-        # non sequential scan matching parameters (NSSM) aka loop closures (loaded from slam.yaml)
-        if self.localization is not None:
-            # NSSM is disabled in localization-only and mapping-only modes
-            if self.mode in ['localization-only', 'mapping-only']:
-                self.localization.nssm_params.enable = False
-            else:
-                self.localization.nssm_params.enable = self.get_parameter('nssm.enable').value
-            self.localization.nssm_params.min_st_sep = self.get_parameter('nssm.min_st_sep').value
-            self.localization.nssm_params.min_points = self.get_parameter('nssm.min_points').value
-            self.localization.nssm_params.max_translation = self.get_parameter('nssm.max_translation').value
-            self.localization.nssm_params.max_rotation = self.get_parameter('nssm.max_rotation').value
-            self.localization.nssm_params.source_frames = self.get_parameter('nssm.source_frames').value
-            self.localization.nssm_params.cov_samples = self.get_parameter('nssm.cov_samples').value
-            self.get_logger().info(f"NSSM: {self.localization.nssm_params.enable}")
-        self.nssm_try_interval = max(1, self.get_parameter('nssm.try_interval').value)
-
-        # pairwise consistency maximization parameters for loop closure (loaded from slam.yaml)
-        self.fg.pcm_queue_size = self.get_parameter('pcm_queue_size').value
-        self.fg.min_pcm = self.get_parameter('min_pcm').value
         self.fg.pose_refresh_window = self.get_parameter('pose_refresh_window').value
+
+        # Loop closure (core/loop_closure.py), slam mode only. loop.enable is the one gate.
+        self.loop_closure = None
+        self.loop_try_interval = max(1, self.get_parameter('loop.try_interval').value)
+        if self.localization is not None and self.mode == 'slam' and self.get_parameter('loop.enable').value:
+            self.loop_closure = LoopClosure(
+                self.fg, self.localization,
+                sonar={'horizontal_fov': np.radians(self.get_parameter('sonar.horizontal_fov').value),
+                       'vertical_fov': np.radians(self.get_parameter('sonar.vertical_fov').value),
+                       'tilt': np.radians(self.get_parameter('sonar.sonar_tilt_deg').value),
+                       'range_min': self.get_parameter('sonar.range_min').value,
+                       'range_max': self.get_parameter('sonar.range_max').value},
+                confidence=self.get_parameter('loop.confidence').value,
+                min_pcm=self.get_parameter('loop.min_pcm').value,
+                pcm_window=self.get_parameter('loop.pcm_window').value,
+                source_frames=self.get_parameter('loop.source_frames').value,
+                null_per_attempt=self.get_parameter('loop.null_per_attempt').value,
+                cov_scale=self.get_parameter('loop.covariance_scale').value,
+                dump_path=self.get_parameter('loop.dump_path').value,
+                log=self.get_logger().info)
+        self.get_logger().info(f"Loop closure: {self.loop_closure is not None}")
 
     def _init_mappers(self) -> None:
         """Configures and creates the 2D and 3D sonar mappers (loaded from slam.yaml)."""
@@ -1200,7 +1196,6 @@ class SLAMNode(Node):
         # Set noise models in factor graph
         self.fg.set_noise_models(prior_model, odom_model, icp_odom_model)
         self.fg.robust_loop_c = self.get_parameter('slam_loop_robust_c').value
-        self.fg.loop_along_sigma_scale = self.get_parameter('slam_loop_along_sigma_scale').value
 
     def _fft_warp_retry(self, polar_prev, polar_curr, fft_result):
         """게이트가 기각한 쌍에 역워프 1 패스를 주고 재추정한다.
@@ -1719,11 +1714,10 @@ class SLAMNode(Node):
                 # Update factor graph
                 self.fg.update_graph(frame)
 
-                # Loop closure (slam mode only) — throttled via nssm.try_interval
-                # to bound NSSM's O(N) candidate search on long runs
-                if self.mode == 'slam' and self.localization.nssm_params.enable \
-                        and (self.fg.current_key % self.nssm_try_interval == 0) \
-                        and self.add_nonsequential_scan_matching():
+                # Loop closure: every keyframe is observed (eligibility), attempts every
+                # loop.try_interval keyframes
+                if self.loop_closure is not None and self.loop_closure.on_keyframe(
+                        self.fg.current_key % self.loop_try_interval == 0, self.altitude_m):
                     self.fg.update_graph()
             else:
                 # mapping-only mode: use DR pose directly
@@ -2328,8 +2322,6 @@ class SLAMNode(Node):
             f"seed_fft={i['seed_fft']} seed_dr={i['seed_dr_fallback']} "
             f"reject_pos={i['reject_pos']} reject_rot={i['reject_rot']} "
             f"warp={i['warp_rescued']}/{i['warp_attempted']} "
-            f"nssm_attempted={i['nssm_attempted']} nssm_init_ok={i['nssm_init_ok']} "
-            f"nssm_icp_ok={i['nssm_icp_ok']} "
             f"pcm_accepted={getattr(self.fg, 'pcm_inserted_count', -1)} "
             f"feat_mean={(i['feat_points_sum'] / i['feat_frames']) if i['feat_frames'] else float('nan'):.1f} "
             f"feat_frames={i['feat_frames']} "
@@ -2339,6 +2331,9 @@ class SLAMNode(Node):
             f"alt_missing={getattr(self.feature_extractor, 'proj_alt_missing', -1)} "
             f"icp_inert={i['icp_inert']} icp_move_rej={i['icp_move_rejected']}"
         )
+        if self.loop_closure is not None:
+            self.get_logger().info(
+                "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items()))
         if self.semantic_enable:
             # A separate line: the counters line above is the A/B baseline's
             # format and must not move when semantic labelling is switched on.
@@ -2347,105 +2342,6 @@ class SLAMNode(Node):
                 "[INSTR] semantic " + " ".join(f"{k}={v}" for k, v in si.items())
                 + f" pending={len(self.pending_semantic)}"
             )
-
-    def add_nonsequential_scan_matching(self) -> bool:
-        """Perform non-sequential scan matching (loop closure detection).
-
-        Returns:
-            True if loop closure was added
-        """
-        # Check if we have enough keyframes
-        if self.fg.current_key < self.localization.nssm_params.min_st_sep:
-            return False
-
-        # Initialize NSSM
-        self.instr['nssm_attempted'] += 1
-        ret = self.localization.initialize_nonsequential_scan_matching()
-
-        if not ret.status:
-            return False
-        self.instr['nssm_init_ok'] += 1
-
-        # Create ICP result
-        ret2 = ICPResult(ret, self.localization.nssm_params.cov_samples > 0)
-
-        # Compute ICP
-        with CodeTimer("SLAM - nonsequential scan matching - ICP"):
-            if self.localization.nssm_params.initialization and self.localization.nssm_params.cov_samples > 0:
-                message, odom, cov, sample_transforms = self.localization.compute_icp_with_cov(
-                    ret2.source_points,
-                    ret2.target_points,
-                    ret2.initial_transforms[: self.localization.nssm_params.cov_samples],
-                )
-
-                if message != "success":
-                    ret2.status = STATUS.NOT_CONVERGED
-                    ret2.status.description = message
-                else:
-                    ret2.estimated_transform = odom
-                    ret2.cov = cov
-                    ret2.sample_transforms = sample_transforms
-                    ret2.status.description = f"{len(ret2.sample_transforms)} samples"
-            else:
-                message, odom = self.localization.compute_icp(
-                    ret2.source_points, ret2.target_points, ret2.initial_transform
-                )
-
-                if message != "success":
-                    ret2.status = STATUS.NOT_CONVERGED
-                    ret2.status.description = message
-                else:
-                    ret2.estimated_transform = odom
-                    ret2.status.description = ""
-
-        # Verify transform
-        if ret2.status:
-            delta = ret2.initial_transform.between(ret2.estimated_transform)
-            delta_translation = np.linalg.norm(delta.translation())
-            delta_rotation = abs(delta.theta())
-            if (
-                delta_translation > self.localization.nssm_params.max_translation
-                or delta_rotation > self.localization.nssm_params.max_rotation
-            ):
-                ret2.status = STATUS.LARGE_TRANSFORMATION
-                ret2.status.description = f"trans {delta_translation:.2f} rot {delta_rotation:.2f}"
-
-        # Check overlap
-        if ret2.status:
-            overlap = self.localization.get_overlap(
-                ret2.source_points, ret2.target_points[:, :2], ret2.estimated_transform
-            )
-            if overlap < self.localization.nssm_params.min_points:
-                ret2.status = STATUS.NOT_ENOUGH_OVERLAP
-            ret2.status.description = str(overlap)
-
-        # Add to loop closure queue for PCM verification
-        if ret2.status:
-            self.instr['nssm_icp_ok'] += 1
-            # I15 — 루프폐합 ICP 의 시드/결과를 DR(시뮬 GT) 상대포즈와 견준다. 순차 ICP 의
-            # 전진 미끄러짐이 루프 인자에도 있으면 그래프 층 압축의 원인이다.
-            skf, tkf = self.fg.keyframes[ret2.source_key], self.fg.keyframes[ret2.target_key]
-            gt_t = tkf.dr_pose.between(skf.dr_pose).translation()
-            it, et = ret2.initial_transform.translation(), ret2.estimated_transform.translation()
-            self.get_logger().info(
-                f"[INSTR] loop src={ret2.source_key} tgt={ret2.target_key} "
-                f"gt={np.linalg.norm(gt_t):.3f} init={np.linalg.norm(it):.3f} est={np.linalg.norm(et):.3f} "
-                f"move={np.linalg.norm(et - it):.3f} seed_err={np.linalg.norm(gt_t - it):.3f} "
-                f"icp_err={np.linalg.norm(gt_t - et):.3f} "
-                f"ex={float(et[0] - gt_t[0]):+.3f} ey={float(et[1] - gt_t[1]):+.3f} "
-                f"sx={float(it[0] - gt_t[0]):+.3f} sy={float(it[1] - gt_t[1]):+.3f} "
-                f"cxx={float(np.sqrt(ret2.cov[0, 0])) if ret2.cov is not None else float('nan'):.3f} "
-                f"cyy={float(np.sqrt(ret2.cov[1, 1])) if ret2.cov is not None else float('nan'):.3f}")
-            self.fg.add_loop_closure(ret2)
-            # I16 (proposal L1) — PCM **이후** 시점. `[INSTR] loop` 는 검증 전이라
-            # 어느 후보가 살아남았는지 알 수 없다. (src, tgt) 로 두 줄을 이어 붙인다.
-            for s_k, t_k, clq, acc, ins in getattr(self.fg, 'last_pcm_rows', []):
-                self.get_logger().info(
-                    f"[INSTR] pcm src={s_k} tgt={t_k} clique={clq} "
-                    f"accepted={acc} inserted={ins}")
-            return True
-
-        return False
 
     def destroy_node(self):
         """Cleanup when node is destroyed."""
