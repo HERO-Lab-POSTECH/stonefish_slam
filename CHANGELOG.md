@@ -54,6 +54,13 @@ All notable changes to this project will be documented in this file.
   규칙으로 고르는 `find_clear_outage.py`(첫 DVL stamp + 120 s 이후 첫 DVL stamp 중 고도 센서가 뒤 60 s 내내 ≥ 3.0 m). 추정 경로
   코드 변경 없음. 시험 `test_eval_bag_tools.py`.
 
+- **평가 입력 bag 에 규격 편향 넣기 — `make_eval_bag.py --bias-mode {constant,deviation} --bias-seed N` (통합 판 12-08, 운영자 「편향 넣어」: 주 평가 입력은 현실적 센서 편향을 포함한다)**
+  — 시뮬레이터 잡음은 백색이라 추측항법이 비현실적으로 좋다. `stonefish_slam.eval.nav_bias` 의 실현(`realisations(mode, 1, seed)[0]`)과 데이터시트 크기(DVL
+  0.2 %, TRAX2 0.25 deg, FI200P 0.5 deg/h)를 그대로 쓰되(식은 import, 복사 없음) 추측항법 출력이 아니라 센서 메시지에 넣는다: DVL 속도 전 축 x (1 + s)
+  (공분산 -1 · 비유한 표본은 그대로), IMU 자세 q -> Rz(e) q (e = b0 + a1 cos(psi - phi) + d (t - t0), psi 는 편향 없는 상대 방위). R(psi + e)(1 + s)v =
+  (1 + s)R(e)R(psi)v 라 nav_bias 가 추측항법 궤적에 넣는 것과 같다. 편향 없는 경로는 원본 바이트 그대로. 추정 경로 코드 변경 없음.
+  시험 `test_eval_bag_tools.py`(실현 값 일치 · 합성 bag 왕복).
+
 - **확률 루프 클로저 (`core/loop_closure.py`, `loop.enable` 기본 켬 — 기본 동작 변경)**. 손 문턱 대신 자세 불확실도와
   하나의 신뢰수준(`loop.confidence` 0.99, PCM 과 같은 값; FFT 시드 검정도 같은 값을 읽는다)으로 판정한다. 정답은
   읽지 않는다(시험이 소스를 확인). 개발 갈래 `feat/loop-closure` 의 설계 · 측정은 krit 작업 폴더 `tracks/loop.md`.
