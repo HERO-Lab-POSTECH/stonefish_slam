@@ -9,6 +9,7 @@ package __init__ with its ROS imports stays out of the way.
 """
 import numpy as np
 import pytest
+from scipy import ndimage
 
 GRID = "stonefish_slam/core/evidence_grid.py"
 CAM = "stonefish_slam/core/camera_ism.py"
@@ -273,12 +274,17 @@ def test_box_on_flat_seabed_volume_and_split(mods):
     res = 0.25
     top = np.full((40, 40), 10.0)                # NED: seabed at z = 10
     top[10:18, 20:28] = 9.0                      # a 2 m x 2 m box, 1 m tall
-    seabed = ref.seabed_from_top(top, 2.0, res)
-    assert np.nanmax(np.abs(seabed - 10.0)) < 1e-9
+    seabed = ref.seabed_from_top(top, 7.5, res)
+    box = np.zeros((40, 40), bool)
+    box[10:18, 20:28] = True
+    assert np.max(np.abs(seabed[~box] - 10.0)) < 1e-9
+    # under the box the ball rises at most its sagitta over the 1 m to the nearest seabed cell
+    sagitta = 7.5 - np.sqrt(7.5 ** 2 - 1.0 ** 2)
+    assert 0.0 < np.max(10.0 - seabed[box]) <= sagitta + 1e-9
     labels, count, _ = ref.structures(top, seabed, 0.5)
     assert count == 1
     truth = ref.true_volumes(top, seabed, labels, count, res)
-    assert truth[0] == pytest.approx(4.0)
+    assert 4.0 - 4.0 * sagitta <= truth[0] < 4.0
     est = ref.height_volumes(top, seabed, labels, count, res)
     acc, mean = ref.volume_accuracy(est, truth)
     assert mean == pytest.approx(1.0)
@@ -287,6 +293,65 @@ def test_box_on_flat_seabed_volume_and_split(mods):
     occ[10:18, 20:28, 36] = True                 # only the top face, z in [9.0, 9.25)
     vox = ref.voxel_volumes(occ, np.array([0, 0, 0]), res, labels, count, seabed)
     assert vox[0] == pytest.approx(64 * res ** 3)
+
+
+def _rot(yaw, roll=0.0):
+    cy, sy, cr, sr = np.cos(yaw), np.sin(yaw), np.cos(roll), np.sin(roll)
+    return np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1.0]]) @ np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+
+
+def test_perfect_map_on_undulating_seabed_scores_the_column_fill_ceiling(mods):
+    """Regression guard of the M1b scorer: a perfect voxel map (true tops snapped to voxel
+    centres) on a seabed that undulates like the evaluation world (0.9 m over ~30 m) must score
+    close to what the exact seabed gives — the 2.5D column-fill ceiling. The flat-disk opening
+    used before 2026-12-08 sank under such a seabed and fails this by a wide margin
+    (evaluation world: perfect map 0.64 vs ceiling 0.88; ball 0.82)."""
+    ref = mods["ref"]
+    res, radius = 0.3, 7.5
+    sea = lambda x, y: 10.0 + 0.45 * np.sin(2 * np.pi * x / 30.0) * np.cos(2 * np.pi * y / 26.0)
+    g = np.arange(-12.0, 12.0 + 1e-9, 0.2)
+    X, Y = np.meshgrid(g, g, indexing='ij')
+    V = np.c_[X.ravel(), Y.ravel(), sea(X, Y).ravel()]
+    idx = np.arange(len(g) ** 2).reshape(len(g), len(g))
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
+    terrain = V[np.r_[np.c_[a, b, c], np.c_[a, c, d]]]
+    objects, truths = [], []
+    for (v, f), R, xy, half_height, volume in (
+            (ref.box_mesh((2.0, 1.0, 1.0)), _rot(0.35), (-6.0, -6.0), 0.5, 2.0),
+            (ref.box_mesh((1.2, 1.2, 0.6)), _rot(0.0), (-3.75, 0.0), 0.3, 0.864),
+            (ref.sphere_mesh(0.6), _rot(0.0), (3.75, 6.5), 0.6, 4 / 3 * np.pi * 0.6 ** 3),
+            (ref.cylinder_mesh(0.3, 3.0), _rot(0.6, np.pi / 2), (0.0, -4.0), 0.3, np.pi * 0.09 * 3.0),
+            (ref.cylinder_mesh(0.5, 1.5), _rot(0.0), (6.0, -3.0), 0.75, np.pi * 0.25 * 1.5)):
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = (xy[0], xy[1], sea(*xy) - half_height)          # resting on the seabed
+        objects.append(ref.place_mesh(v, f, 1.0, T))
+        truths.append(volume)
+    key_min, shape = np.array([-40, -40]), (80, 80)
+    top = ref.column_top(ref.sample_surface(np.concatenate([terrain] + objects), 100.0), key_min, shape, res)
+    top = (np.floor(top / res) + 0.5) * res                          # a perfect voxel map
+    exact_bed = ref.column_top(ref.sample_surface(terrain, 100.0), key_min, shape, res)
+    labels = ref.footprint_labels(objects, key_min, shape, res)
+
+    def m1b(seabed):
+        return ref.volume_accuracy(ref.height_volumes(top, seabed, labels, len(objects), res), truths)
+
+    ceiling_acc, ceiling = m1b(exact_bed)
+    _, ball = m1b(ref.seabed_from_top(top, radius, res))
+    r = int(np.ceil(radius / res))
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    disk = xx * xx + yy * yy <= (radius / res) ** 2
+    eroded = ndimage.minimum_filter(np.where(np.isnan(top), np.inf, -top), footprint=disk, mode='constant',
+                                    cval=np.inf)
+    eroded = np.where(np.isinf(eroded), -np.inf, eroded)
+    flat_bed = -ndimage.maximum_filter(eroded, footprint=disk, mode='constant', cval=-np.inf)
+    _, flat = m1b(flat_bed)
+    assert 0.80 < ceiling < 0.90                  # the 2.5D ceiling of this scene (0.85)
+    assert ball >= ceiling - 0.07                 # the scorer's own seabed costs little (0.81)
+    assert flat <= ceiling - 0.15                 # the bug this guards against (0.63)
+    # 2.5D caveat: the sphere and the lying pipe are overstated even with the exact seabed
+    est = ref.height_volumes(top, exact_bed, labels, len(objects), res)
+    assert est[2] > 1.05 * truths[2] and est[3] > 1.05 * truths[3]
 
 
 def test_m1b_terms_split_coverage_height_and_seabed(mods):

@@ -15,15 +15,31 @@ Conventions
     reference and map 2D fields line up cell for cell.
 
 Structure / seabed split (fixed before any map was scored)
-    seabed     grey opening of the height field with a disk larger than the
+    seabed     grey opening of the height field with a ball larger than the
                widest structure: what a ball of that radius rolling under the
-               surface can reach (rolling-ball ground filter).
+               surface can reach (rolling-ball ground filter). The ball follows
+               slopes and undulations of the seabed whose curvature radius
+               exceeds its own; a flat disk of the same radius cannot, and on
+               the evaluation world it sat below the seabed (`seabed_from_top`).
     structure  connected cells standing more than `min_height` above it. The
                default min_height is two voxels: a structure lower than that
                has no measurable volume at the map's resolution.
     volume     integral of (top - seabed) over the structure's footprint inside
                the evaluation region; the mesh is a surface, not a closed solid,
                so this is the volume it defines.
+
+Caveats of the volume estimate M1b (`height_volumes`)
+    2.5D       every column is filled from the map's top down to the map's
+               seabed, while the truth of a known object is its 3D solid. Shapes
+               with water under them (a lying pipe, a sphere, a lying drum) are
+               overstated even by a perfect map. On the evaluation world
+               (2026-12-08, nine objects) a perfect voxel map scores 0.82 at
+               0.3 m cells with this seabed (0.85 at 0.15 m, 0.83 at 0.1 m) and
+               0.87-0.89 with the exact seabed; the sphere stays at 0.68-0.82.
+    matching   a known object is matched to the map by its true footprint (the
+               cells whose centre lies under the object, `footprint_labels`):
+               its known position and shape choose the columns, the map is not
+               segmented. Ground-truth heights are never read by the estimate.
 """
 import numpy as np
 from scipy import ndimage
@@ -121,23 +137,34 @@ def column_top(points, key_min_xy, shape_xy, resolution):
     return top
 
 
-def _disk(radius_cells):
-    r = int(np.ceil(radius_cells))
-    y, x = np.mgrid[-r:r + 1, -r:r + 1]
-    return x * x + y * y <= radius_cells * radius_cells
+def _ball(radius, resolution):
+    """Footprint and heights of a ball of `radius` (m) sampled on cells of `resolution` (m):
+    the cap sqrt(radius^2 - d^2) - radius, 0 at the centre and -radius at the rim."""
+    r = int(np.ceil(radius / resolution))
+    y, x = np.mgrid[-r:r + 1, -r:r + 1] * resolution
+    d2 = x * x + y * y
+    footprint = d2 <= radius * radius
+    return footprint, np.where(footprint, np.sqrt(np.clip(radius * radius - d2, 0.0, None)) - radius, 0.0)
 
 
 def seabed_from_top(top, radius, resolution):
-    """Rolling-ball seabed under a top-z field (NED): grey opening of the height -z.
+    """Rolling-ball seabed under a top-z field (NED): grey opening of the height -z with a ball.
+
+    Erosion then dilation with a spherical structuring element of `radius`: the
+    highest surface a ball of that radius rolling underneath can reach. Under
+    an object the ball rises at most radius - sqrt(radius^2 - w^2), w the distance
+    to the nearest seabed column (5 cm for w = 0.85 m at 7.5 m). A flat disk (the code before 2026-12-08)
+    cannot follow the seabed between objects: on the evaluation world it sat
+    about a voxel under the seabed and scored a perfect map 0.64.
 
     NaN columns neither pull the erosion down nor appear in the result.
     """
     height = -np.asarray(top, dtype=float)
-    footprint = _disk(radius / resolution)
-    eroded = ndimage.minimum_filter(np.where(np.isnan(height), np.inf, height), footprint=footprint,
-                                    mode='constant', cval=np.inf)
+    footprint, cap = _ball(radius, resolution)
+    eroded = ndimage.grey_erosion(np.where(np.isnan(height), np.inf, height), footprint=footprint,
+                                  structure=cap, mode='constant', cval=np.inf)
     eroded = np.where(np.isinf(eroded), -np.inf, eroded)
-    opened = ndimage.maximum_filter(eroded, footprint=footprint, mode='constant', cval=-np.inf)
+    opened = ndimage.grey_dilation(eroded, footprint=footprint, structure=cap, mode='constant', cval=-np.inf)
     seabed = -opened
     seabed[~np.isfinite(seabed) | np.isnan(height)] = np.nan
     return seabed
@@ -200,6 +227,7 @@ def height_volumes(map_top, map_seabed, labels, count, resolution):
     """M1b estimate: integral of the map's own height above the map's own seabed per footprint.
 
     Unobserved columns contribute nothing, so missing coverage shows as missing volume.
+    A 2.5D estimate of a 3D truth, read through the true footprint: see the module caveats.
     """
     stand = np.nan_to_num(map_seabed - map_top, nan=0.0)
     cell = resolution * resolution
