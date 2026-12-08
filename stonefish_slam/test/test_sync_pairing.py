@@ -12,7 +12,7 @@ slam.py cannot be imported without rclpy, so this file pins the wiring by AST.
 """
 import ast
 import types
-from collections import deque
+from stonefish_slam.core.lignav import NavInbox, SonarNavPairer
 from pathlib import Path
 
 import pytest
@@ -75,29 +75,29 @@ def _lift(name, namespace):
 def _nav_node(odom_type):
     """A node whose navigation callback queues for the pairer and publishes (both recorded)."""
     published = []
-    node = types.SimpleNamespace(odom_type=odom_type, _nav_inbox=deque(),
+    node = types.SimpleNamespace(odom_type=odom_type, _nav_inbox=NavInbox(10 ** 18),
                                  _publish_nav_rate_pose=lambda *a: published.append(a))
     return node, published
 
 
 def test_nav_callback_queues_the_stamp_pose_and_message_for_the_pairer_in_order():
     node, published = _nav_node("lignav")
-    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
-    _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp=7))
+    _lift("_nav_callback", {"_stamp_to_ns": lambda s: s,
                             "lignav_local_pose3": lambda m: ("pose", m)})(node, msg)
-    assert list(node._nav_inbox) == [("ns(STAMP)", ("pose", msg), msg)], \
+    assert list(node._nav_inbox) == [(7, ("pose", msg), msg)], \
         "(stamp, pose, message): the pairer's add_nav order"
     assert published == [(msg, ("pose", msg))], "the same pose goes to the navigation-rate output"
 
 
 def test_nav_callback_gives_the_pairer_the_odometry_pose_for_odom_type_odometry():
     node, published = _nav_node("odometry")
-    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"),
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp=7),
                                 pose=types.SimpleNamespace(pose="POSE_MSG"))
-    _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
+    _lift("_nav_callback", {"_stamp_to_ns": lambda s: s,
                             "lignav_local_pose3": None,
                             "r2g": lambda p: ("g", p)})(node, msg)
-    assert list(node._nav_inbox) == [("ns(STAMP)", ("g", "POSE_MSG"), msg)]
+    assert list(node._nav_inbox) == [(7, ("g", "POSE_MSG"), msg)]
     assert published == [(msg, ("g", "POSE_MSG"))]
 
 
@@ -105,11 +105,12 @@ def test_sonar_callback_feeds_the_queued_navigation_first_then_the_frame():
     calls = []
     pairer = types.SimpleNamespace(add_nav=lambda *a: calls.append(("nav",) + a),
                                    add_sonar=lambda *a: calls.append(("sonar",) + a))
-    node = types.SimpleNamespace(nav_pairer=pairer,
-                                 _nav_inbox=deque([("n1", "p1", "m1"), ("n2", "p2", "m2")]))
+    node = types.SimpleNamespace(nav_pairer=pairer, _nav_inbox=NavInbox(10 ** 18))
+    node._nav_inbox.push(1, "p1", "m1")
+    node._nav_inbox.push(2, "p2", "m2")
     frame = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
     _lift("_sonar_callback", {"_stamp_to_ns": lambda s: f"ns({s})"})(node, frame)
-    assert calls == [("nav", "n1", "p1", "m1"), ("nav", "n2", "p2", "m2"), ("sonar", "ns(STAMP)", frame)]
+    assert calls == [("nav", 1, "p1", "m1"), ("nav", 2, "p2", "m2"), ("sonar", "ns(STAMP)", frame)]
     assert not node._nav_inbox
 
 
@@ -172,3 +173,17 @@ def test_the_v27_profile_keeps_the_values_the_pairer_needs():
     assert p["sync_queue_size"] >= 100, "two players: either stream can lead by seconds (9 Hz sonar)"
     assert p.get("sync_max_delay", 0.5) >= 0.2, \
         "the replayed /lig_nav is lossy (gaps up to 0.21 s in 120 s): a tighter limit drops most frames"
+
+
+def test_inbox_stays_within_the_pairers_horizon_when_no_sonar_arrives():
+    """No sonar callback drains it: a minute and a half of 100 Hz navigation leaves the pairer's history."""
+    pairer = SonarNavPairer(lambda *a: None, 0.5, 20)
+    inbox = NavInbox(pairer.horizon_ns)
+    step = 10 * 10 ** 6
+    for i in range(9000):
+        inbox.push(i * step, None)
+    stamps = [s for s, _, _ in inbox]
+    newest = 8999 * step
+    assert stamps[-1] == newest and stamps[0] >= newest - pairer.horizon_ns
+    assert len(stamps) == pairer.horizon_ns // step + 1
+    assert [s for s, _, _ in inbox.drain()] == stamps and len(inbox) == 0

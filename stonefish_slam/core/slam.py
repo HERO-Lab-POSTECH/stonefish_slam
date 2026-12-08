@@ -1,11 +1,9 @@
 # python imports
 import os
-from collections import deque
 import numpy as np
 import yaml
 import rclpy
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -22,10 +20,10 @@ from ament_index_python.packages import get_package_share_directory
 
 # stonefish_slam imports
 from stonefish_slam.utils.io import CodeTimer
-from stonefish_slam.utils.conversions import X, g2n, g2r, n2g, n2r, r2g
+from stonefish_slam.utils.conversions import g2n, g2r, n2g, n2r, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_constraints
 from stonefish_slam.core.factor_graph import FactorGraph
-from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_local_pose3
+from stonefish_slam.core.lignav import LIGnavAnchor, NavInbox, SonarNavPairer, lignav_local_pose3
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.loop_closure import LoopClosure
 from scipy.stats import chi2
@@ -170,7 +168,9 @@ class SLAMNode(Node):
         # Fusion of navigation and scan matching (config/slam.yaml documents the values).
         self.declare_parameter('ssm.icp_covariance_scale', 1.0)
         self.declare_parameter('ssm.icp_robust_c', 0.0)
-        self.declare_parameter('odom_noise_density', [0.0, 0.0, 0.0])
+        # [x m/sqrt(s), y m/sqrt(s), yaw rad/sqrt(s)]: the evaluation scene's vehicle datasheet
+        # noise, derived in config/slam.yaml (odom_noise_density). Other navigation: say so there.
+        self.declare_parameter('odom_noise_density', [1.12e-3, 1.0e-3, 6.17e-3])
         # Absolute heading of the navigation input, rad 1 sigma; 0 = off (config/slam.yaml).
         self.declare_parameter('odom_heading_sigma', 0.0)
         default_icp_config = os.path.join(
@@ -754,8 +754,8 @@ class SLAMNode(Node):
         # overflowed in replays slower than real time (v2.7: 77 % of the sonar frames fell
         # into holes, eval-loc ana_pairloss.py; evaluation recordings: 77-207 frames a run
         # for gaps the recorded navigation stream does not have). Navigation messages are
-        # small and the pairing keeps only a fixed window, so nothing needs to be thrown
-        # away at the reader. Sonar keeps depth 20: big images, and a node that falls
+        # small, and what the reader queues for the pairing is cut to the pairing's own history
+        # (NavInbox), so nothing the pairing could still use is thrown away at the reader. Sonar keeps depth 20: big images, and a node that falls
         # behind should drop old frames rather than queue them.
         # The reader runs in a callback group of its own (main() spins one thread per group),
         # so keyframe processing in the default group never holds it up: every sample is
@@ -805,9 +805,10 @@ class SLAMNode(Node):
         self.nav_pairer = SonarNavPairer(
             self._paired, self.feature_odom_sync_max_delay, self.sync_queue_size)
         # Navigation samples on their way from the navigation group to the pairing, in arrival
-        # order: one producer (_nav_callback), one consumer (_sonar_callback); deque append and
-        # popleft are thread-safe. The output's reference is locked inside NavRateOutput.
-        self._nav_inbox = deque()
+        # order: one producer (_nav_callback), one consumer (_sonar_callback); the queue holds
+        # the pairer's history at most (NavInbox, locked). The output's reference is locked
+        # inside NavRateOutput.
+        self._nav_inbox = NavInbox(self.nav_pairer.horizon_ns)
         self.nav_output = NavRateOutput()
         self.sonar_sub.registerCallback(self._sonar_callback)
         self.odom_sub.registerCallback(self._nav_callback)
@@ -1374,14 +1375,14 @@ class SLAMNode(Node):
         waiting frame, which the pairer emits into the SLAM callback. The frame then waits in
         the pairer until navigation reaches its stamp.
         """
-        while self._nav_inbox:
-            self.nav_pairer.add_nav(*self._nav_inbox.popleft())
+        for sample in self._nav_inbox.drain():
+            self.nav_pairer.add_nav(*sample)
         self.nav_pairer.add_sonar(_stamp_to_ns(sonar_msg.header.stamp), sonar_msg)
 
     def _nav_callback(self, msg) -> None:
         """Odometry sample (Odometry | LIGnav), navigation group: the SLAM output, and the pairing's queue."""
         pose = lignav_local_pose3(msg) if self.odom_type == 'lignav' else r2g(msg.pose.pose)
-        self._nav_inbox.append((_stamp_to_ns(msg.header.stamp), pose, msg))
+        self._nav_inbox.push(_stamp_to_ns(msg.header.stamp), pose, msg)
         self._publish_nav_rate_pose(msg, pose)
 
     def _publish_nav_rate_pose(self, msg, pose) -> None:

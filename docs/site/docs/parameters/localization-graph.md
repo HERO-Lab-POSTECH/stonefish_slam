@@ -1,6 +1,6 @@
 # 위치추정·팩터그래프 파라미터
 
-이 페이지는 stonefish_slam의 위치추정·루프클로저·스캔매칭을 제어하는 `config/slam.yaml`의 세 섹션(키프레임·노이즈, `ssm`, `nssm`/PCM)과 `icp.yaml`(libpointmatcher ICP)의 모든 파라미터를 이름·기본값·정의·수정 효과까지 빠짐없이 정리하는 레퍼런스다.
+이 페이지는 stonefish_slam의 위치추정·루프클로저·스캔매칭을 제어하는 `config/slam.yaml`의 세 섹션(키프레임·노이즈, `ssm`, `loop`)과 `icp.yaml`(libpointmatcher ICP)의 모든 파라미터를 이름·기본값·정의·수정 효과까지 빠짐없이 정리하는 레퍼런스다.
 
 이 파라미터들은 SLAM 파이프라인의 `Localization → Keyframe Decision → Factor Graph` 단계를 직접 지배한다. 키프레임 생성 주기, GTSAM 팩터그래프에 들어가는 노이즈 모델과 루프클로저 검증(모두 `slam.yaml`), 그리고 스캔매칭의 점 정합 품질(`icp.yaml`)이 모두 여기서 결정된다.
 
@@ -44,7 +44,7 @@ GTSAM 팩터그래프의 각 팩터는 `noiseModel.Diagonal.Sigmas`로 모델링
 |---|---|---|---|
 | `slam_prior_noise` | `[0.1, 0.1, 0.01]` | `PriorFactorPose2` | 초기 위치(prior)의 불확실성. |
 | `slam_odom_noise` | `[0.2, 0.2, 0.02]` | `BetweenFactorPose2`(오도메트리) | 키프레임 간 오도메트리 상대 변환의 불확실성. |
-| `slam_icp_noise` | `[0.1, 0.1, 0.01]` | `BetweenFactorPose2`(ICP) | ICP 스캔매칭 상대 변환의 불확실성. |
+| `slam_icp_noise` | `[0.1, 0.1, 0.01]` | `BetweenFactorPose2`(ICP) | 공분산이 없는 ICP 인자의 모델, 그리고 SSM 표본 공분산(`ssm.cov_samples` > 0)의 하한. 루프 인자는 루프 모듈이 계산한 공분산을 쓴다. |
 
 !!! warning "노이즈 sigma를 키우면 그 측정의 신뢰가 떨어진다"
     sigma는 측정의 **표준편차**다. 어떤 노이즈 값을 **키우면** 팩터그래프 최적화에서 그 측정의 가중치가 줄어든다 — 즉 해당 측정을 "덜 믿는다". 예를 들어 `slam_icp_noise`를 키우면 ICP 결과의 영향력이 줄고 오도메트리·prior 쪽으로 추정이 끌려간다. 반대로 **줄이면** 그 측정을 강하게 신뢰하여 추정이 그 값에 단단히 고정된다.
@@ -55,9 +55,9 @@ GTSAM 팩터그래프의 각 팩터는 `noiseModel.Diagonal.Sigmas`로 모델링
 
 | 파라미터 | 기본값 | 정의·의미 |
 |---|---|---|
-| `slam_loop_robust_c` | `3.0` | NSSM 루프클로저 팩터에만 적용되는 Cauchy robust 커널의 파라미터 \(c\). |
+| `slam_loop_robust_c` | `3.0` | 루프클로저 팩터에만 적용되는 Cauchy robust 커널의 파라미터 \(c\). |
 
-NSSM 루프클로저 팩터는 `gtsam.noiseModel.Robust(Cauchy(c=3.0), base)`로 감싸진다(`slam.py`, P4c). Cauchy 가중치는
+루프클로저 팩터는 `gtsam.noiseModel.Robust(Cauchy(c=3.0), base)`로 감싸진다(`slam.py`, P4c). Cauchy 가중치는
 
 \[
 w(x) = \frac{1}{1 + (x/c)^2}
@@ -84,34 +84,27 @@ w(x) = \frac{1}{1 + (x/c)^2}
 !!! tip "SSM 검증 임계값 수정 효과"
     `max_translation`/`max_rotation`을 **줄이면** 비정상적으로 큰 정합 결과를 더 엄격히 걸러내 robust해지지만, 정상적인 큰 변위까지 기각할 수 있다. **키우면** 더 큰 변위를 허용하지만 잘못된 매칭이 통과할 위험이 커진다. `target_frames`를 **늘리면** 정합 대상 점이 많아져 매칭이 안정되지만 계산량이 늘어난다.
 
-## slam.yaml — NSSM 루프클로저·PCM
+## slam.yaml — 루프클로저(`loop`)·PCM
 
-이 파일은 비연속 스캔매칭(NSSM) 기반 루프클로저의 후보 선정·검증 기준과, Pairwise Consistency Maximization(PCM)으로 일관된 루프만 채택하는 기준을 정의한다.
-
-NSSM은 현재 키프레임에서 `min_st_sep`(15) 이상 떨어진 과거 키프레임과 매칭을 시도하고, 최근 `source_frames`(5) 개 키프레임을 통합해 정합한다. 후보 루프는 PCM 슬라이딩 윈도우에서 쌍별 일관성(chi2.ppf(0.99, 3) = 11.34 기준)을 검사해 `min_pcm`(3) 개 이상 일관된 경우에만 채택되며, 채택된 루프는 Cauchy robust로 down-weight된다(`localization.py:150-200` + `factor_graph`).
+`core/loop_closure.py` 가 읽는 섹션이다. 후보는 불확실성을 반영한 소나 발자국의 예상 겹침으로 고르고, 정합은 그래프 예측에서 시작한 점 겹침의 극대로 구한다. 의미 있음은 경험적 귀무 분포(같은 탐색을 보이지 않는 곳에서 한 것)로 검정하고, 공분산은 라플라스 근사로 얻는다. 마지막으로 예측과의 카이제곱 검정과 PCM(Pairwise Consistency Maximization)을 거친 루프만 그래프에 들어간다. 모든 검정이 신뢰수준 하나(`loop.confidence`)를 쓴다. 설계와 실험은 작업 폴더의 `tracks/loop.md` 에 있다.
 
 | 파라미터 | 기본값 | 정의·의미 |
 |---|---|---|
-| `nssm.min_st_sep` | `15` | 루프클로저 후보로 삼기 위한 현재 키프레임과 과거 키프레임의 최소 분리(키프레임 개수). |
-| `nssm.min_points` | `150` | NSSM 정합에 필요한 최소 점 수. 미만이면 시도하지 않는다. |
-| `nssm.max_translation` | `5.0`(m) | NSSM 결과 병진이 이 값을 넘으면 기각한다. |
-| `nssm.max_rotation` | `0.5236`(rad = 30°) | NSSM 결과 회전이 이 각을 넘으면 기각한다. |
-| `nssm.source_frames` | `5` | NSSM 정합을 위해 통합하는 최근 키프레임 개수. |
-| `nssm.cov_samples` | `30` | 루프 변환의 공분산 추정 샘플 수. `0`이면 공분산 추정 비활성. |
-| `pcm_queue_size` | `5` | PCM 일관성 검사를 수행하는 슬라이딩 윈도우 크기. |
-| `min_pcm` | `3` | 루프를 채택하기 위해 필요한 최소 consistent 루프 수. |
+| `loop.enable` | `true` | 루프 모듈 사용 여부. `slam` 모드에서만 만들어진다. |
+| `loop.source_frames` | `5` | 정합의 각 쪽에 통합하는 키프레임 개수. |
+| `loop.try_interval` | `1` | N 키프레임마다 한 번 시도한다. 적격 여부는 모든 키프레임에서 본다. |
+| `loop.confidence` | `0.99` | 귀무 검정 · 검증 · PCM 이 함께 쓰는 하나의 수준(카이제곱, 자유도 3). |
+| `loop.pcm_window` | `20` | PCM 에 두는 검증된 후보 수. PCM 최소 clique 크기 k 도 이 값에서 유도된다 — C(창, k)(1−신뢰수준)^k ≤ 1−신뢰수준 을 만족하는 가장 작은 k(기본 3). 실제 창은 max(이 값, k × `source_frames`). |
+| `loop.null_per_attempt` | `5` | 귀무 풀이 찰 때까지 시도마다 더하는 귀무 표본 수(계산 한도). |
+| `loop.covariance_scale` | `0.041` | 루프 측정 공분산 = 이 값 × 겹침의 역 라플라스 정보. 정답 없이 `scripts/loop_closure_offline.py --calibrate` 로 맞춘다. |
+| `loop.dump_path` | `''` | 키프레임과 인자를 덧붙여 쓸 파일(오프라인 스크립트 입력). |
 
-!!! warning "NSSM/PCM 임계값 수정 효과"
-    `min_st_sep`(15)를 **키우면** 더 멀리 떨어진 과거 키프레임하고만 루프를 닫아 거짓 양성(인접 프레임을 루프로 오인)을 줄이지만, 진짜 루프 기회를 놓칠 수 있다. `nssm.min_points`(150)는 SSM(50)보다 크게 잡혀 있어 — 루프클로저는 잘못 닫히면 그래프 전체를 왜곡하므로 더 많은 점을 요구해 보수적으로 검증한다.
-
-    `min_pcm`(3)을 **키우면** 더 많은 루프가 서로 일관해야 채택되어 false-positive 루프가 줄어들지만(보수적), 채택률이 떨어진다. **줄이면** 루프를 더 쉽게 받아들이지만 잘못된 루프가 들어갈 위험이 커진다. `nssm.max_translation`(5.0m)/`max_rotation`(30°)은 SSM보다 병진 허용폭이 넓은데(5.0 vs 3.0), 루프는 먼 위치 간 매칭이라 더 큰 변환을 허용한다.
-
-!!! note "cov_samples = 0의 의미"
-    `nssm.cov_samples`를 `0`으로 두면 공분산 추정이 비활성화된다. 기본값 `30`은 루프 변환의 불확실성을 샘플 기반으로 추정해 팩터 노이즈 모델에 반영한다.
+!!! warning "창을 키우면 k 도 오른다"
+    `loop.pcm_window` 는 계산량 조절만이 아니다. 창을 키우면 유도되는 최소 clique 크기 k 가 올라(창 50 이면 k = 4) 루프 수용이 조용히 깐깐해진다. 서로 다른 센서 데이터를 쓰는 독립된 루프를 k 개 요구한다는 뜻이며, 같은 소스 클라우드를 공유하는 연속 키프레임의 루프는 하나로 센다.
 
 ## icp.yaml — libpointmatcher ICP
 
-이 파일은 SSM/NSSM 스캔매칭이 사용하는 ICP(Iterative Closest Point) 정합의 세부 단계 — 대응점 탐색(KDTree), outlier 필터, 오차 최소화, 수렴 조건 — 를 정의한다. C++ 백엔드는 libpointmatcher Point-to-Point를 쓰며, 미빌드 시 순수 Python fallback(`pcl.py`, Kabsch+SVD)이 동작한다(분석 사실 §4).
+이 파일은 SSM 스캔매칭이 사용하는 ICP(Iterative Closest Point) 정합의 세부 단계 — 대응점 탐색(KDTree), outlier 필터, 오차 최소화, 수렴 조건 — 를 정의한다. C++ 백엔드는 libpointmatcher Point-to-Point를 쓰며, 미빌드 시 순수 Python fallback(`pcl.py`, Kabsch+SVD)이 동작한다(분석 사실 §4).
 
 | 파라미터 | 기본값 | 정의·의미 |
 |---|---|---|
@@ -134,4 +127,4 @@ NSSM은 현재 키프레임에서 `min_st_sep`(15) 이상 떨어진 과거 키�
 
 ## 관련 파라미터 파일
 
-SLAM 통합 플래그(`ssm.enable`, `nssm.enable`, `fft_localization.enable` 등)는 `slam.yaml`에서, ICP 입력이 되는 피처 점군 추출(CFAR)은 `slam.yaml`에서 제어된다. 이 페이지의 노이즈·루프클로저 설정은 그 위에서 동작한다.
+SLAM 통합 플래그(`ssm.enable`, `loop.enable`, `fft_localization.enable` 등)는 `slam.yaml`에서, ICP 입력이 되는 피처 점군 추출(CFAR)은 `slam.yaml`에서 제어된다. 이 페이지의 노이즈·루프클로저 설정은 그 위에서 동작한다.

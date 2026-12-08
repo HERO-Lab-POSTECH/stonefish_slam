@@ -50,7 +50,7 @@
   `[FactorGraph] ISAM2 update failed` / `marginalCovariance(...) failed` 로그가 뜨는지,
   뜬다면 그 이후 궤적이 이어지는지. 잃는 것은 그 틱의 제약 하나다(실측 근거는
   `test_isam_recovers_from_a_real_indeterminate_system` 주석).
-- **P1-14 NSSM 큐 aging** — `update_graph`의 pose 갱신이 O(N) 전체 경로로 되돌아가는
+- **P1-14 포즈 갱신 창 (옛 NSSM 큐 aging, 큐는 12-08 에 삭제)** — `update_graph`의 pose 갱신이 O(N) 전체 경로로 되돌아가는
   빈도가 줄어든다. 확인: 장기 주행에서 키프레임당 `update_graph` 소요가 N에 비례해
   증가하지 않는지(계측은 다음 브랜치 `feat/loc-instrumentation` I1~I3).
 - **P0-1 순수 Python ICP fallback** — 프로덕션 이미지는 `.so`를 포함하므로 이 경로를

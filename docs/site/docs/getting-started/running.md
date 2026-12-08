@@ -53,8 +53,8 @@ ros2 launch stonefish_control control.launch.py
 | `mode:=` | 구성 |
 |---|---|
 | `slam` (기본) | `config/slam.yaml` 그대로 — ICP + 루프클로저 + 2D/3D 매핑 |
-| `localization` | ICP만(`ssm.enable=true`, `nssm.enable=false`), 매핑 off |
-| `mapping` | 스캔매칭 off(`ssm/nssm.enable=false`), odometry로 매핑 |
+| `localization` | ICP만(`ssm.enable=true`, `loop.enable=false`), 매핑 off |
+| `mapping` | 스캔매칭 off(`ssm.enable=false`, `loop.enable=false`), odometry로 매핑 |
 
 ```bash
 # localization 전용
@@ -80,7 +80,7 @@ ros2 launch stonefish_slam slam.launch.py mode:=mapping
 | `use_sim_time` | `false` | `/clock`을 내는 게 있을 때만 `true`(`ros2 bag play --clock`). Stonefish 시뮬은 `/clock`을 내지 않는다 |
 | `rviz` | `true` | RViz 동시 실행 여부 |
 
-우선순위(뒤가 이김): `config/slam.yaml` < `method_*.yaml` < `override_config` < `mode` preset < 명시 인자. `ssm.enable`·`nssm.enable`·`fft_localization.enable` 같은 세부 스위치는 launch 인자가 아니라 `config/slam.yaml`에서 바꾼다.
+우선순위(뒤가 이김): `config/slam.yaml` < `method_*.yaml` < `override_config` < `mode` preset < 명시 인자. `ssm.enable`·`loop.enable`·`fft_localization.enable` 같은 세부 스위치는 launch 인자가 아니라 `config/slam.yaml`에서 바꾼다.
 
 ```bash
 # 2D 매핑 끄기
@@ -97,7 +97,7 @@ ros2 launch stonefish_slam slam.launch.py rviz:=false
 ```
 
 !!! tip "스캔매칭 기본 활성"
-    `ssm.enable`·`nssm.enable`·`fft_localization.enable`은 기본값이 모두 `true`다(`config/slam.yaml`, 2026-09-02 복원 — 그전 두 달은 매핑 커밋에 딸려 꺼져 있어 ICP가 한 번도 돌지 않았다). 끄려면 yaml을 바꾸거나 `mode:=mapping`을 쓴다.
+    `ssm.enable`·`loop.enable`·`fft_localization.enable`은 기본값이 모두 `true`다(`config/slam.yaml`, 2026-09-02 복원 — 그전 두 달은 매핑 커밋에 딸려 꺼져 있어 ICP가 한 번도 돌지 않았다). 끄려면 yaml을 바꾸거나 `mode:=mapping`을 쓴다.
 
 !!! warning "vehicle_name 변경 시 토픽"
     `vehicle_name`을 바꾸면 구독 토픽 네임스페이스가 함께 바뀐다(예: `/{v}/fls/image`, `/{v}/odometry`). 시뮬레이터가 발행하는 차량 이름과 일치시키지 않으면 입력 토픽을 받지 못한다(분석 사실 §2 구독 토픽).

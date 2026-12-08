@@ -42,7 +42,7 @@ All notable changes to this project will be documented in this file.
     넷 삭제, `test_fusion_default.py` · `test_scan_match_fusion.py` 는 삭제된 값 확인을 걷고 남은 배선(ICP 뒤 항법 인자가 새 포즈를 넣음)만 확인.
     `P4_FLAGS.md` 의 max 중복 셀 · 행→거리 모형 두 항목도 그 기능과 함께 걷음.
   - **지우지 못한 것**: `slam_odom_noise` · `slam_icp_noise` — 인자 노이즈 선택은 사라졌으나 이 두 값은 기본 경로에서 다른 역할로
-    쓰인다(SSM 전역 초기화 탐색 창과 비용 척도, 빈 구간의 항법 모델, 점-선 공분산 퇴화 시 대체, 루프 탐색(NSSM) 공분산 하한).
+    쓰인다(SSM 전역 초기화 탐색 창과 비용 척도, 빈 구간의 항법 모델, 점-선 공분산 퇴화 시 대체, SSM 표본 공분산 하한(`ssm.cov_samples` > 0)과 공분산 없는 ICP 인자의 모델).
     지우려면 그 역할을 새로 설계해야 해 기본 동작이 바뀐다. `yaml` 주석에 역할을 적음. 3D 지도의 파이썬 폴백도 그대로 —
     파이썬 경로를 고정하는 시험 다섯 파일이 확장 없이도 도는 시험이라 지우면 확장 없는 환경의 시험이 깨진다.
 
@@ -753,6 +753,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **독립 검토(통합 판 오후 변경) 낮음 항목 정리 (통합 판 12-08)** — 동작 변경은 앞의 셋, 나머지는 글과 import.
+  - 항법 대기열(`slam.py` `_nav_inbox`)이 소나가 안 오는 동안 한없이 자라던 것: 짝(`SonarNavPairer`)이 쓰는 이력(30 s)보다
+    오래된 표본을 새 표본이 들어올 때 버린다(`NavInbox`, 새 상수 없음 — 짝의 `horizon_ns`). 비우는 때는 그대로(소나 콜백).
+  - 루프 인자를 넣다 예외가 나면 이미 그래프에 올라간 인자가 다음 키프레임의 갱신에 들어가고 후보는 안 넣은 것으로 남아
+    같은 루프가 두 번 들어갈 수 있던 것: 넣기 전 대기 인자 수로 되돌린다.
+  - `odom_noise_density` 선언 기본값 `[0, 0, 0]` 은 검증에 늘 걸려 `slam.yaml` 없이는 노드가 못 떴다: 선언 기본값을
+    `slam.yaml` 값(평가 장면 데이터시트 유도)과 같게.
+  - 글: `LoopClosure` 문서 문자열(창이 k 를 정함), `slam_icp_noise` 의 지금 역할(위 「지우지 못한 것」 줄 포함), NSSM ·
+    `min_pcm` · `pcm_queue_size` 가 남은 사이트 문서 · `CONVENTIONS.md` · `P4_FLAGS.md`, 안 쓰는 import 둘(`Parameter`, `X`).
+  - `find_clear_outage.py`: 고도 기록이 창의 처음부터 끝까지(양 끝과 창 안 모든 DVL 표본이 고도 표본 한 주기 안 — 주기는 그 bag 의
+    고도 표본 간격 중앙값) 덮을 때만 맑은 창으로 본다. `make_eval_bag.py` 문서 문자열을 코드(공분산 −1 또는 비유한 속도는 건너뜀)에 맞춤.
 - **`use_cpp_backend` 에서 `self.octree` 가 `None` 이라 죽던 두 자리**
   (`core/mapping_3d.py`). 둘 다 `config/slam.yaml` 노브만으로 도달하는 크래시였고,
   같은 사실 하나에서 나온다 — C++ 백엔드를 쓰면 파이썬 옥트리는 아예 만들어지지

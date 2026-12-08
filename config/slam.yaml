@@ -103,7 +103,8 @@
     # Not the sigmas of the graph's factors (those are the covariances below). slam_odom_noise: window
     # (5 sigma) and cost scale of the SSM global initialisation, the factor / FFT-gate covariance when a
     # keyframe interval is empty, and the stand-in when the point-to-line covariance is degenerate.
-    # slam_icp_noise: lower bound of the sampled ICP covariance (the loop search).
+    # slam_icp_noise: lower bound of the sampled SSM covariance (ssm.cov_samples > 0), and the model
+    # of an ICP factor that carries no covariance. The loop module computes its own covariances.
     slam_odom_noise: [0.2, 0.2, 0.02]
     slam_icp_noise: [0.1, 0.1, 0.01]
     # Covariance of the navigation (dead-reckoning) increment between keyframes:

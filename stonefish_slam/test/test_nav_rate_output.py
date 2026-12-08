@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import types
-from collections import deque
+from stonefish_slam.core.lignav import NavInbox
 from pathlib import Path
 
 import numpy as np
@@ -284,7 +284,7 @@ def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_or
     sonar_cb = _lift("_sonar_callback", {"_stamp_to_ns": lambda s: s})
     got = []
     node = types.SimpleNamespace(
-        odom_type="odometry", _nav_inbox=deque(), _publish_nav_rate_pose=lambda *a: None,
+        odom_type="odometry", _nav_inbox=NavInbox(10 ** 18), _publish_nav_rate_pose=lambda *a: None,
         nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None))
     n = 20000
     consuming = threading.Event()

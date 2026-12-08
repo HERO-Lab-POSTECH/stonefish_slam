@@ -40,6 +40,15 @@ def test_clear_window_is_first_stamp_after_offset_with_altitude_held():
     assert fc(dvl[:150], alt[:150], 120.0, 60.0, 3.0) is None  # window not covered by data
 
 
+def test_clear_window_needs_altitude_over_its_whole_length_not_only_at_its_end():
+    fc = _load('find_clear_outage').first_clear_start
+    dvl = [float(t) for t in range(0, 400)]
+    late = [(float(t), 5.0) for t in range(130, 400)]                   # altitude record starts at 130
+    assert fc(dvl, late, 120.0, 60.0, 3.0) == 129.0   # first stamp within one period (1 s) of the record
+    hole = [(float(t), 5.0) for t in range(0, 400) if not 150 <= t < 160]   # no samples in 150..160
+    assert fc(dvl, hole, 120.0, 60.0, 3.0) == 159.0
+
+
 def _quat(yaw, pitch=0.1, roll=-0.2):
     cy, sy, cp, sp, cr, sr = (math.cos(yaw / 2), math.sin(yaw / 2), math.cos(pitch / 2), math.sin(pitch / 2),
                               math.cos(roll / 2), math.sin(roll / 2))

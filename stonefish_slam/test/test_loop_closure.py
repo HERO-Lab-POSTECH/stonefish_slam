@@ -845,3 +845,36 @@ def test_warm_up_candidates_wait_and_are_tested_against_the_ready_pool(lc, load_
     assert mod._pcm_and_insert() is True
     assert mod.counters['retest_drop'] == 1 and mod.counters['inserted'] == 3
     assert sorted(r.source_key for r in mod.queue if r.inserted) == [18, 20, 22]
+
+
+def test_a_failed_insertion_leaves_no_pending_loop_factor_behind(lc):
+    """An exception between two add_icp_factor calls: the first factor must not wait for the next update."""
+    fg_mod = sys.modules['stonefish_slam.core.factor_graph']
+    poses = _lawnmower()
+    fg = _graph(fg_mod, lc, poses)
+    for kf in fg.keyframes:
+        kf.update = lambda *a, **k: None
+    sonar = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                 range_min=0.5, range_max=40.0)
+    mod = lc.LoopClosure(fg, localization=None, sonar=sonar, min_pcm=2, pcm_window=10, source_frames=1)
+    zc = np.diag([0.05, 0.05, 0.005]) ** 2
+    for s, t in [(18, 11), (20, 9)]:
+        mod.queue.append(SimpleNamespace(source_key=s, target_key=t, estimated_transform=poses[t].between(poses[s]),
+                                         cov=zc, inserted=False, ov=None, source='sonar', src_t=0.0, tgt_t=0.0))
+    mod.run_pcm = lambda: ([0, 1], 2)
+    add, calls = fg.add_icp_factor, []
+
+    def flaky(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError('injected')
+        return add(*args, **kwargs)
+
+    fg.add_icp_factor = flaky
+    pending = fg.graph.size()
+    with pytest.raises(RuntimeError):
+        mod._pcm_and_insert()
+    assert fg.graph.size() == pending and not any(r.inserted for r in mod.queue)
+    fg.add_icp_factor = add
+    assert mod._pcm_and_insert() is True
+    assert fg.graph.size() == 0 and all(r.inserted for r in mod.queue)   # update_graph pushed exactly two, once

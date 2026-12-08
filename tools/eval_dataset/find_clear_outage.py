@@ -3,28 +3,42 @@
 
 Rule: the outage starts at the first DVL header stamp >= (first DVL header stamp + AFTER s) such that the
 altitude sensor (/bluerov2/altitude, sensor_msgs/Range -- a sensor reading, not ground truth) stays >= MIN_ALT m
-for every sample in the closed window [t0, t0 + LENGTH]. Prints t0 for make_eval_bag.py --outage-start-abs.
+for every sample in the closed window [t0, t0 + LENGTH], and covers the whole window: both ends and every DVL
+header stamp in it have an altitude sample within one altitude period (the median spacing of the altitude
+stamps in this bag). Prints t0 for make_eval_bag.py --outage-start-abs.
 
 usage (ROS 2 Humble sourced): find_clear_outage.py SRC_BAG_DIR [--after 120] [--length 60] [--min-alt 3.0]
 """
 import argparse
 import bisect
 import math
+import statistics
 
 
 def first_clear_start(dvl_stamps, altitude, after, length, min_alt):
-    """dvl_stamps: sorted header stamps [s]; altitude: sorted (stamp, range) pairs. Returns t0 or None."""
-    if not dvl_stamps or not altitude:
+    """dvl_stamps: sorted header stamps [s]; altitude: sorted (stamp, range) pairs. Returns t0 or None.
+    A window the altitude record does not cover (late start, a hole longer than its period) is not clear."""
+    if not dvl_stamps or len(altitude) < 2:
         return None
     ts = [t for t, _ in altitude]
+    period = statistics.median(b - a for a, b in zip(ts, ts[1:]))
+
+    def covered(t):
+        i = bisect.bisect_left(ts, t)
+        return any(0 <= j < len(ts) and abs(ts[j] - t) <= period for j in (i - 1, i))
+
     for t0 in dvl_stamps:
         if t0 < dvl_stamps[0] + after:
             continue
-        if t0 + length > ts[-1]:
+        end = t0 + length
+        if end > ts[-1] + period:
             return None            # the window must be covered by altitude data
-        lo, hi = bisect.bisect_left(ts, t0), bisect.bisect_right(ts, t0 + length)
+        lo, hi = bisect.bisect_left(ts, t0), bisect.bisect_right(ts, end)
         window = [r for _, r in altitude[lo:hi]]
-        if window and all(math.isfinite(r) and r >= min_alt for r in window):
+        if not window or not all(math.isfinite(r) and r >= min_alt for r in window):
+            continue
+        probes = [t0, end] + dvl_stamps[bisect.bisect_left(dvl_stamps, t0):bisect.bisect_right(dvl_stamps, end)]
+        if all(covered(p) for p in probes):
             return t0
     return None
 

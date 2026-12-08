@@ -1,35 +1,30 @@
 # 위치 추정(ICP·FFT)
 
-이 페이지는 stonefish_slam의 위치 추정 방법인 ICP 스캔매칭(연속 SSM과 루프클로저 NSSM)과 선택적 FFT 기반 변환 추정을 다룬다. 두 방식 모두 소나 피처에서 추출한 점군을 정합하여 키프레임 간 상대 변환(Pose2)을 산출하며, 결과는 factor graph의 제약으로 들어간다.
+이 페이지는 stonefish_slam의 위치 추정 방법인 ICP 스캔매칭(연속 SSM)과 선택적 FFT 기반 변환 추정을 다룬다. 두 방식 모두 소나 피처에서 추출한 점군을 정합하여 키프레임 간 상대 변환(Pose2)을 산출하며, 결과는 factor graph의 제약으로 들어간다.
 
-## 두 가지 스캔매칭: SSM과 NSSM
+## 연속 스캔매칭(SSM)과 루프클로저 모듈
 
-위치 추정은 시간적으로 가까운 키프레임끼리 정합하는 **SSM**(Sequential Scan Matching, 연속)과, 시간적으로 멀리 떨어진 과거 키프레임과 정합하는 **NSSM**(Non-Sequential Scan Matching, 루프클로저)으로 나뉜다. 두 방식은 같은 ICP 엔진을 쓰지만 정합 대상·통합 프레임 수·검증 임계값·robust 모델이 다르다.
+위치 추정은 시간적으로 가까운 키프레임끼리 ICP 로 정합하는 **SSM**(Sequential Scan Matching)과, 시간적으로 멀리 떨어진 과거 키프레임과 다시 만났음을 찾는 **루프클로저 모듈**(`core/loop_closure.py`)로 나뉜다. 옛 비연속 스캔매칭(NSSM)은 2026-12-08 에 지워졌다. 루프 모듈은 ICP 가 아니라 그래프 예측에서 시작한 점 겹침의 극대로 정합하며, 의미 있음은 경험적 귀무 분포로 검정한다.
 
-| 항목 | SSM(연속) | NSSM(루프클로저) |
+| 항목 | SSM(연속) | 루프클로저 모듈 |
 |-----|----------|-----------------|
-| 정의 위치 | `localization.py`의 `initialize_sequential_scan_matching`(:342) | `localization.py`의 `initialize_nonsequential_scan_matching`(:430) + `factor_graph.py` |
-| 활성 파라미터 | `ssm.enable`(기본 `false`) | `nssm.enable`(기본 `false`) |
-| 정합 대상 | 최근 키프레임 | `min_st_sep`(`15`) 이상 떨어진 과거 키프레임 |
-| 통합 프레임 수 | `target_frames`(`3`) | `source_frames`(`5`) |
-| 최소 점 수 | `ssm.min_points`(`50`) | `min_points`(`150`) |
-| 최대 병진 | `max_translation`(`3.0m`) | `max_translation`(`5.0m`, strict) |
-| 최대 회전 | `max_rotation`(`0.5236rad`=30°) | `max_rotation`(`0.5236rad`=30°) |
-| consistency 검증 | 없음 | PCM(sliding window) |
-| robust 모델 | non-robust | Cauchy(`c=3.0`) |
+| 정의 위치 | `localization.py`의 `initialize_sequential_scan_matching` | `core/loop_closure.py` |
+| 활성 파라미터 | `ssm.enable` | `loop.enable`(`slam` 모드에서만) |
+| 정합 대상 | 최근 키프레임 | 발자국 겹침이 예상되는 적격한 과거 키프레임 |
+| 통합 프레임 수 | `ssm.target_frames`(`3`) | `loop.source_frames`(`5`) |
+| 검증 | 최소 점 수 `ssm.min_points`(`50`), 병진 · 회전 한도 | 귀무 검정 · 카이제곱 검증 · PCM, 모두 `loop.confidence` |
+| robust 모델 | Cauchy(`ssm.icp_robust_c`, 기본 2.3849) | Cauchy(`slam_loop_robust_c`) |
 
-SSM은 최근 `target_frames`(`3`)개 키프레임의 점군을 통합한 뒤 현재 피처와 ICP로 정합하고, NSSM은 멀리 떨어진 과거 키프레임을 후보로 `source_frames`(`5`)개를 통합하여 정합한다. NSSM은 루프클로저 특성상 잘못된 정합이 그래프 전체를 오염시킬 수 있으므로 더 strict한 검증(`5.0m`/30°)과 PCM consistency, robust Cauchy를 함께 적용한다.
-
-!!! note "기본값은 활성"
-    `ssm.enable`, `nssm.enable`, `fft_localization.enable` 모두 기본값이 `true`다(`config/slam.yaml`, 2026-09-02 복원). 끄려면 yaml을 바꾸거나 `slam.launch.py mode:=mapping`을 쓴다.
+!!! note "기본값"
+    `ssm.enable`, `loop.enable`, `fft_localization.enable` 모두 기본값이 `true`다(`config/slam.yaml`). 끄려면 yaml을 바꾸거나 `slam.launch.py mode:=mapping`을 쓴다.
 
 ```mermaid
 flowchart TD
     F["소나 피처 점군(N×2)"] --> SSM["SSM 정합(최근 3 keyframe)"]
-    F --> NSSM["NSSM 정합(15+ 분리 과거 keyframe, 5 통합)"]
+    F --> LOOP["루프 모듈(적격한 과거 keyframe, 5 통합)"]
     SSM --> VS["SSM 검증(3.0m / 30°, min_points 50)"]
-    NSSM --> VN["NSSM 검증(5.0m / 30°, min_points 150)"]
-    VN --> PCM["PCM consistency(sliding window)"]
+    LOOP --> VN["귀무 검정 · 카이제곱 검증"]
+    VN --> PCM["PCM consistency(유도된 k)"]
     VS --> FG["Factor Graph(BetweenFactorPose2)"]
     PCM --> FGR["Factor Graph(robust Cauchy loop factor)"]
 ```

@@ -15,8 +15,8 @@ stonefish_slam/
 ├── stonefish_slam/
 │   ├── core/         # 알고리즘(ROS-independent)
 │   │   ├── slam.py            SLAMNode(rclpy.Node) 메인 통합
-│   │   ├── factor_graph.py    GTSAM 그래프+루프클로저(NSSM/PCM)
-│   │   ├── localization.py    ICP 스캔매칭(SSM/NSSM)
+│   │   ├── factor_graph.py    GTSAM 그래프(루프 인자 보관)
+│   │   ├── localization.py    ICP 스캔매칭(SSM)
 │   │   ├── localization_fft.py FFT 위치추정(선택)
 │   │   ├── mapping_2d.py      2D 점유그리드(polar→cartesian, overlay)
 │   │   ├── mapping_3d.py      3D OctoMap 확률(ray→voxel, 3 업데이트법)
@@ -68,8 +68,8 @@ stonefish_slam/
 | 모듈 | 역할 |
 |------|------|
 | `slam.py` | `SLAMNode(rclpy.Node)`. 전체 파이프라인을 통합하는 메인 노드. `slam.py:44-154`에서 파라미터를 총 82회 `declare_parameter`한다. |
-| `factor_graph.py` | GTSAM factor graph와 루프클로저(NSSM) 및 PCM(Pairwise Consistency Maximization) 관리. |
-| `localization.py` | ICP 스캔매칭. 연속 스캔매칭(SSM)과 루프클로저용 매칭(NSSM)을 수행한다. |
+| `factor_graph.py` | GTSAM factor graph 관리. 루프클로저와 PCM(Pairwise Consistency Maximization)은 `core/loop_closure.py` 가 하고, 통과한 루프 인자를 이 그래프에 넣는다. |
+| `localization.py` | ICP 스캔매칭. 연속 스캔매칭(SSM)을 수행한다. |
 | `localization_fft.py` | FFT 기반 위치추정(선택적). 극좌표·cartesian phase correlation과 subpixel refinement. |
 | `mapping_2d.py` | 2D 점유그리드. polar→cartesian 변환 후 overlay 누적. |
 | `mapping_3d.py` | 3D OctoMap 확률 격자. ray→voxel 처리와 3가지 업데이트법 지원. |

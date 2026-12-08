@@ -163,7 +163,7 @@ class FactorGraph:
             transform: Relative transform from ICP
             cov: Covariance matrix (if None, uses default)
             robust: If True, wrap noise model with Cauchy robust kernel.
-                    Should be True only for loop closure (NSSM) factors.
+                    Should be True only for loop closure factors (core/loop_closure.py).
             robust_c: Cauchy constant for a sequential-matching factor
                     (ssm.icp_robust_c); takes precedence over `robust`.
         """

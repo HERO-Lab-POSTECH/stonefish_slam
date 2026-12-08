@@ -16,7 +16,7 @@ transformations are two optional conditions:
   which is what dead reckoning (core/dead_reckoning.py: displacement = R(psi) v dt, psi = IMU yaw minus
   its first value) produces when
       DVL velocity   v  -> (1 + s) v                         every axis; invalid samples (covariance -1,
-                                                              or the 99 outage marker) are left alone
+                                                              or a non-finite velocity; the outage marker has covariance -1) are left alone
       IMU attitude   q  -> Rz(e) q                           yaw of the attitude + e, roll/pitch unchanged
   because R(psi + e) (1 + s) v = (1 + s) R(e) R(psi) v. psi is the unbiased heading relative to its value at
   t_0, t_0 the first DVL header stamp, i.e. the first dead-reckoning sample. The IMU mounting is taken as

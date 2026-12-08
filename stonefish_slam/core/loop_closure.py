@@ -382,8 +382,9 @@ class LoopClosure:
         confidence: one level for every test here (significance, verification, PCM).
         min_pcm: minimum clique size to accept; None (the node's way) = ``pcm_min_independent``
             of the window and ``confidence``. An explicit value is for offline experiments.
-        pcm_window: number of verified candidates kept for PCM (a compute bound for the
-            max-clique search, not a decision threshold). Raised to min_pcm x source_frames:
+        pcm_window: number of verified candidates kept for PCM. It also sets the derived
+            min_pcm (the smallest k with C(window, k) (1 - confidence)^k <= 1 - confidence), so a
+            larger window raises k. The window used is raised to min_pcm x source_frames:
             sonar loops of consecutive keyframes share their source clouds, so a window of
             fewer entries can never hold min_pcm independent ones when every keyframe verifies.
         source_frames: keyframes aggregated into each side's cloud.
@@ -991,8 +992,15 @@ class LoopClosure:
         clique, size = self.run_pcm()
         kfs = self.fg.keyframes
         new = [self.queue[idx] for idx in clique if not self.queue[idx].inserted]
-        for r in new:
-            self.fg.add_icp_factor(r.source_key, r.target_key, r.estimated_transform, r.cov, robust=True)
+        pending = self.fg.graph.size()
+        try:
+            for r in new:
+                self.fg.add_icp_factor(r.source_key, r.target_key, r.estimated_transform, r.cov, robust=True)
+        except Exception:
+            # Factors added so far would wait for the next keyframe's update_graph while their
+            # candidates stay un-inserted: the next PCM would add them a second time.
+            self.fg.graph.resize(pending)
+            raise
         # A loop moves old poses: push the factors and refresh every keyframe, not only
         # FactorGraph.update_graph's trailing window. A failed ISAM2 update drops the pending
         # factors (FactorGraph returns False): then nothing went in and the candidates stay.
