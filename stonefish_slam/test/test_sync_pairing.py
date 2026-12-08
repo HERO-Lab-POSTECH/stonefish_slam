@@ -145,7 +145,7 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
 
 
 def test_odometry_history_keeps_every_message():
-    """The navigation and sonar subscriptions are KEEP_ALL, with no depth.
+    """The navigation, sonar and altimeter subscriptions are KEEP_ALL with no depth, and RELIABLE.
 
     A keyframe blocks the single-threaded executor for a while; any bounded depth
     drops navigation meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40 with
@@ -156,21 +156,22 @@ def test_odometry_history_keeps_every_message():
     and the loops changed (tracks/spread.md); keyframe processing no longer runs in its callback.
     """
     tree = _slam_tree()
-    assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                  and any(getattr(t, "id", None) == "odom_qos_profile" for t in n.targets))
-    keywords = {k.arg: k.value for k in assign.value.keywords}
-    assert ast.unparse(keywords["history"]) == "HistoryPolicy.KEEP_ALL"
-    assert "depth" not in keywords, "a depth is ignored under KEEP_ALL and invites a bound again"
-    sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-               and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
-    assert "odom_qos_profile" in ast.dump(sub.value)
-    sonar_sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                     and any(getattr(t, "attr", None) == "sonar_sub" for t in n.targets))
-    profile = {k.arg: ast.unparse(k.value) for k in sonar_sub.value.keywords}["qos_profile"]
-    sonar = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                 and any(getattr(t, "id", None) == profile for t in n.targets))
-    keywords = {k.arg: k.value for k in sonar.value.keywords}
-    assert ast.unparse(keywords["history"]) == "HistoryPolicy.KEEP_ALL" and "depth" not in keywords
+
+    def profile_of(attr):
+        sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                   and any(getattr(t, "attr", None) == attr for t in n.targets))
+        named = {k.arg: ast.unparse(k.value) for k in sub.value.keywords}.get("qos_profile")
+        return named or ast.unparse(sub.value.args[3])          # create_subscription(type, topic, cb, qos)
+
+    for attr in ("odom_sub", "sonar_sub", "altitude_sub"):
+        name = profile_of(attr)
+        assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                      and any(getattr(t, "id", None) == name for t in n.targets))
+        keywords = {k.arg: ast.unparse(k.value) for k in assign.value.keywords}
+        assert keywords.get("history") == "HistoryPolicy.KEEP_ALL", attr
+        assert "depth" not in keywords, "a depth is ignored under KEEP_ALL and invites a bound again"
+        # an idle BEST_EFFORT reader missed 3-5 of 2593 sonar frames at load 4, a RELIABLE one none
+        assert keywords.get("reliability") == "ReliabilityPolicy.RELIABLE", attr
 
 
 def test_the_v27_profile_keeps_the_values_the_pairer_needs():

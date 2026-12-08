@@ -736,17 +736,22 @@ class SLAMNode(Node):
         odom_topic = self.get_parameter('odom_topic').value or f'/{vehicle_name}/odometry'
         self.sonar_compressed = self.get_parameter('sonar_compressed').value
         sonar_msg_type = CompressedImage if self.sonar_compressed else Image
-        # Sonar keeps every frame too (KEEP_ALL). Every frame goes through the keyframe test, and the
-        # frames that reach it must not depend on how long keyframe processing takes: with depth 20
-        # (1.1 s of 18 Hz frames) and processing in the same thread, 270-1040 frames a live replay were
-        # lost, a different set each run, and the keyframes and loops changed with them
-        # (tracks/spread.md). Processing now runs in a group of its own (_process_next_keyframe), and the
-        # sonar callback only pairs and tests frames, so the queue does not grow.
-        sonar_qos_profile = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT,
+        # The estimation's inputs — sonar, navigation, altimeter — keep every message (KEEP_ALL) and
+        # are delivered reliably (RELIABLE). Every sonar frame goes through the keyframe test, and the
+        # frames that reach it must not depend on how long keyframe processing takes or on the
+        # transport: with depth 20 (1.1 s of 18 Hz frames) and processing in the same thread, 270-1040
+        # frames a live replay were lost, a different set each run, and the keyframes and loops
+        # changed with them; with processing in a group of its own, an idle BEST_EFFORT reader still
+        # missed 3-5 of 2593 frames at load 4 (fragments of 256 kB images), a RELIABLE one none
+        # (tracks/spread.md). Every source used here offers RELIABLE: the simulator's FLS and the
+        # evaluation bags record it, `ros2 bag play` publishes RELIABLE when a bag recorded no QoS
+        # (v2.7), and the dead-reckoning node publishes with the default profile. A BEST_EFFORT
+        # source does not match a RELIABLE reader — ROS 2 warns "incompatible QoS" and nothing arrives.
+        input_qos_profile = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_ALL,
         )
-        self.sonar_sub = Subscriber(self, sonar_msg_type, sonar_image_topic, qos_profile=sonar_qos_profile)
+        self.sonar_sub = Subscriber(self, sonar_msg_type, sonar_image_topic, qos_profile=input_qos_profile)
         self.odom_type = self.get_parameter('odom_type').value
         if self.odom_type == 'odometry':
             odom_msg_type = Odometry
@@ -788,12 +793,8 @@ class SLAMNode(Node):
         # while frames were backed up the sonar won every turn, navigation reached the
         # pairing late and waiting frames overflowed (live replay of evaluation recording B:
         # waiting frames median 4 -> 9, overflow 0 -> 82, frames paired 2915 -> 2595).
-        odom_qos_profile = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-            history=HistoryPolicy.KEEP_ALL,
-        )
         navigation_group = MutuallyExclusiveCallbackGroup()
-        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=odom_qos_profile,
+        self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=input_qos_profile,
                                    callback_group=navigation_group)
 
         # 고도계 — sonar.projection == 'altitude' 의 입력이자, 다른 모드에서도
@@ -803,7 +804,7 @@ class SLAMNode(Node):
         # 고도 표본이 프레임보다 늦게 쌓일 수 있다.
         altitude_topic = self.get_parameter('altitude_topic').value or f'/{vehicle_name}/altitude'
         self.altitude_sub = self.create_subscription(
-            Range, altitude_topic, self._altitude_callback, qos_sub_profile, callback_group=navigation_group)
+            Range, altitude_topic, self._altitude_callback, input_qos_profile, callback_group=navigation_group)
 
         # Keyframe processing (FFT, scan matching, graph, loop closure, maps, publishing) runs in a
         # callback group of its own: the sonar callback queues a chosen keyframe and triggers this

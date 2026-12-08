@@ -175,11 +175,11 @@ def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
     keywords = {k.arg: ast.unparse(k.value) for k in sub.value.keywords}
     assert keywords.get("callback_group") == "navigation_group"
     assert "navigation_group = MutuallyExclusiveCallbackGroup()" in ast.unparse(func)
-    assert keywords.get("qos_profile") == "odom_qos_profile"
+    assert keywords.get("qos_profile") == "input_qos_profile"
     # the group's only other member is the altimeter (cheap; test_keyframe_choice.py)
     members = [n for n in ast.walk(func) if isinstance(n, ast.keyword) and n.arg == "callback_group"
                and ast.unparse(n.value) == "navigation_group"]
-    assert len(members) == 2 and "self._altitude_callback, qos_sub_profile, callback_group=navigation_group" \
+    assert len(members) == 2 and "self._altitude_callback, input_qos_profile, callback_group=navigation_group" \
         in ast.unparse(func)
     readers = [n for n in ast.walk(func) if isinstance(n, ast.Call)
                and (getattr(n.func, "id", None) == "Subscriber" or getattr(n.func, "attr", None) == "create_subscription")

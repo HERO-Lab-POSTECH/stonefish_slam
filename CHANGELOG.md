@@ -18,7 +18,10 @@ All notable changes to this project will be documented in this file.
   - 키프레임 처리(FFT · 순차 정합 · 그래프 · 루프 · 지도 · 발행)가 소나 콜백 안에서 돌아, 그동안 읽기
     대기열(KEEP_LAST 20 = 1.1 s)이 넘쳐 판마다 270–1040 프레임이 다른 자리에서 사라졌고, 짝짓기 대기열(20 개)도
     66–74 개를 버렸다. → 처리를 자기 콜백 그룹(`keyframe_group`, 가드 조건 `_process_next_keyframe`)으로 옮겨
-    소나 콜백은 짝짓기 · 판정 · 대기열 넣기만 한다. 실행기 스레드 3. 소나 구독 KEEP_ALL. `SonarNavPairer` 의
+    소나 콜백은 짝짓기 · 판정 · 대기열 넣기만 한다. 실행기 스레드 3. 추정의 입력 셋(소나 · 항법 · 고도) 구독은
+    RELIABLE · KEEP_ALL — 처리를 뗀 뒤에도 BEST_EFFORT 빈 구독자는 부하 4 에서 2593 프레임 중 3–5 를 놓쳤고
+    RELIABLE 은 0(256 kB 영상의 조각 유실). 쓰는 원천은 모두 RELIABLE 을 낸다(시뮬 · 평가 bag 기록, QoS 기록 없는
+    bag 의 `ros2 bag play` 기본, DR 노드 기본). BEST_EFFORT 원천은 맞물리지 않는다(ROS 2 가 incompatible QoS 경고). `SonarNavPairer` 의
     개수 상한 `max_pending`(과 파라미터 `sync_queue_size`, v2.7 1000)을 항법 기록 지평(30 s, stamp)으로 바꿈 —
     DR 의 IMU 짝짓기(200)도 같은 규칙.
   - 고도는 그 순간 마지막에 받은 값을 썼다. → 표본을 stamp 와 함께 쌓고(항법 그룹에서 받음) 프레임마다 그 stamp
@@ -34,7 +37,7 @@ All notable changes to this project will be documented in this file.
   - 시험: 새 `test_keyframe_choice.py`(특징이 앞서 받은 프레임 수와 무관 · 사이 프레임이 빠져도 같은 키프레임 ·
     소나 경로가 그래프에 닿지 않음 · 처리 그룹 · 가드 조건이 대기열을 순서대로 비움 · 고도 stamp 조회 · 처리 쪽은
     키프레임 고도만), `test_lignav.py` · `test_dead_reckoning_imu_pairing.py`(개수 → stamp 지평),
-    `test_sync_pairing.py`(소나 KEEP_ALL · 파라미터 없음), `test_nav_rate_output.py`(그룹 둘 · 스레드 셋).
+    `test_sync_pairing.py`(입력 셋 RELIABLE · KEEP_ALL · 파라미터 없음), `test_nav_rate_output.py`(그룹 둘 · 스레드 셋).
 
 ### Removed
 
