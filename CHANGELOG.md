@@ -235,6 +235,17 @@ All notable changes to this project will be documented in this file.
       부하에서 남은 몫은 항법 자세 없음 · 오래된 영상(버퍼가 마지막 영상 기준 3 s 라 키프레임 처리가 3 s 넘게 늦으면
       그 영상이 잘린다고 봄, 재지 않음)과 도착률 저하(3.8–6.6 Hz, bag 10 Hz). 추가 한 쌍(낮은 부하를 노렸으나 잠금이
       풀린 때 부하 16–17): 영상 붙음 88 · 88 %, 카메라 루프 6 · 5, 명백 틀림 0 — 판정은 그대로 실패(여섯 판 합 79 %).
+  - **카메라 영상 버퍼를 처리한 키프레임 기준으로 — 큰 부하에서 키프레임이 제 영상을 잃던 것 (12-09, `feat/camera-loop-cov`,
+    lead 승인)**. 영상이 제 스레드로 제때 들어오자 「마지막 영상 기준 3 s」 버퍼가 늦게 처리되는 키프레임의 영상을 잘라
+    냈다(부하 40 대 두 판에서 `no_pose` · `stale`, 영상 붙음 72 · 44 %). `core/camera_loop_input.py`: 영상은 마지막으로
+    처리한 키프레임 시각까지 거슬러 남기고, 상한은 항법 짝 기록(`SonarNavPairer` 의 30 s — 더 오래된 영상은 자세가
+    없음; 최대 30 s × 10 Hz × 921,600 B = 276 MB, ponytail 주석). 「항법 자세 없음」 도 같은 영상 버퍼 기제라 항법 버퍼는
+    그대로. 계측: `count['lost']`(미들웨어 `message_lost` 누계), 키프레임마다 `[CAMIN] key ahead_s buffered received lost
+    span_s`(키프레임 처리 지연 · 도착 셈). 공분산 설계는 bb9caa8 그대로, `slam.py` 는 이번에 안 바꿈.
+    - 시험(`test_camera_place_recognition.py`): `test_a_keyframe_processed_late_still_gets_its_image`(재현 — 영상이
+      키프레임보다 4.5 s 앞선 채 처리; 고치기 전 `no_pose` 로 실패), `test_the_image_buffer_reaches_back_no_further_than_the_navigation_history`,
+      `test_images_the_middleware_reports_lost_are_counted`(둘 다 고치기 전 실패), 가짜 노드가 `event_callbacks` 를 받음.
+      전체 pytest 517 통과 · 4 건너뜀.
     - 눈금 녹화 모의(정답 라벨 재방문, 검색 top-5, 유의, 항법 예측 대비 χ² 관문; 설계 단계 값 σ_κ 0.098 · 배율 0.0128):
       45ff41a 관문 통과 57 중 > 1 m 4 → 이 판 관문 통과 82 중 10, 정밀도 요구 통과 28 중 0(최대 0.58 m). 연속 쌍 위치
       오차 중앙 0.47 → 0.19 m, > 1 m 0.23 → 0.04. 재방문 NIS3 중앙(관문 통과) 4.68 — 재방문 공분산은 분산으로 약 2 배

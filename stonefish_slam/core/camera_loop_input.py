@@ -4,8 +4,14 @@
 The SLAM node asks ``CameraLoopInput.create`` for one together with the loop module (loop.enable,
 slam mode, odom_type 'odometry'). It is None — the loop module runs on the sonar alone — when
 ``loop.camera.image_topic`` is empty or the vocabulary cannot be read (logged as an error). Otherwise
-it subscribes to the left image and its CameraInfo, buffering a few seconds; image callbacks only
-store the message (and count it: ``count['received']``, the arrival rate in the node's [INSTR] line).
+it subscribes to the left image and its CameraInfo, buffering the images back to the last keyframe
+processed (at most the navigation pairing's 30 s history, ``HISTORY_S``); image callbacks only store the
+message (and count it: ``count['received']``, the arrival rate in the node's [INSTR] line; ``count['lost']``,
+the images the middleware reports lost in transport). The buffer used to keep the 3 s before the newest
+image: once the images arrived on time, a keyframe processed more than 3 s behind the stream found its own
+image gone (live replays 12-09 at server load ~40: 72 and 44 % of keyframes with an image, the rest
+`no_pose` / `stale`). Each keyframe logs ``[CAMIN] key ahead_s buffered received lost span_s`` — how far
+it is processed behind the image stream.
 Both subscriptions are in a callback group of their own, which the node spins on a thread of its own
 (core/slam.py main). In the default group, behind the sonar and keyframe callbacks, an image reached
 27-48 of 266-311 keyframes, with fewer than two buffered at about two thirds of them (live replays
@@ -34,6 +40,7 @@ import cv2
 import gtsam
 import numpy as np
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.qos_event import SubscriptionEventCallbacks
 from sensor_msgs.msg import CameraInfo, Image
 
 from stonefish_slam.core.camera_place_recognition import CameraPlaceRecognition, Vocabulary, level_from_body
@@ -69,7 +76,13 @@ def default_vocabulary() -> str:
 class CameraLoopInput:
     """Subscriptions and the per-keyframe camera entry of the loop module's camera source."""
 
-    BUFFER_SECONDS = 3.0   # images kept (keyframe callback latency bound)
+    # Images are kept back to the last keyframe processed (no later keyframe is nearer to an older one), so the
+    # buffer reaches as far back as the keyframe processing runs behind the image stream.
+    # ponytail: ceiling = the navigation pairing's history (lignav.SonarNavPairer buffer_s, 30 s): an image further
+    # back than that has no navigation pose to be placed with (`no_pose`). Memory at that ceiling: 30 s x 10 Hz x
+    # 921,600 B (the simulator's 640x480 rgb8 left image) = 276 MB resident. Upgrade path if that is too much on the
+    # vehicle: keep only the image nearest each sonar frame still waiting in the pairing, or its grayscale.
+    HISTORY_S = 30.0
 
     @classmethod
     def create(cls, node, qos, pose3_at):
@@ -122,12 +135,16 @@ class CameraLoopInput:
         self.recognition = recognition
         self.images = deque()
         self._lock = threading.Lock()   # the image buffer: image thread appends, keyframe thread reads
+        self._t_done = None             # stamp of the last keyframe processed
+        self._t_first = None            # first image stamp received (with `received`: images missing in the stream)
         self.pose3_at = pose3_at
-        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, stale=0, no_floor=0, error=0, received=0)
+        # received: images that reached the callback; lost: images the middleware reports lost in transport
+        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, stale=0, no_floor=0, error=0, received=0, lost=0)
         group = MutuallyExclusiveCallbackGroup()   # not the default group: the keyframe processing is there
         node.create_subscription(CameraInfo, g('loop.camera.camera_info_topic'), self._on_info, qos,
                                  callback_group=group)
-        node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos, callback_group=group)
+        node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos, callback_group=group,
+                                 event_callbacks=SubscriptionEventCallbacks(message_lost=self._on_lost))
         r = recognition
         self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {vocabulary_path}, ground_sigma "
                       f"{r.ground_sigma} m (gate {r.gate:.3f} m), covariance_scale {r.cov_scale}, scale_sigma "
@@ -140,7 +157,8 @@ class CameraLoopInput:
             self.recognition.set_camera(rig.K, rig.T_bc[0])
 
     def _prune(self, t: float) -> None:
-        while self.images and self.images[0][0] < t - self.BUFFER_SECONDS:
+        """Drop the images stamped before t."""
+        while self.images and self.images[0][0] < t:
             self.images.popleft()
 
     def _on_image(self, msg) -> None:
@@ -148,7 +166,12 @@ class CameraLoopInput:
         with self._lock:
             self.images.append((t, msg))
             self.count['received'] += 1
-            self._prune(t)
+            if self._t_first is None:
+                self._t_first = t
+            self._prune(t - self.HISTORY_S)
+
+    def _on_lost(self, status) -> None:
+        self.count['lost'] = status.total_count
 
     def _pose(self, t: float):
         p = self.pose3_at(int(round(t * 1e9)))
@@ -173,8 +196,16 @@ class CameraLoopInput:
 
     def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
         with self._lock:
-            self._prune(max(t_kf, self.images[-1][0]) if self.images else t_kf)
+            if self._t_done is not None and t_kf >= self._t_done:   # (earlier: time went back, a bag played again)
+                self._prune(self._t_done)
             images = list(self.images)
+            t_first = self._t_first
+        self._t_done = t_kf
+        # how far this keyframe is processed behind the image stream, and the stream so far (images missing =
+        # span x rate + 1 - received, of which `lost` in transport)
+        self.log.info(f"[CAMIN] key={key} ahead_s={(images[-1][0] - t_kf) if images else float('nan'):.2f} "
+                      f"buffered={len(images)} received={self.count['received']} lost={self.count['lost']} "
+                      f"span_s={(images[-1][0] - t_first) if images and t_first is not None else float('nan'):.2f}")
         if len(images) < 2 or self.recognition.ground is None:
             self.count['no_image'] += 1
             return False

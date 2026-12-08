@@ -380,7 +380,7 @@ class _FakeNode:
     def get_parameter(self, name):
         return _Param(self.params[name])
 
-    def create_subscription(self, typ, topic, cb, qos, callback_group=None):
+    def create_subscription(self, typ, topic, cb, qos, callback_group=None, event_callbacks=None):
         self.subs.append(topic)
 
     def get_logger(self):
@@ -447,3 +447,77 @@ def test_stale_or_pruned_images_are_not_used(load_module, tmp_path):
     assert inp.recognition.last_dt_img == pytest.approx(-0.6)
     assert inp.keyframe(2, 20.0, 4.0, gtsam.Pose2()) is False and inp.count['no_image'] == 1
     assert len(inp.images) == 0 and inp.count['error'] == 0
+
+
+def _voc_file(tmp_path):
+    path = tmp_path / 'voc.npz'
+    rng = np.random.default_rng(1)
+    __import__('stonefish_slam.core.camera_place_recognition', fromlist=['x']).train_vocabulary(
+        [rng.integers(0, 256, (40, 32), dtype=np.uint8) for _ in range(5)], k=32, iters=2).save(str(path))
+    return str(path)
+
+
+def _stamp(msg, t):
+    msg.header.stamp.sec, msg.header.stamp.nanosec = int(t), int(round((t - int(t)) * 1e9))
+    return msg
+
+
+def test_a_keyframe_processed_late_still_gets_its_image(load_module, tmp_path):
+    """Live replays 12-09 at server load ~40 (lawnmower r3/r4): once the images arrived on their own thread,
+    a keyframe processed more than the buffer's 3 s behind the image stream found its own image gone —
+    `no_pose` when every buffered image was newer than the navigation the pairing had drained, `stale` when
+    only far images were left (72 and 44 % of keyframes with an image). Images now stay back to the last
+    keyframe processed."""
+    m = _input_module(load_module)
+    from sensor_msgs.msg import Image
+    nav_end = [11.0]          # the navigation the pairing has drained so far (s): its history ends there
+    node = _FakeNode({'loop.camera.vocabulary': _voc_file(tmp_path)})
+    inp = m.CameraLoopInput.create(node, None, lambda ns: gtsam.Pose3() if ns * 1e-9 <= nav_end[0] else None)
+    inp.recognition.set_camera(K, np.eye(4))
+    blank = bytes(3 * WIDTH * HEIGHT)
+
+    def arrive(k0, k1):       # images at 10.0 + 0.1 k s (10 Hz)
+        for k in range(k0, k1):
+            inp._on_image(_stamp(Image(height=HEIGHT, width=WIDTH, encoding='bgr8', step=3 * WIDTH, data=blank),
+                                 round(10.0 + 0.1 * k, 3)))
+
+    arrive(0, 51)             # to 15.0 s: the keyframe at 10.5 s is processed 4.5 s behind the stream
+    inp.keyframe(1, 10.5, 4.0, gtsam.Pose2())
+    assert (inp.count['no_pose'], inp.count['stale'], inp.count['error']) == (0, 0, 0)
+    assert inp.recognition.last_dt_img == pytest.approx(0.0, abs=1e-6)
+    assert any(line.startswith('[CAMIN] key=1 ahead_s=4.50 ') for _, line in node.lines)
+    nav_end[0] = 16.0         # navigation drained further; a 3 s buffer would hold only 15.0 .. 18.0 s now
+    arrive(51, 81)            # to 18.0 s
+    inp.keyframe(2, 12.5, 4.0, gtsam.Pose2())
+    assert (inp.count['no_pose'], inp.count['stale'], inp.count['error']) == (0, 0, 0)
+    assert inp.count['added'] + inp.count['no_floor'] == 2      # both keyframes used their own image
+    assert min(t for t, _ in inp.images) >= 10.5                # pruned back to the last keyframe processed
+
+
+def test_the_image_buffer_reaches_back_no_further_than_the_navigation_history(load_module, tmp_path):
+    """The buffer's memory ceiling is the navigation pairing's history — an older image has no pose (the
+    ponytail note at CameraLoopInput.HISTORY_S); it follows the pairer's own default."""
+    import inspect
+    from types import SimpleNamespace
+    m = _input_module(load_module)
+    from stonefish_slam.core.lignav import SonarNavPairer
+    assert m.CameraLoopInput.HISTORY_S == inspect.signature(SonarNavPairer.__init__).parameters['buffer_s'].default
+    inp = m.CameraLoopInput.create(_FakeNode({'loop.camera.vocabulary': _voc_file(tmp_path)}), None,
+                                   lambda ns: gtsam.Pose3())
+    for k in range(401):      # 40 s at 10 Hz and no keyframe processed
+        inp._on_image(_stamp(SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0))),
+                             round(100.0 + 0.1 * k, 3)))
+    ts = [t for t, _ in inp.images]
+    assert ts[-1] - ts[0] <= m.CameraLoopInput.HISTORY_S + 1e-6 and len(ts) >= 300
+    assert inp.count['received'] == 401
+
+
+def test_images_the_middleware_reports_lost_are_counted(load_module, tmp_path):
+    """The arrival rate fell to 3.8-6.6 Hz at load ~40: images lost in transport (the middleware's
+    message_lost event) are counted apart from the ones that reached the callback."""
+    from types import SimpleNamespace
+    m = _input_module(load_module)
+    inp = m.CameraLoopInput.create(_FakeNode({'loop.camera.vocabulary': _voc_file(tmp_path)}), None,
+                                   lambda ns: gtsam.Pose3())
+    inp._on_lost(SimpleNamespace(total_count=7, total_count_change=3))
+    assert inp.count['lost'] == 7 and inp.count['received'] == 0
