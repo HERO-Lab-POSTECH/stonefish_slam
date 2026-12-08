@@ -252,7 +252,7 @@ def image_evidence(image, T_world_base, echo, geometry, prior, resolution, beam_
     unshadowed, llr = unshadowed[:, ::beam_stride][rows, cols], llr[:, ::beam_stride][rows, cols]
     flat, inside = prior_map.index(points)
     q = np.full(len(points), prior)
-    q[inside] = 1.0 / (1.0 + np.exp(-(logit(prior_map.prior) + prior_map.evidence.reshape(-1)[flat])))
+    q[inside] = 1.0 / (1.0 + np.exp(-prior_map.log_odds_at(flat)))
     q = np.clip(q, 1e-9, 1.0 - 1e-9)
     # alpha per pixel over its distinct arc voxels (samples outside the grid count as their own voxel)
     key = np.where(inside, 0, -1 - np.arange(len(points)))

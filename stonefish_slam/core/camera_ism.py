@@ -12,10 +12,19 @@ range at which the disparity equals its own noise). For a voxel that spans
     P(occ | ray) = P(a <= Z* <= b) + p0 * P(Z* < a)
 
 because in front of the surface the ray passed through free water and behind
-it nothing is known (the prior p0). The evidence written to the grid is
-logit(P(occ | ray)) - logit(p0). sigma and eps come from the stereo noise
+it nothing is known (the prior p0). sigma and eps come from the stereo noise
 model (`stereo_depth`), p0 from `evidence_grid.prior_from_ranges`; there is
 no hit/miss constant to tune.
+
+Two parts of a ray are written differently (`ray_evidence`):
+    free  more than TAIL_SIGMAS * sigma in front of r: the evidence
+          logit(P(occ | ray)) - logit(p0), summed over rays (free water).
+    band  within TAIL_SIGMAS * sigma of r: an observation d = r - s of where the
+          surface lies, weight (1 - eps) / sigma^2. `EvidenceGrid.add_surface`
+          averages the observations of a voxel and takes its evidence once.
+          Summing each ray's band evidence instead would make every voxel within
+          about 1.7 sigma of the surface occupied when sigma >> voxel (the
+          stereo slab of 12-08: the map's seabed sat 1-2 voxels high at 15 m).
 """
 import numpy as np
 from scipy.special import logit, ndtr
@@ -59,7 +68,7 @@ def one_ray_per_voxel(endpoints, eps, resolution):
 
 
 def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, resolution, limits=None):
-    """Evidence samples of a bundle of depth rays.
+    """Free-water evidence and surface observations of a bundle of depth rays.
 
     Args:
         origins: (3,) or (N, 3) ray origins (m, world frame).
@@ -75,17 +84,25 @@ def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, res
             samples are made beyond it (they would fall outside the grid).
 
     Returns:
-        (points (M, 3), evidence (M,)) for `EvidenceGrid.add_frame`.
+        (points (M, 3), evidence (M,)) of the free part for `EvidenceGrid.add_frame`, then
+        (points (K, 3), distance (K,), weight (K,)) of the band for `EvidenceGrid.add_surface`.
+        A sample stands for half a voxel of the ray, so its weight is half the ray's: one ray
+        counts about once per voxel it crosses.
     """
     ranges, sigmas, eps = (np.asarray(v, dtype=float) for v in (ranges, sigmas, eps))
     lengths = np.minimum(ranges + TAIL_SIGMAS * sigmas, max_range)
     if limits is not None:
         lengths = np.minimum(lengths, np.asarray(limits, dtype=float))
-    points, ray, s = ray_samples(origins, directions, lengths, 0.5 * resolution)
-    a = np.maximum(s - 0.5 * resolution, 0.0)
-    b = s + 0.5 * resolution
+    step = 0.5 * resolution
+    points, ray, s = ray_samples(origins, directions, lengths, step)
     r, sg, e = ranges[ray], sigmas[ray], eps[ray]
-    before = first_surface_cdf(a, r, sg, e, max_range)
-    inside = first_surface_cdf(b, r, sg, e, max_range) - before
+    d = r - s
+    band = d <= TAIL_SIGMAS * sg
+    free = ~band
+    a = np.maximum(s[free] - 0.5 * resolution, 0.0)
+    b = s[free] + 0.5 * resolution
+    before = first_surface_cdf(a, r[free], sg[free], e[free], max_range)
+    inside = first_surface_cdf(b, r[free], sg[free], e[free], max_range) - before
     p = np.clip(inside + prior * before, 1e-12, 1.0 - 1e-12)
-    return points, logit(p) - logit(prior)
+    weight = (1.0 - e[band]) / sg[band] ** 2 * (step / resolution)
+    return points[free], logit(p) - logit(prior), points[band], d[band], weight

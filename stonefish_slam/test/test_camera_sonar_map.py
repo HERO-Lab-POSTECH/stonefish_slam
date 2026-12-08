@@ -70,13 +70,19 @@ def test_prior_from_ranges(mods):
 # ----------------------------------------------------------------------------- camera ISM
 
 def test_camera_ray_evidence_sign_follows_the_surface(mods):
-    cam = mods["cam"]
-    pts, ev = cam.ray_evidence(np.zeros(3), np.array([[0.0, 0.0, 1.0]]), [5.0], [0.05], [0.05],
-                               50.0, 0.02, 0.2)
-    z = pts[:, 2]
-    assert ev[np.argmin(np.abs(z - 5.0))] > 0                 # at the surface: occupied evidence
-    assert np.all(ev[z < 4.6] < 0)                            # in front: free
-    assert np.all(np.abs(ev[z > 5.3]) < 0.05)                 # behind: next to nothing
+    G, cam = mods["grid"], mods["cam"]
+    pts, ev, band, dist, weight = cam.ray_evidence(np.zeros(3), np.array([[0.0, 0.0, 1.0]]), [5.0], [0.05],
+                                                   [0.05], 50.0, 0.02, 0.2)
+    assert np.all(ev < 0) and np.all(pts[:, 2] < 5.0 - 3 * 0.05)    # in front of the band: free
+    assert np.allclose(dist, 5.0 - band[:, 2]) and np.allclose(weight, 0.95 / 0.05 ** 2 / 2)
+    g = G.EvidenceGrid((-1, -1, 0), (1, 1, 6), 0.2, 0.02)
+    g.add_frame(pts, ev)
+    g.add_surface(band, dist, weight)
+    col = g.log_odds()[5, 5] - np.log(0.02 / 0.98)
+    z = (np.arange(len(col)) + 0.5) * 0.2
+    assert col[np.argmin(np.abs(z - 5.0))] > 0                # at the surface: occupied evidence
+    assert np.all(col[z < 4.6] < 0)                           # in front: free
+    assert np.all(np.abs(col[z > 5.3]) < 0.05)                # behind: next to nothing
 
 
 def test_camera_frames_map_a_plane(mods):
@@ -90,12 +96,42 @@ def test_camera_frames_map_a_plane(mods):
         dirs /= np.linalg.norm(dirs, axis=1)[:, None]
         ranges = 5.0 / dirs[:, 2] + rng.normal(scale=0.05, size=400)     # plane z = 5 (NED, down)
         keep = cam.one_ray_per_voxel(origin + dirs * ranges[:, None], np.full(400, 0.05), 0.25)
-        pts, ev = cam.ray_evidence(origin, dirs[keep], ranges[keep], np.full(len(keep), 0.05),
-                                   np.full(len(keep), 0.05), 50.0, g.prior, g.resolution)
+        pts, ev, band, dist, weight = cam.ray_evidence(origin, dirs[keep], ranges[keep], np.full(len(keep), 0.05),
+                                                       np.full(len(keep), 0.05), 50.0, g.prior, g.resolution)
         g.add_frame(pts, ev)
+        g.add_surface(band, dist, weight)
     z = g.occupied_points()[:, 2]
     assert len(z) > 50
     assert np.mean(np.abs(z - 5.0) <= 0.25) > 0.9
+
+
+def test_noisy_depth_puts_the_top_on_the_surface_voxel(mods):
+    """Range noise larger than a voxel (sigma 0.5 m, voxels 0.3 m) must not thicken the plane or lift
+    the top of the map: the occupied voxels of the plane's columns are the plane's own voxel
+    [9.9, 10.2). Summing each ray's marginal evidence (the model before 2026-12-08 evening) made a
+    slab 9.45-11.55 here and put the top 2 voxels high."""
+    G, cam = mods["grid"], mods["cam"]
+    g = G.EvidenceGrid((-6, -6, -1), (6, 6, 13), 0.3, 0.025)
+    rng = np.random.RandomState(3)
+    sigma, frames, rays = 0.5, 40, 400
+    for k in range(frames):                                   # cameras on a 10 m circle, 10 m above the plane
+        a = 2 * np.pi * k / frames
+        origin = np.array([10.0 * np.cos(a), 10.0 * np.sin(a), 0.0])
+        target = np.c_[rng.uniform(-3, 3, rays), rng.uniform(-3, 3, rays), np.full(rays, 10.05)]
+        r = np.linalg.norm(target - origin, axis=1)
+        dirs = (target - origin) / r[:, None]
+        pts, ev, band, dist, weight = cam.ray_evidence(origin, dirs, r + rng.normal(scale=sigma, size=rays),
+                                                       np.full(rays, sigma), np.full(rays, 0.05), 200.0,
+                                                       g.prior, g.resolution)
+        g.add_frame(pts, ev)
+        g.add_surface(band, dist, weight)
+    occ = g.occupied()[12:28, 12:28]                          # the central 4.8 m x 4.8 m
+    top = g.top_surface()[12:28, 12:28]
+    plane = int(np.floor(10.05 / 0.3)) - g.key_min[2]
+    assert np.isfinite(top).mean() > 0.8
+    assert np.nanmedian(top) == pytest.approx(10.05)
+    assert occ[:, :, plane].mean() > 0.8
+    assert occ.sum() - occ[:, :, plane].sum() <= 0.05 * occ[:, :, plane].sum()
 
 
 # ----------------------------------------------------------------------------- sonar ISM

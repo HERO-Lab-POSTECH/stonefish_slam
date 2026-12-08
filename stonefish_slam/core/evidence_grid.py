@@ -17,12 +17,23 @@ The prior p0 is not a tuning knob. A ray that ends on a surface crosses about
 range / resolution voxels and only the last one is occupied, so the share of
 occupied voxels along rays is resolution / range (`prior_from_ranges`).
 
+Depth rays are not summed voxel by voxel near their surfaces. A ray's
+marginal "the surface is in this voxel" is larger than p0 for every voxel
+within about 1.7 sigma of its measured range, so with sigma much larger than
+a voxel, summing those marginals over many rays turns a slab of voxels around
+the surface occupied and lifts the top of the map. Near the measured range a
+sample is instead an observation of where the surface lies relative to the
+voxel; observations are averaged with inverse-variance weights (the Gaussian
+posterior of the surface position, as a truncated signed-distance field
+averages; Curless & Levoy, SIGGRAPH 1996) and the voxel's evidence is taken
+once from that average (`add_surface`, `surface_evidence`).
+
 The grid is dense over fixed bounds. ponytail: memory grows with the bounding
 volume (a 90 m x 90 m x 14 m box at 0.3 m is 4.2 M voxels, 25 MB); a mission
 much larger than that needs a hashed or octree store behind the same methods.
 """
 import numpy as np
-from scipy.special import logit
+from scipy.special import logit, ndtr
 
 
 def prior_from_ranges(resolution, ranges):
@@ -52,6 +63,8 @@ class EvidenceGrid:
         evidence: float32 array, summed evidence per voxel (log-odds minus
             logit(prior)).
         updates: uint16 array, number of frames that touched each voxel.
+        surface_w, surface_wd: float32 arrays, summed weights and weighted
+            signed distances of the surface observations (`add_surface`).
     """
 
     def __init__(self, lower, upper, resolution, prior):
@@ -66,6 +79,8 @@ class EvidenceGrid:
             raise ValueError(f"empty grid: lower {lower}, upper {upper}")
         self.evidence = np.zeros(self.shape, np.float32)
         self.updates = np.zeros(self.shape, np.uint16)
+        self.surface_w = np.zeros(self.shape, np.float32)
+        self.surface_wd = np.zeros(self.shape, np.float32)
 
     @classmethod
     def like(cls, other):
@@ -75,6 +90,8 @@ class EvidenceGrid:
         grid.key_min, grid.shape = other.key_min.copy(), other.shape
         grid.evidence = np.zeros(other.shape, np.float32)
         grid.updates = np.zeros(other.shape, np.uint16)
+        grid.surface_w = np.zeros(other.shape, np.float32)
+        grid.surface_wd = np.zeros(other.shape, np.float32)
         return grid
 
     def same_geometry(self, other) -> bool:
@@ -120,9 +137,59 @@ class EvidenceGrid:
         up[cells] = np.minimum(up[cells].astype(np.int64) + 1, np.iinfo(np.uint16).max)
         return len(cells)
 
+    def add_surface(self, points, distance, weight) -> int:
+        """Add surface observations: samples near the range their ray measured.
+
+        A sample at signed distance d = r - s from the measured range r (positive
+        in front of it) with weight w = (1 - eps) / sigma^2 says where the surface
+        lies relative to the sample's voxel. Weights and weighted distances add
+        up, so a voxel holds the inverse-variance mean of every observation of
+        it (`camera_ism.ray_evidence` makes one ray count about once per voxel it
+        crosses). Its evidence is read once from that mean (`surface_evidence`).
+
+        Returns:
+            int: number of voxels updated.
+        """
+        flat, inside = self.index(points)
+        if len(flat) == 0:
+            return 0
+        d = np.asarray(distance, dtype=float).ravel()[inside]
+        w = np.asarray(weight, dtype=float).ravel()[inside]
+        cells = np.flatnonzero(np.bincount(flat, minlength=self.evidence.size))
+        self.surface_w.reshape(-1)[cells] += np.bincount(flat, weights=w, minlength=self.evidence.size)[cells].astype(np.float32)
+        self.surface_wd.reshape(-1)[cells] += np.bincount(flat, weights=w * d,
+                                                          minlength=self.evidence.size)[cells].astype(np.float32)
+        up = self.updates.reshape(-1)
+        up[cells] = np.minimum(up[cells].astype(np.int64) + 1, np.iinfo(np.uint16).max)
+        return len(cells)
+
+    def surface_evidence(self, flat=None):
+        """Evidence of the averaged surface observations, once per voxel.
+
+        With mean distance m and its deviation 1 / sqrt(W), the same model as one
+        depth ray (`camera_ism`): P(occ) = P(|Z* - s| <= res / 2) + p0 P(Z* - s < -res / 2)
+        (the surface inside the voxel, or the voxel behind it and unknown). Zero
+        where nothing was observed. `flat` limits it to those flat indices.
+        """
+        w = self.surface_w.reshape(-1) if flat is None else self.surface_w.reshape(-1)[flat]
+        wd = self.surface_wd.reshape(-1) if flat is None else self.surface_wd.reshape(-1)[flat]
+        out = np.zeros(w.shape)
+        seen = w > 0
+        mean = wd[seen] / w[seen]
+        sd = 1.0 / np.sqrt(w[seen])
+        half = 0.5 * self.resolution
+        behind = ndtr((-half - mean) / sd)
+        p = np.clip(ndtr((half - mean) / sd) - behind + self.prior * behind, 1e-12, 1.0 - 1e-12)
+        out[seen] = logit(p) - logit(self.prior)
+        return out.reshape(self.shape) if flat is None else out
+
     def log_odds(self):
         """Posterior log-odds of every voxel."""
-        return logit(self.prior) + self.evidence
+        return logit(self.prior) + self.evidence + self.surface_evidence()
+
+    def log_odds_at(self, flat):
+        """Posterior log-odds of the voxels at the given flat indices."""
+        return logit(self.prior) + self.evidence.reshape(-1)[flat] + self.surface_evidence(flat)
 
     def observed(self):
         return self.updates > 0
@@ -160,7 +227,8 @@ class EvidenceGrid:
 
     def save(self, path):
         np.savez_compressed(path, evidence=self.evidence, updates=self.updates, key_min=self.key_min,
-                            resolution=self.resolution, prior=self.prior)
+                            resolution=self.resolution, prior=self.prior, surface_w=self.surface_w,
+                            surface_wd=self.surface_wd)
 
     @classmethod
     def load(cls, path):
@@ -170,6 +238,10 @@ class EvidenceGrid:
         grid.key_min = data['key_min'].astype(np.int64)
         grid.evidence, grid.updates = data['evidence'], data['updates']
         grid.shape = tuple(grid.evidence.shape)
+        # channels without depth rays (sonar) carry no surface observations
+        empty = lambda: np.zeros(grid.shape, np.float32)
+        grid.surface_w = data['surface_w'] if 'surface_w' in data.files else empty()
+        grid.surface_wd = data['surface_wd'] if 'surface_wd' in data.files else empty()
         return grid
 
 
@@ -190,6 +262,8 @@ def fuse(*grids):
         if not grid.same_geometry(out):
             raise ValueError("channels must share bounds, resolution and prior")
         out.evidence += grid.evidence
+        out.surface_w += grid.surface_w
+        out.surface_wd += grid.surface_wd
         total_updates += grid.updates
     out.updates = np.minimum(total_updates, np.iinfo(np.uint16).max).astype(np.uint16)
     return out

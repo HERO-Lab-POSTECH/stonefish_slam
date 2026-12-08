@@ -327,11 +327,14 @@ def build(args):
             origin = T_wc[:3, 3]
             keep = camera_ism.one_ray_per_voxel(origin + dirs * m['ranges'][:, None], m['eps'], res)
             limits = box_exit_distance(origin, dirs[keep], lower, upper)
-            pts, ev = camera_ism.ray_evidence(origin, dirs[keep], m['ranges'][keep], m['sigmas'][keep],
-                                              m['eps'][keep], stereo.max_range(), prior, res, limits)
+            pts, ev, band, dist, weight = camera_ism.ray_evidence(
+                origin, dirs[keep], m['ranges'][keep], m['sigmas'][keep], m['eps'][keep], stereo.max_range(),
+                prior, res, limits)
             camera.add_frame(pts, ev)
+            camera.add_surface(band, dist, weight)
             if 'fused_seq' in seq:
                 seq['fused_seq'].add_frame(pts, ev)
+                seq['fused_seq'].add_surface(band, dist, weight)
         else:
             image = cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE)
             T_wb = poses.at(fls_t[i])
@@ -511,7 +514,8 @@ def evaluate(args):
         maps[kind] = {name: grid.occupied() for name, grid in g.items()}
         if args.ml_decision:
             # Sensitivity: occupied when the observations favour it (Bayes factor > 1), prior ignored.
-            maps[kind].update({name + '_ml': grid.observed() & (grid.evidence > 0) for name, grid in g.items()})
+            maps[kind].update({name + '_ml': grid.observed() & (grid.log_odds() > np.log(grid.prior / (1 - grid.prior)))
+                               for name, grid in g.items()})
         dep = os.path.join(folder, 'deployed_points.npy')
         if os.path.exists(dep):
             any_grid = next(iter(g.values()))
