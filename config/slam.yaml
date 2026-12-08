@@ -129,8 +129,7 @@
     # Default: TRAX2 heading accuracy 0.25 deg = 4.36e-3 rad (the 0.5 deg/h drift adds 0.07 deg
     # over a 500 s run and is left out).
     odom_heading_sigma: 4.36e-3
-    slam_loop_along_sigma_scale: 1.0    # 루프 인자 공분산의 전진축 표준편차 배율. 1.0 = off
-    slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure (NSSM) factors only
+    slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure factors only
     point_downsample_resolution: 0.5    # voxel leaf size (m) for ICP / publishing
 
     # ==================== Localization: sequential scan matching (ICP) ====================
@@ -164,23 +163,32 @@
       # against navigation instead of being trusted as a Gaussian measurement. Default 2.3849.
       icp_robust_c: 2.3849
 
-    # ==================== Loop closure (NSSM) + pairwise consistency (PCM) ====================
-    nssm:
-      # Off by default (2026-12-08): the old loop search put in mostly wrong loops on the evaluation
-      # recordings (live replays: 125 of 182 and 81 of 89 accepted loops more than 1 m off ground
-      # truth, evaluation only), and every evaluation of the fusion default ran with it off. Its
-      # replacement (the probabilistic loop module) is not merged yet. real_bag_overrides.yaml keeps
-      # it on, as before; the v2.7 profile had it off already.
-      enable: false
-      min_st_sep: 15         # exclusion zone (keyframes) around the newest keyframe
-      min_points: 150
-      max_translation: 5.0   # m
-      max_rotation: 0.5236   # rad (30°)
-      source_frames: 5       # frames aggregated when trying a loop closure
-      cov_samples: 30        # 0 = skip covariance sampling (slow on real data)
-      try_interval: 1        # try a loop closure every N keyframes
-    pcm_queue_size: 5        # PCM sliding window
-    min_pcm: 4               # min pairwise-consistent loop closures to accept (finding/048)
+    # ==================== Loop closure (core/loop_closure.py) ====================
+    # Candidates by expected sonar-footprint overlap under the pose uncertainty, registration = local
+    # maximum of the point overlap from the graph's prediction, significance against an empirical null
+    # (the same search on places not in view), Laplace covariance, chi-square check against the
+    # prediction, PCM with both measurement and both path covariances. One level, loop.confidence, for
+    # every test. It replaced the old NSSM search on 2026-12-08: in live replays of the evaluation
+    # recordings 125 of 182 and 81 of 89 of the old search's accepted loops were more than 1 m off
+    # ground truth (evaluation only). tracks/loop.md (krit work folder) has the design and the runs.
+    loop:
+      enable: true
+      source_frames: 5       # keyframes aggregated into each side of a registration
+      try_interval: 1        # attempt every N keyframes; every keyframe is observed for eligibility
+      min_pcm: 4             # min loops in the PCM clique that share no sensor data (finding/048)
+      confidence: 0.99       # one level for the null test, verification and PCM (chi2, 3 dof);
+                             # 0.99 = the PCM operating point (Mangelson et al., ICRA 2018).
+                             # The FFT seed gate (fft_localization) uses the same level.
+      pcm_window: 10         # verified candidates kept for PCM; the window used is max(this, min_pcm x
+                             # source_frames) = 20 by default, so 10 has no effect unless raised
+      null_per_attempt: 5    # null draws added per attempt once the pool holds 1/(1-confidence)-1
+                             # distinct values — compute bound
+      covariance_scale: 0.041  # loop measurement covariance = this x the overlap's inverse Laplace
+                             # information. Fitted without ground truth: scripts/loop_closure_offline.py
+                             # --calibrate (every keyframe registered against the nearest keyframe it
+                             # shares no data with, innovation against the navigation alone, median NIS =
+                             # median chi2_3). eval-a-r1 0.038, eval-a-r2 0.038, eval-b-r1 0.059, pooled 0.041
+      dump_path: ''          # file to append keyframes + factors to, for scripts/loop_closure_offline.py
     pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
 
     # ==================== FFT localization (rotation/translation seed for ICP) ====================

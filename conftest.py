@@ -28,7 +28,7 @@ def load_factor_graph():
     """factor_graph.py를 clean env(rclpy/cv_bridge 부재)에서 로드.
 
     factor_graph.py는 import-time에 형제 모듈(core.types → rclpy.time, utils.conversions
-    → cv_bridge/cv2/ROS msgs)을 끌어오는데, 이들은 verify_pcm·noise-model 함수에는 쓰이지
+    → cv_bridge/cv2/ROS msgs)을 끌어오는데, 이들은 find_cliques·noise-model 함수에는 쓰이지
     않는다(그 함수들은 순수 gtsam+numpy). 그래서 ROS 의존만 stub으로 채우고 패키지 __init__을
     우회하면 clean env에서도 FactorGraph 클래스에 도달한다. gtsam은 실제로 import된다.
 

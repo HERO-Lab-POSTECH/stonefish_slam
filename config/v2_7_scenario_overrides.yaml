@@ -62,5 +62,6 @@
     # contradicts all three. Affects the bearing projection and the FFT rotation tilt correction
     # (off); the range projection does not use it.
     sonar.sonar_tilt_deg: 10.0
-    # His run script passed nssm_enable:=false; main's launch has no such argument.
-    nssm.enable: false
+    # His run script passed nssm_enable:=false (the old loop search); main's launch has no such
+    # argument. Kept off for this profile until it is judged on v2.7 (loop.enable).
+    loop.enable: false

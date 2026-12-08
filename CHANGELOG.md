@@ -6,6 +6,23 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- **옛 루프 탐색(NSSM)과 옛 PCM 큐 삭제 — 새 루프 모듈로 바꿈 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」 ·
+  「루프는 켜야하지 않겠나」)**. 문은 `loop.enable` 하나이고 기본은 켬이다(아래 Added 첫 줄).
+  - 코드: `SLAMNode.add_nonsequential_scan_matching`, `Localization.initialize_nonsequential_scan_matching`(SHGO 전역
+    탐색 — numpy 전역 난수를 써서 재생을 비결정적으로 만들던 것)과 `nssm_params`, `FactorGraph` 의 `nssm_queue` ·
+    `_trim_nssm_queue` · `add_loop_closure` · `verify_pcm` · `inflate_loop_cov` · `pcm_queue_size` · `min_pcm` ·
+    `loop_along_sigma_scale` · `last_clique_size` · `last_pcm_rows`, `update_graph` 의 「대기 루프가 있으면 전체 갱신」
+    분기(새 모듈은 루프를 넣은 뒤 모든 키프레임을 스스로 갱신한다). `find_cliques` · `create_robust_full_noise_model`
+    · `robust_loop_c`(`slam_loop_robust_c`)는 새 모듈이 쓰므로 남김. SSM 의 SHGO 초기화는 그대로.
+  - 파라미터: `nssm.*` 여덟 · `pcm_queue_size` · `min_pcm` · `slam_loop_along_sigma_scale`. 계수 줄의
+    `nssm_attempted` · `nssm_init_ok` · `nssm_icp_ok` 와 `[INSTR] loop src=…` · `[INSTR] pcm` 줄도 함께 — 새 모듈은
+    시도마다 `[LOOP]` 한 줄, 키프레임마다 `[INSTR] loop` 계수 줄을 남긴다. `pcm_accepted` 는 새 모듈이 센다.
+  - 시험: `test_localization_nssm_bounds.py` · `test_loop_cov_inflation.py`, `test_factor_graph.py` 의
+    `add_loop_closure` · `verify_pcm` · NSSM 큐 시험 여섯.
+  - 근거: 평가 녹화 라이브 재생에서 옛 탐색이 받은 루프의 69–91 % 가 정답에서 1 m 넘게 어긋났다(A-r1 182 중 125,
+    B-r1 89 중 81, 평가 전용). 실 bag 프로파일은 `nssm.cov_samples: 0` 이라 PCM 이 어떤 쌍도 견주지 못해 루프를
+    받을 수 없었다.
+
 - **옛 경로와 쓰이지 않던 스위치 삭제 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」)** — 기본 동작은 그대로다.
   어떤 프로파일(`slam.yaml` · `real_bag_overrides.yaml` · `v2_7_scenario_overrides.yaml` · `sim_eval_fusion.yaml`)도
   아래 삭제 값을 기본과 다르게 설정하지 않아 **프로파일 동작 변경은 없다**(`sim_eval_fusion.yaml` 은 기본과 같은 세 줄만 걷음).
@@ -31,10 +48,42 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **확률 루프 클로저 (`core/loop_closure.py`, `loop.enable` 기본 켬 — 기본 동작 변경)**. 손 문턱 대신 자세 불확실도와
+  하나의 신뢰수준(`loop.confidence` 0.99, PCM 과 같은 값; FFT 시드 검정도 같은 값을 읽는다)으로 판정한다. 정답은
+  읽지 않는다(시험이 소스를 확인). 개발 갈래 `feat/loop-closure` 의 설계 · 측정은 krit 작업 폴더 `tracks/loop.md`.
+  - 자격: 과거 키프레임은 차량의 소나 자국이 그 자국을 한 번 완전히 벗어난 뒤에만 후보(자국 = 그 키프레임 점 거리
+    5~95 백분위 띠 × 수평 화각). 후보: 상대 자세 분포(두 주변 공분산의 독립 합) 아래 기대 자국 겹침(무향 변환)이
+    가장 큰 하나.
+  - 정합: 그래프 예측에서 시작한 점 겹침 f(x)(원천 점 중 ρ = 복셀/2 안에 대상 점이 있는 비율)의 국소 최대
+    (Nelder-Mead). 유의성: 함께 볼 수 없는 곳에 같은 탐색을 돌린 경험 귀무(서로 다른 값 99 개가 찰 때까지는 후보를
+    미뤘다가 그 풀로 검정, PCM 전 다시 검정).
+  - 공분산: −log f 의 헤시안(라플라스) × `loop.covariance_scale` 0.041. 눈금은 정답 없이 맞췄다 —
+    `scripts/loop_closure_offline.py --calibrate`: 키프레임마다 자료를 공유하지 않는 가장 가까운 앞 키프레임과 같은
+    정합을 하고, 항법만의 예측과 그 결합 공분산에 대한 혁신의 NIS 중앙값을 χ²₃ 중앙값에 맞춤(평가 녹화 셋: 0.038 ·
+    0.038 · 0.059, 묶어서 0.041).
+  - 검증: 그래프 예측 대비 χ²₃ 검정. 일관성: PCM(Mangelson 외 ICRA 2018 의 오차 공분산 — 두 측정 + 두 경로, iSAM2
+    결합 주변 공분산), 최소 개수 `loop.min_pcm` 4 는 자료를 공유하지 않는 루프 수로 센다, 창 = max(`loop.pcm_window`,
+    min_pcm × source_frames) = 20. 뒤단 Cauchy `slam_loop_robust_c` 3.0.
+  - `FactorGraph.update_graph` 는 ISAM2 갱신이 실패하면 False 를 돌려준다(그때 루프는 들어간 것으로 세지 않는다).
+  - 덤프(`loop.dump_path`)와 `scripts/loop_closure_offline.py`(같은 그래프를 다시 풀어 변형을 같은 입력에서 견줌,
+    `--nav-bias` · `--calibrate` · `--cov-scale`).
+  - 프로파일: `slam.yaml` 의 `loop:` 블록. **`real_bag_overrides.yaml` — 실데이터 동작 변경**: 옛 탐색(켬, 5 키프레임마다,
+    `cov_samples 0` 이라 루프를 받을 수 없던 상태) 대신 새 모듈이 키프레임마다 시도하고 루프를 넣을 수 있다.
+    `loop.source_frames: 3` 은 옛 값 그대로(눈금은 5 로 맞췄다 — 실데이터에서는 확인하지 않음). v2.7 프로파일은
+    `loop.enable: false`(옛 `nssm.enable: false` 그대로, 판정 대기). 런치 모드 프리셋(localization · mapping)도
+    `loop.enable: False`.
+  - 판정(오프라인, 같은 덤프 다시 풀기, 세 평가 녹화 × 무편향 + eval-loc 항법 편향 8 실현 = 27 판, P 코어):
+    **명백히 틀린 루프 0**(라벨 모호 5 — A-r1 의 같은 쌍, 정답 방위가 −120°/s 로 도는 순간). 같은 27 판에서 검토
+    고침 · 눈금 1 판은 틀린 루프 11 개였다. 받음 A-r1 0–39 · A-r2 13–18 · B-r1 0(짧은 경로 57 키프레임: 귀무 풀이
+    키 37 에야 차고 서로 독립인 루프 4 개를 모으지 못함). 편향 DR 대비 개선도는 deviation 에서 매끈 최대 +0.27 ·
+    인과 +0.17, 루프 끔 대비 가장 나쁜 변화 −0.048 · −0.019(constant 1 · 3, 평균 오차로 0.007 · 0.004 m). 덤프는
+    통합 판 이전 추측항법의 녹화 재생이라 통합 판 그대로의 수치가 아니다.
+
 - **옛 루프 탐색(NSSM)을 기본에서 끔 (기본 동작 변경, 통합 판 12-08)** — `slam.yaml` `nssm.enable: false`. 평가 녹화의
   라이브 재생에서 받은 루프 대부분이 틀렸고(A-r1 182 개 중 125 개, B-r1 89 개 중 81 개가 정답에서 1 m 넘게 어긋남 —
   평가 전용 측정), 융합 기본값의 평가는 모두 끈 채로 했다. 대체할 확률 루프 모듈은 아직 합치지 않았다.
   `real_bag_overrides.yaml` 은 예전대로 켬을 명시하고, v2.7 프로파일은 원래 꺼져 있었다.
+  → 같은 날 새 루프 모듈로 바꾸고 NSSM 을 지움(위 Added 첫 줄, Removed 첫 줄).
 
 - **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋 · 공분산 배선 · 항법 구독 ·
   **융합 기본값**(아래 굵은 줄들)을 빼면 기본값은 모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:

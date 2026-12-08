@@ -1,8 +1,8 @@
 """
 Localization Module
 
-This module handles ICP-based scan matching, sequential scan matching (SSM),
-non-sequential scan matching (NSSM) initialization, and keyframe detection.
+This module handles ICP-based scan matching, sequential scan matching (SSM)
+and keyframe detection. Loop closure is core/loop_closure.py.
 
 Extracted from slam_legacy.py during refactoring (2025-11-30).
 """
@@ -83,16 +83,6 @@ class Localization:
         # 이 값이 키프레임 총수와 같으면 "icp 0%" 의 원인이
         # 알고리즘이 아니라 **설정**임이 확정된다. slam.py 가 읽어 요약에 싣는다.
         self.ssm_disabled_count = 0
-
-        self.nssm_params = SMParams()
-        self.nssm_params.initialization = True
-        self.nssm_params.initialization_params = 100, 5, 0.01
-        self.nssm_params.min_st_sep = 10
-        self.nssm_params.min_points = 100
-        self.nssm_params.max_translation = 6.0
-        self.nssm_params.max_rotation = np.pi / 2
-        self.nssm_params.source_frames = 5
-        self.nssm_params.cov_samples = 30
 
         # Noise model sigmas (set externally)
         self.odom_sigmas = None
@@ -456,142 +446,6 @@ class Localization:
         else:
             ret.status = STATUS.INITIALIZATION_FAILURE
             ret.status.description = result.message
-
-        return ret
-
-    def initialize_nonsequential_scan_matching(self) -> InitializationResult:
-        """Initialize non-sequential scan matching (loop closure detection).
-
-        Returns:
-            Initialization result with potential loop closure
-        """
-        ret = InitializationResult()
-        ret.status = STATUS.SUCCESS
-        ret.status.description = None
-
-        # Setup source
-        ret.source_key = self.fg.current_key - 1
-        ret.source_pose = self.current_frame.pose
-        ret.estimated_source_pose = ret.source_pose
-
-        # Aggregate source cloud from k recent frames
-        source_frames = range(
-            ret.source_key, ret.source_key - self.nssm_params.source_frames, -1
-        )
-        ret.source_points = self.get_points(source_frames, ret.source_key)
-
-        # Validate source points
-        if len(ret.source_points) < self.nssm_params.min_points:
-            ret.status = STATUS.NOT_ENOUGH_POINTS
-            ret.status.description = f"source points {len(ret.source_points)}"
-            return ret
-
-        # Find target points (all frames except recent k)
-        target_frames = range(self.fg.current_key - self.nssm_params.min_st_sep)
-        target_points, target_keys = self.get_points(target_frames, None, True)
-
-        # Filter by field of view
-        sel = np.zeros(len(target_points), bool)
-        for source_frame in source_frames:
-            pose = self.fg.keyframes[source_frame].pose
-            cov = self.fg.keyframes[source_frame].cov
-
-            translation_std = np.sqrt(np.max(np.linalg.eigvals(cov[:2, :2])))
-            rotation_std = np.sqrt(cov[2, 2])
-            range_bound = translation_std * 5.0 + self.oculus.range_max
-            bearing_bound = rotation_std * 5.0 + self.oculus.horizontal_fov * 0.5
-
-            local_points = Keyframe.transform_points(target_points, pose.inverse())
-            ranges = np.linalg.norm(local_points, axis=1)
-            bearings = np.arctan2(local_points[:, 1], local_points[:, 0])
-            sel_i = (ranges < range_bound) & (abs(bearings) < bearing_bound)
-            sel |= sel_i
-
-        target_points = target_points[sel]
-        target_keys = target_keys[sel]
-
-        # Find frame with most overlapping points
-        target_frames, counts = np.unique(np.int32(target_keys), return_counts=True)
-        target_frames = target_frames[counts > 10]
-        counts = counts[counts > 10]
-
-        if len(target_frames) == 0 or len(target_points) < self.nssm_params.min_points:
-            ret.status = STATUS.NOT_ENOUGH_POINTS
-            ret.status.description = f"target points {len(target_points)}"
-            return ret
-
-        # Select target with maximum overlap
-        ret.target_key = target_frames[np.argmax(counts)]
-        ret.target_pose = self.fg.keyframes[ret.target_key].pose
-        ret.target_points = Keyframe.transform_points(
-            target_points, ret.target_pose.inverse()
-        )
-        ret.cov = self.fg.keyframes[ret.source_key].cov
-
-        # Global initialization
-        if not self.nssm_params.initialization:
-            return ret
-
-        with CodeTimer("SLAM - nonsequential scan matching - sampling"):
-            # Size the search box from the covariance this result carries. A
-            # bare `cov` here picks up the field-of-view loop's leftover, which
-            # is the OLDEST source frame's covariance, not the source key's.
-            translation_std = np.sqrt(np.max(np.linalg.eigvals(ret.cov[:2, :2])))
-            rotation_std = np.sqrt(ret.cov[2, 2])
-            pose_stds = np.array([[translation_std, translation_std, rotation_std]]).T
-            pose_bounds = 5.0 * np.c_[-pose_stds, pose_stds]
-
-            subroutine, pose_samples = self.get_matching_cost_subroutine1(
-                ret.source_points,
-                ret.source_pose,
-                ret.target_points,
-                ret.target_pose,
-                ret.cov,
-            )
-
-            result = shgo(
-                func=subroutine,
-                bounds=pose_bounds,
-                n=self.nssm_params.initialization_params[0],
-                iters=self.nssm_params.initialization_params[1],
-                sampling_method="sobol",
-                minimizer_kwargs={
-                    "options": {"ftol": self.nssm_params.initialization_params[2]}
-                },
-            )
-
-        if not result.success:
-            ret.status = STATUS.INITIALIZATION_FAILURE
-            ret.status.description = result.message
-            return ret
-
-        delta = n2g(result.x, "Pose2")
-        ret.estimated_source_pose = ret.source_pose.compose(delta)
-        ret.source_pose_samples = np.array(pose_samples)
-        ret.status.description = f"matching cost {result.fun:.2f}"
-
-        # Refine target key by maximum overlap
-        estimated_source_points = Keyframe.transform_points(
-            ret.source_points, ret.estimated_source_pose
-        )
-        overlap, indices = self.get_overlap(
-            estimated_source_points, target_points, return_indices=True
-        )
-        target_frames1, counts1 = np.unique(
-            np.int32(target_keys[indices[indices != -1]]), return_counts=True
-        )
-        if len(counts1) == 0:
-            ret.status = STATUS.NOT_ENOUGH_OVERLAP
-            ret.status.description = "0"
-            return ret
-
-        if self.save_data:
-            ret.save(f"step-{self.fg.current_key - 1}-nssm-sampling.npz")
-
-        # Update target key with refined estimate
-        ret.target_key = target_frames1[np.argmax(counts1)]
-        ret.target_pose = self.fg.keyframes[ret.target_key].pose
-        ret.target_points = self.get_points(target_frames, ret.target_key)
 
         return ret
 

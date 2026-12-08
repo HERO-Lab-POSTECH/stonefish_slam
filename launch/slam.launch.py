@@ -46,14 +46,14 @@ MODE_PRESETS = {
     'localization': {
         'mode': 'localization-only',
         'ssm.enable': True,
-        'nssm.enable': False,
+        'loop.enable': False,
         'enable_2d_mapping': False,
         'enable_3d_mapping': False,
     },
     'mapping': {
         'mode': 'mapping-only',
         'ssm.enable': False,
-        'nssm.enable': False,
+        'loop.enable': False,
         'enable_2d_mapping': True,
         'enable_3d_mapping': False,
     },

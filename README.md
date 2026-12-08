@@ -173,7 +173,7 @@ ros2 launch stonefish_slam slam.launch.py \
 
 Precedence, last wins: `config/slam.yaml` < `config/mapping/method_<update_method>.yaml`
 < `override_config` < `mode` preset < explicit `enable_*_mapping` / `update_method` arguments.
-Finer switches (`ssm.enable`, `nssm.enable`, `fft_localization.enable`, …) live in
+Finer switches (`ssm.enable`, `loop.enable`, `fft_localization.enable`, …) live in
 `config/slam.yaml`.
 
 ## ROS2 Topics
@@ -208,7 +208,7 @@ Located in `config/`:
 
 | File | Description |
 |------|-------------|
-| `slam.yaml` | Every `slam_node` parameter, in sections: data source, module switches, sonar hardware, CFAR feature extraction, keyframes/noise, SSM (ICP), NSSM/PCM loop closure, FFT localization, semantic labels, 2D/3D mapping |
+| `slam.yaml` | Every `slam_node` parameter, in sections: data source, module switches, sonar hardware, CFAR feature extraction, keyframes/noise, SSM (ICP), loop closure (`loop`), FFT localization, semantic labels, 2D/3D mapping |
 | `mapping/method_*.yaml` | Per-method 3D probability-update values; `update_method` picks one |
 | `icp.yaml`, `icp_real_bag.yaml` | ICP (libpointmatcher) chains; `icp_config_file` picks one |
 | `real_bag_overrides.yaml` | Real sea-trial profile (bag topics, compressed FLS, relaxed gates); `override_config` |

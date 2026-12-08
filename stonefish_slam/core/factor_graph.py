@@ -1,8 +1,9 @@
 """
 Factor Graph Management Module
 
-This module handles GTSAM factor graph operations, keyframe management,
-and Non-Sequential Scan Matching (NSSM) for loop closure detection.
+This module handles GTSAM factor graph operations and keyframe management.
+Loop closure (candidates, verification, PCM) is core/loop_closure.py; it inserts
+its factors through add_icp_factor(robust=True) and uses find_cliques.
 
 Extracted from slam_legacy.py during refactoring (2025-11-30).
 """
@@ -14,15 +15,14 @@ import logging
 import gtsam
 import numpy as np
 from typing import List
-from itertools import combinations
 from collections import defaultdict
 
-from stonefish_slam.core.types import Keyframe, ICPResult
+from stonefish_slam.core.types import Keyframe
 from stonefish_slam.utils.conversions import L, X
 
 
 class FactorGraph:
-    """Manages GTSAM factor graph, keyframes, and loop closure verification."""
+    """Manages GTSAM factor graph and keyframes."""
 
     def __init__(self):
         """Initialize the factor graph manager."""
@@ -36,35 +36,22 @@ class FactorGraph:
         # Keyframe storage (single source of truth)
         self.keyframes: List[Keyframe] = []
 
-        # Loop closure queue for PCM verification
-        self.nssm_queue: List[ICPResult] = []
-
         # Noise models (initialized externally via configure())
         self.prior_model = None
         self.odom_model = None
         self.icp_odom_model = None
 
-        # PCM parameters
-        self.pcm_queue_size = 5
-        self.min_pcm = 4
-
         # How many trailing keyframes get their pose refreshed from ISAM2 each
         # tick. <= 0 refreshes the whole history (O(N) per update).
         self.pose_refresh_window = 10
 
-        # 계측 (I7) — PCM 이 실제로 그래프에 넣은 루프 팩터 수. 판정에 쓰이지 않는다.
+        # 계측 (I7) — PCM 이 실제로 그래프에 넣은 루프 팩터 수(core/loop_closure.py 가 센다).
+        # 판정에 쓰이지 않는다.
         self.pcm_inserted_count = 0
-        # I16 (proposal L1) — verify_pcm 이 채운다. 큐 인덱스 → 그 후보를 담은 가장 큰
-        # 극대 클리크의 크기. -1 은 "그래프를 안 만들었다"(큐가 min_pcm 미만이라 조기
-        # 반환). 로깅 전용이며 판정에 쓰이지 않는다.
-        self.last_clique_size = []
-        self.last_pcm_rows = []
 
-        # Robust cost parameter for loop closure (NSSM) factors only.
+        # Robust cost parameter for loop closure factors only.
         # Cauchy kernel: c=3.0 means "down-weight at ~3σ" (conservative).
         self.robust_loop_c: float = 3.0
-        # 루프 인자의 몸체 전진축(x) 표준편차 배율. 1.0 = 끔. inflate_loop_cov 참조.
-        self.loop_along_sigma_scale: float = 1.0
 
         # ---- Semantic landmarks (object detections as BearingRange factors) ----
         # Committed landmarks: j -> {'cls', 'pos' (world x,y), 'n_obs'}. Only
@@ -285,18 +272,6 @@ class FactorGraph:
         meta['n_obs'] += 1
         return j, is_new
 
-    def _trim_nssm_queue(self, current_key: int) -> None:
-        """Drop loop-closure candidates older than the PCM window.
-
-        Args:
-            current_key: Keyframe index the window is measured back from
-        """
-        while (
-            self.nssm_queue
-            and current_key - self.nssm_queue[0].source_key > self.pcm_queue_size
-        ):
-            self.nssm_queue.pop(0)
-
     def _default_covariance(self) -> np.ndarray:
         """Covariance to stand in for a marginal GTSAM could not compute.
 
@@ -308,11 +283,14 @@ class FactorGraph:
             return np.asarray(self.odom_model.covariance())
         return np.eye(3)
 
-    def update_graph(self, keyframe: Keyframe = None) -> None:
+    def update_graph(self, keyframe: Keyframe = None) -> bool:
         """Update ISAM2 with new factors and optimize.
 
         Args:
             keyframe: Optional keyframe to add before optimization
+
+        Returns:
+            False when the ISAM2 update failed and its pending factors were dropped.
         """
         # Add new keyframe if provided
         if keyframe:
@@ -333,9 +311,9 @@ class FactorGraph:
             logging.error("[FactorGraph] ISAM2 update failed, skipping this tick "
                           "(pending factors dropped): %s", e)
             # The keyframe was appended above and keeps its dead-reckoning pose.
-            # Give it a covariance too — verify_pcm and add_icp_factor both have
-            # None guards, but leaving None here would silently degrade every
-            # loop closure the frame takes part in.
+            # Give it a covariance too — add_icp_factor has a None guard, but
+            # leaving None here would silently degrade every loop closure the
+            # frame takes part in.
             if self.keyframes and self.keyframes[-1].cov is None:
                 self.keyframes[-1].cov = self._default_covariance()
             # Drop the metadata for landmarks this tick introduced. Measured
@@ -346,7 +324,7 @@ class FactorGraph:
             # checks exists() before inserting. What is left behind is an
             # orphan variable with no metadata and no further factors.
             self.pending_landmarks.clear()
-            return
+            return False
         finally:
             self.graph.resize(0)
             self.values.clear()
@@ -356,15 +334,8 @@ class FactorGraph:
             self.landmarks.update(self.pending_landmarks)
             self.pending_landmarks.clear()
 
-        # Drop loop-closure candidates that have aged out of the PCM window.
-        # Trimming used to happen only when a NEW candidate arrived, so once the
-        # vehicle left a loopy area the queue never emptied and the pose refresh
-        # below stayed pinned to the O(N) full-history path for the rest of the
-        # mission — exactly the cost the window was introduced to avoid.
-        self._trim_nssm_queue(self.current_key)
-
-        # Update keyframe poses — only the most recent window each tick, unless
-        # a pending loop closure (nssm_queue) may have moved older poses.
+        # Update keyframe poses — only the most recent window each tick (a loop
+        # closure refreshes every keyframe itself, core/loop_closure.py).
         # Full-history refresh is O(N) per update and was measured dominating
         # the callback on long real-data runs; ISAM2 rarely moves old poses
         # without loop closures. pose_refresh_window <= 0 restores the
@@ -375,7 +346,7 @@ class FactorGraph:
         # atPose2(X(size-1)) then asks for a key that does not exist.
         n = len(self.keyframes)
         window = self.pose_refresh_window
-        start_idx = 0 if (window <= 0 or self.nssm_queue) else max(0, n - window)
+        start_idx = 0 if window <= 0 else max(0, n - window)
         for x in range(start_idx, n):
             if not values.exists(X(x)):
                 # A keyframe whose update was dropped (see the except above)
@@ -390,8 +361,8 @@ class FactorGraph:
                 meta['pos'] = np.asarray(values.atPoint2(L(j)), dtype=np.float64)
 
         # Update latest covariance. A marginal can be indeterminate even when
-        # the update above succeeded; leaving cov as None then crashes
-        # verify_pcm's np.linalg.solve later, so substitute the odometry noise
+        # the update above succeeded; leaving cov as None then breaks the loop
+        # module's covariance algebra later, so substitute the odometry noise
         # model's own covariance rather than propagating a None.
         try:
             cov = self.isam.marginalCovariance(X(n - 1))
@@ -405,164 +376,7 @@ class FactorGraph:
                             "odometry noise model instead: %s", n - 1, e)
         if values.exists(X(n - 1)):
             self.keyframes[-1].update(values.atPose2(X(n - 1)), cov)
-
-        # Update poses in pending loop closures for PCM
-        for ret in self.nssm_queue:
-            ret.source_pose = self.keyframes[ret.source_key].pose
-            ret.target_pose = self.keyframes[ret.target_key].pose
-            if ret.inserted:
-                ret.estimated_transform = ret.target_pose.between(ret.source_pose)
-
-    @staticmethod
-    def inflate_loop_cov(cov, transform, scale: float):
-        """루프 인자 공분산의 전진축 성분만 키운다.
-
-        tilt 30° 의 바닥 반사 띠는 전진 이동에 거의 불변이라 점군이 전진축을
-        약하게만 구속한다 — 그런데 ICP 표본 공분산은 등방으로 나온다(실측
-        cxx 0.39 / cyy 0.41, i1base 324 후보). 없는 정보를 신뢰하지 않도록
-        전진축 표준편차만 scale 배 한다. scale <= 1 이면 그대로 돌려준다.
-
-        전진축은 인자 자신의 병진 방향으로 잡는다(루프의 두 키프레임을 잇는
-        방향). 병진이 0 에 가까우면 방향이 정의되지 않으므로 건드리지 않는다.
-        """
-        if cov is None or scale <= 1.0:
-            return cov
-        t = transform.translation()
-        n = float(np.linalg.norm(t))
-        if n < 1e-3:
-            return cov
-        c, s = float(t[0]) / n, float(t[1]) / n
-        # 전진축을 x 로 보내는 회전 R 로 옮겨 x 분산만 키우고 되돌린다.
-        R = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
-        D = np.eye(3)
-        D[0, 0] = scale
-        M = R.T @ D @ R
-        return M @ np.asarray(cov) @ M.T
-
-    def add_loop_closure(self, icp_result: ICPResult) -> None:
-        """Add loop closure candidate to NSSM queue.
-
-        Args:
-            icp_result: ICP result containing loop closure
-        """
-        # Update queue (remove old entries)
-        self._trim_nssm_queue(icp_result.source_key)
-
-        # Add new candidate
-        self.nssm_queue.append(icp_result)
-
-        # Verify PCM
-        pcm_indices = self.verify_pcm(self.nssm_queue, self.min_pcm)
-
-        # I16 (proposal L1) — 이 호출에서 큐에 있던 후보 전부의 (src, tgt, clique,
-        # accepted, inserted). accepted 는 최대 클리크에 들었다는 뜻이고 inserted 는
-        # 이번 호출에서 실제로 인자가 들어갔다는 뜻이다(이미 들어간 것은 0).
-        # 방출은 slam.py 가 한다 — core 층에는 로거가 없다.
-        accepted = set(pcm_indices)
-        self.last_pcm_rows = [
-            (r.source_key, r.target_key,
-             self.last_clique_size[k] if k < len(self.last_clique_size) else -1,
-             int(k in accepted), int(k in accepted and not r.inserted))
-            for k, r in enumerate(self.nssm_queue)
-        ]
-
-        # Add verified loop closures to graph
-        for idx in pcm_indices:
-            ret = self.nssm_queue[idx]
-            if not ret.inserted:
-                # Add factor
-                self.add_icp_factor(
-                    ret.source_key,
-                    ret.target_key,
-                    ret.estimated_transform,
-                    self.inflate_loop_cov(ret.cov, ret.estimated_transform,
-                                          self.loop_along_sigma_scale),
-                    robust=True,
-                )
-
-                # Log constraint in keyframe
-                self.keyframes[ret.source_key].constraints.append(
-                    (ret.target_key, ret.estimated_transform)
-                )
-
-                ret.inserted = True
-                self.pcm_inserted_count += 1
-
-    def verify_pcm(self, queue: List[ICPResult], min_pcm_value: int) -> List[int]:
-        """Verify Pairwise Consistent Measurements (PCM).
-
-        Geometric verification for loop closures using consistency graph.
-
-        Args:
-            queue: List of loop closure candidates
-            min_pcm_value: Minimum number of consistent measurements
-
-        Returns:
-            List of indices in queue that form maximum clique
-        """
-        # I16 — 후보별 클리크 크기 기록을 초기화한다(로깅 전용).
-        self.last_clique_size = [-1] * len(queue)
-
-        if len(queue) < min_pcm_value:
-            return []
-
-        # Build consistency graph
-        G = defaultdict(list)
-        for (a, ret_il), (b, ret_jk) in combinations(zip(range(len(queue)), queue), 2):
-            # Same guard add_icp_factor already has: cov is None whenever the
-            # ICP path was configured to skip covariance sampling
-            # (nssm.cov_samples == 0). Without an uncertainty there is no
-            # Mahalanobis distance to compare, so claim no consistency for this
-            # pair rather than letting np.linalg.solve raise LinAlgError.
-            if ret_jk.cov is None:
-                continue
-
-            pi = ret_il.target_pose
-            pj = ret_jk.target_pose
-            pil = ret_il.estimated_transform
-            plk = ret_il.source_pose.between(ret_jk.source_pose)
-            pjk1 = ret_jk.estimated_transform
-            pjk2 = pj.between(pi.compose(pil).compose(plk))
-
-            # Squared Mahalanobis distance via solve (numerically stabler than
-            # forming the explicit inverse; identical on well-conditioned cov).
-            error = gtsam.Pose2.Logmap(pjk1.between(pjk2))
-            md = error.dot(np.linalg.solve(ret_jk.cov, error))
-
-            # PCM consistency gate. md is the SQUARED Mahalanobis distance, so it
-            # is compared against a chi2 quantile directly:
-            #   chi2.ppf(0.99, 3) = 11.34  (3 dof = Pose2 x,y,theta; 99% confidence)
-            # 0.99 is the community-standard operating point (Mangelson et al.,
-            # ICRA 2018; AEROS, Antonante et al. 2022 uses chi2_inv(0.99,3)=11.35).
-            # Known limitation (inherited from the canonical PCM implementation):
-            # only ret_jk.cov is used — the joint covariance of both measurements
-            # and the odometry path (plk) is omitted, making the gate marginally
-            # stricter than the nominal 0.99. Correcting this needs odometry-cov
-            # propagation (research-grade), deferred beyond P4.
-            if md < 11.34:
-                G[a].append(b)
-                G[b].append(a)
-
-        # Find maximal cliques
-        maximal_cliques = list(self.find_cliques(G))
-
-        # I16 — 각 후보가 속한 가장 큰 극대 클리크의 크기. 어느 클리크에도 없으면 0.
-        # min_pcm 이 개수를 줄이는지 부류를 거르는지 가르는 유일한 관측이다.
-        self.last_clique_size = [0] * len(queue)
-        for clq in maximal_cliques:
-            for idx in clq:
-                if idx < len(self.last_clique_size):
-                    self.last_clique_size[idx] = max(self.last_clique_size[idx], len(clq))
-
-        if not maximal_cliques:
-            return []
-
-        # Return largest clique if it meets minimum size
-        maximum_clique = sorted(maximal_cliques, key=len, reverse=True)[0]
-        if len(maximum_clique) < min_pcm_value:
-            return []
-
-        return maximum_clique
+        return True
 
     def find_cliques(self, G: defaultdict):
         """Find all maximal cliques in undirected graph.
