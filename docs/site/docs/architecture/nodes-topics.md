@@ -43,8 +43,8 @@ P4d에서 SLAM 출력 토픽의 `frame_id`는 전부 `world_ned`로 통일되었
 
 | 토픽 | 타입 | 발행 시점 | frame_id |
 |------|------|-----------|----------|
-| `/stonefish_slam/slam/pose` | `geometry_msgs/PoseWithCovarianceStamped` | keyframe마다 | `world_ned` |
-| `/stonefish_slam/slam/odom` | `nav_msgs/Odometry` | 매 frame | `world_ned` |
+| `/stonefish_slam/slam/pose` | `geometry_msgs/PoseWithCovarianceStamped` | 항법 표본마다(최신 키프레임 ⊕ 그 뒤 항법, `core/nav_rate_output.py`) | `world_ned` |
+| `/stonefish_slam/slam/odom` | `nav_msgs/Odometry` | 항법 표본마다(같은 자세) | `world_ned` |
 | `/stonefish_slam/slam/traj` | `sensor_msgs/PointCloud2` | 궤적 | `world_ned` |
 | `/stonefish_slam/slam/constraint` | `visualization_msgs/Marker` | loop closure | `world_ned` |
 | `/stonefish_slam/slam/cloud` | `sensor_msgs/PointCloud2` | - | `world_ned` |
