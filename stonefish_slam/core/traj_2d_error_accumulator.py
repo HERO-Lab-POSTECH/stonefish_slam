@@ -12,6 +12,37 @@ def stamp_to_sec(stamp) -> float:
     return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
 
+def yaw_from_quaternion(q) -> float:
+    """Heading (rad) of a geometry_msgs/Quaternion: rotation about z, ZYX order."""
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def first_pose_alignment(gt, slam):
+    """SE(2) transform that puts the first SLAM pose on the first ground-truth pose.
+
+    For a SLAM run whose odometry is offset from ground truth (e.g. /lig_nav
+    without the ground-truth anchor: world_ned axes, but the drift it had
+    accumulated by the first frame): evaluation, not estimation, removes that
+    offset. Ground truth is used here and only here.
+
+    Args:
+        gt (tuple): (x, y, yaw) of the first matched ground-truth pose
+        slam (tuple): (x, y, yaw) of the SLAM pose matched with it
+
+    Returns:
+        tuple: (cos, sin, tx, ty) for `apply_alignment`
+    """
+    dyaw = gt[2] - slam[2]
+    c, s = math.cos(dyaw), math.sin(dyaw)
+    return c, s, gt[0] - (c * slam[0] - s * slam[1]), gt[1] - (s * slam[0] + c * slam[1])
+
+
+def apply_alignment(alignment, x, y):
+    """Map a SLAM (x, y) through `first_pose_alignment`'s transform."""
+    c, s, tx, ty = alignment
+    return c * x - s * y + tx, s * x + c * y + ty
+
+
 class Traj2DErrorAccumulator(Node):
     """
     /stonefish_slam/slam/pose 와 /{vehicle}/odometry 를 각각 구독한 뒤,
@@ -32,6 +63,9 @@ class Traj2DErrorAccumulator(Node):
         self.declare_parameter("queue_size", 100)         # buffer size per stream
         self.declare_parameter("log_every_n", 1)
         self.declare_parameter("status_period", 1.0)      # seconds
+        # true: align the first matched SLAM pose onto ground truth (SE(2)) and score
+        # every later pose in that frame — for SLAM running in a local odometry frame.
+        self.declare_parameter("align_first_pose", False)
 
         vehicle_name = str(self.get_parameter("vehicle_name").value)
         slam_pose_topic = str(self.get_parameter("slam_pose_topic").value)
@@ -44,6 +78,8 @@ class Traj2DErrorAccumulator(Node):
         self.queue_size = int(self.get_parameter("queue_size").value)
         self.log_every_n = int(self.get_parameter("log_every_n").value)
         self.status_period = float(self.get_parameter("status_period").value)
+        self.align_first_pose = bool(self.get_parameter("align_first_pose").value)
+        self.alignment = None   # (cos, sin, tx, ty) once the first pair is matched
 
         if self.sync_slop <= 0.0:
             self.sync_slop = 0.01
@@ -60,7 +96,7 @@ class Traj2DErrorAccumulator(Node):
             depth=10,
         )
 
-        # Buffers: (t, x, y, frame_id)
+        # Buffers: (t, x, y, yaw, frame_id)
         self.slam_buf = deque(maxlen=self.queue_size)
         self.gt_buf = deque(maxlen=self.queue_size)
 
@@ -81,21 +117,24 @@ class Traj2DErrorAccumulator(Node):
 
         self.get_logger().info(
             f"Started. slam='{slam_pose_topic}', gt='{ground_truth_topic}', "
-            f"sync_slop={self.sync_slop:.3f}s, buf={self.queue_size}, log_every_n={self.log_every_n}"
+            f"sync_slop={self.sync_slop:.3f}s, buf={self.queue_size}, log_every_n={self.log_every_n}, "
+            f"align_first_pose={self.align_first_pose}"
         )
 
     def _slam_cb(self, msg: PoseWithCovarianceStamped) -> None:
         self.rx_slam += 1
         t = stamp_to_sec(msg.header.stamp)
         p = msg.pose.pose.position
-        self.slam_buf.append((t, float(p.x), float(p.y), msg.header.frame_id))
+        yaw = yaw_from_quaternion(msg.pose.pose.orientation)
+        self.slam_buf.append((t, float(p.x), float(p.y), yaw, msg.header.frame_id))
         self._try_match(from_stream="slam")
 
     def _gt_cb(self, msg: Odometry) -> None:
         self.rx_gt += 1
         t = stamp_to_sec(msg.header.stamp)
         p = msg.pose.pose.position
-        self.gt_buf.append((t, float(p.x), float(p.y), msg.header.frame_id))
+        yaw = yaw_from_quaternion(msg.pose.pose.orientation)
+        self.gt_buf.append((t, float(p.x), float(p.y), yaw, msg.header.frame_id))
         self._try_match(from_stream="gt")
 
     def _try_match(self, from_stream: str) -> None:
@@ -104,16 +143,16 @@ class Traj2DErrorAccumulator(Node):
 
         # 기준은 "방금 들어온 쪽의 최신 샘플"
         if from_stream == "slam":
-            t_ref, sx, sy, sframe = self.slam_buf[-1]
+            t_ref = self.slam_buf[-1][0]
             other = self.gt_buf
         else:
-            t_ref, gx, gy, gframe = self.gt_buf[-1]
+            t_ref = self.gt_buf[-1][0]
             other = self.slam_buf
 
         # other 버퍼에서 가장 가까운 stamp 찾기
         best_i = None
         best_dt = None
-        for i, (t, x, y, frame) in enumerate(other):
+        for i, (t, *_rest) in enumerate(other):
             dt = t - t_ref
             adt = abs(dt)
             if best_dt is None or adt < best_dt:
@@ -129,16 +168,25 @@ class Traj2DErrorAccumulator(Node):
 
         # 매칭 성립: ref 최신 샘플 + other의 best_i 샘플
         if from_stream == "slam":
-            t_ref, sx, sy, sframe = self.slam_buf.pop()  # 최신 slam 사용 후 제거
+            t_ref, sx, sy, syaw, sframe = self.slam_buf.pop()  # 최신 slam 사용 후 제거
             # other(gt)에서 best_i까지 popleft해서 best를 얻음
             for _ in range(best_i):
                 other.popleft()
-            t_o, gx, gy, gframe = other.popleft()
+            t_o, gx, gy, gyaw, gframe = other.popleft()
         else:
-            t_ref, gx, gy, gframe = self.gt_buf.pop()
+            t_ref, gx, gy, gyaw, gframe = self.gt_buf.pop()
             for _ in range(best_i):
                 other.popleft()
-            t_o, sx, sy, sframe = other.popleft()
+            t_o, sx, sy, syaw, sframe = other.popleft()
+
+        if self.align_first_pose:
+            if self.alignment is None:
+                self.alignment = first_pose_alignment((gx, gy, gyaw), (sx, sy, syaw))
+                c, s, tx, ty = self.alignment
+                self.get_logger().info(
+                    f"Aligned the first SLAM pose onto ground truth: "
+                    f"dyaw={math.degrees(math.atan2(s, c)):+.2f} deg, t=({tx:+.3f}, {ty:+.3f}) m")
+            sx, sy = apply_alignment(self.alignment, sx, sy)
 
         if not self.warned_frame_mismatch and sframe and gframe and sframe != gframe:
             self.get_logger().warn(

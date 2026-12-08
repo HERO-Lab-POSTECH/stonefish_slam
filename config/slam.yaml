@@ -20,6 +20,20 @@
     sonar_topic: ''            # '' = /{vehicle_name}/fls/image      (real bag: the bag's FLS topic)
     odom_topic: ''             # '' = /{vehicle_name}/odometry       (real bag: the nav solution topic)
     sonar_compressed: false    # true = subscribe sensor_msgs/CompressedImage instead of Image
+    odom_type: 'odometry'      # 'odometry' = nav_msgs/Odometry | 'lignav' = nav_interfaces/LIGnav
+                               # (v2.7 scenario /lig_nav: dead reckoning, world_ned axes + accumulated drift)
+    lignav_gt_anchor_topic: '' # PRIVILEGED, opt-in. '' = off: /lig_nav is used as it is, no ground truth used.
+                               # A ground-truth Odometry topic pins it to world_ned (interpolated at the LIGnav stamp),
+                               # which erases the drift it had accumulated by the first frame (5-7 m on the v2.7 bags)
+                               # — evaluation / multi-institution integration only, never tank or sea runs.
+    # sync_max_delay / sync_queue_size MEAN DIFFERENT THINGS by odom_type (odometry: synchronizer, lignav: interpolation).
+    sync_max_delay: 0.5        # s, sonar + odom ApproximateTimeSynchronizer slop = worst pair offset.
+                               # odom_type lignav (pose interpolated at the sonar stamp instead): the widest spacing of the two
+                               # /lig_nav samples around a frame; wider -> the nearer sample is held if within this, else dropped.
+    sync_queue_size: 20        # messages kept per stream; must cover (stream lead x odom rate) for exact pairs.
+                               # lignav: sonar frames held while /lig_nav is behind. Odom history depth too.
+                               # [INSTR] sync logs the real pair offsets. v2.7 profile: 1000
+    altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude
 
     # ==================== Module switches ====================
     # slam.launch.py mode:=localization / mode:=mapping overrides these presets; see the launch docstring.
@@ -44,11 +58,18 @@
       # 경사거리 → 수평거리 투영. ICP 점군과 FFT 직교영상이 같은 규약을 쓴다.
       #   legacy       기존 동작 — 점군은 r 그대로, FFT 는 r·cos(tilt). 병진이 압축된다.
       #   inv_cos_tilt r / cos(tilt). 틸트 근처에서만 맞는 상수 근사.
-      #   altitude     sqrt(r² − h²), h = /{vehicle}/altitude. 평평한 바닥에서 정확.
+      #   altitude     sqrt(r² − h²), h = altitude_topic(기본 /{vehicle}/altitude). 평평한 바닥에서 정확.
+      #                + 빔 방위를 기울어진 센서 프레임 기준으로 되돌린다. 김민종 slant_correction: floor
+      #                (바닥 평면 역투영)와 수치로 같다 — test_floor_projection_equivalence.py.
       # 정본 설명은 core/feature_extraction.py:_project_range.
       # tilt30 프로그램 확정값 — legacy 대비 bag 재생 2D mean err 19.888 → 2.741 m.
       # 개선을 만든 두 파라미터 중 하나다(다른 하나는 icp.yaml 의 trim ratio).
       projection: altitude
+      # Effective maximum range (m, float). 0.0 = off: the full recorded range, nothing cropped.
+      # Inside (range_min, range_max) the far rows of every polar image are cropped and num_bins /
+      # range_max shrink to match, so features, FFT and both maps see a shorter sonar.
+      # Not combinable with semantic.enable (detections are in uncropped pixels).
+      effective_range_max: 0.0
 
     # ==================== Feature extraction (CFAR, internal to slam_node) ====================
     CFAR:
@@ -74,6 +95,8 @@
     keyframe_translation: 1.0     # m
     keyframe_rotation: 0.174533   # rad (10°)
     keyframe_max_angular_vel: 0.0 # rad/s. 선회 중 흐린 프레임을 키프레임에서 뺀다. 0 = 끔.
+                                  # odom_type lignav 에서는 켜도 아무 일도 하지 않는다 — LIGnav 에 각속도가 없어
+                                  # twist.angular 가 늘 0 이다(slam.py _lignav_to_world_odom).
                                   # 이 조건은 2026-09-02 까지 죽어 있었다 — slam.py 가
                                   # is_keyframe() 를 부른 뒤에야 frame.twist 를 채워서
                                   # 항상 None 이었다. 대입 순서를 고쳐 되살렸고, 옛 하드코딩
@@ -178,6 +201,11 @@
       # 이 값과 무관하게 꺼진다(라벨 큐를 비우는 곳이 3D map tick 뿐이다).
       label_3d: true
 
+    # ==================== Map pose source (2D + 3D) ====================
+    mapping:
+      pose_source: 'slam'       # 'slam' = factor-graph estimate | 'odom' = raw dead reckoning.
+                                # 'odom' changes the maps only: localization, pose and trajectory stay SLAM.
+
     # ==================== 2D mapping (occupancy grid) ====================
     mapping_2d:
       map_2d_resolution: 0.2    # m/pixel. 0.2 keeps the grid message ~1 MB; 0.1 would be 4x (this key was
@@ -185,6 +213,7 @@
       map_size: [4000, 4000]    # [width, height] pixels
       map_update_interval: 1    # update every N keyframes
       intensity_threshold: 10   # min intensity (0-255) for a pixel to count
+      fusion_mode: 'ema'        # 'ema' = moving average (alpha 0.3) | 'max' = max-hold (keeps sparse strong targets)
 
     # ==================== 3D mapping (OctoMap; method_*.yaml adds the per-method values) ====================
     mapping_3d:

@@ -1,0 +1,53 @@
+# v2.7 integration-scenario profile (kaist_v2.7 + lig_v2.7 bags). Stack it ON TOP of
+# real_bag_overrides.yaml, which already carries this bag family's FLS topic, compressed
+# decode, the /lig_nav topic name and the real-data tuning:
+#   override_config:=<share>/config/real_bag_overrides.yaml,<share>/config/v2_7_scenario_overrides.yaml
+# scripts/run_v2_7_scenario.sh does exactly that.
+#
+# 김민종 colcon_ws2 (08-26~27 작업, 2026-12-07 수령) hard-coded this data source in
+# slam.py; here it is parameters. Algorithm values are main's (slam.yaml + real_bag),
+# not his config — CHANGELOG lists the keys where his run differed.
+/**:
+  ros__parameters:
+    # /lig_nav in these bags is nav_interfaces/LIGnav (dead reckoning), not Odometry as in
+    # the girona500 bag real_bag_overrides.yaml was tuned on. Its axes are world_ned's but
+    # its position carries the drift accumulated before the first frame (6.93 m ATE rmse to
+    # ground truth over 520 s from bag time 59200, 0.53 m once the first pose is aligned).
+    # It is used as it is: no ground truth in the estimation path, as on tank and sea runs.
+    # Evaluation aligns the first pose (run_v2_7_scenario.sh: traj_2d_error_accumulator
+    # align_first_pose). The privileged ground-truth anchor of 김민종's run — which erases that
+    # drift with ground truth — stays available for evaluation/integration only:
+    # lignav_gt_anchor_topic: '/vehicle_synced/dynamics/odometry'.
+    odom_type: 'lignav'
+    altitude_topic: '/vehicle_synced/navigator/altitude'      # input of sonar.projection: altitude
+    # kaist and lig are played by two `ros2 bag play` processes, so one stream can lead the
+    # other by seconds (the 63 GB kaist bag seeks slowly; the bags' starts differ by 0.3 s).
+    # /lig_nav is 100 Hz, FLS ~9 Hz, so every sonar frame gets the /lig_nav pose interpolated
+    # at its own stamp (core/lignav.py SonarNavPairer: translation linear, rotation slerp).
+    # The ApproximateTimeSynchronizer it replaced paired with the first message inside its
+    # slop — at the slop edge when the sonar came first, so the dead reckoning of every
+    # keyframe was 40-50 ms old (real replay, 120 s: abs_mean 0.0405 s).
+    # sync_max_delay (left at its default 0.5 s) is the widest spacing of the two /lig_nav
+    # samples around a frame. The nominal spacing is 0.01 s, but the replayed stream is lossy:
+    # in the 120 s replays 1 % of the gaps were > 0.05 s (up to 0.21 s), which a 0.05 s limit
+    # would turn into dropped frames. Linear interpolation across a gap g errs by at most
+    # a*g^2/8 for an acceleration a: at 0.5 s and an (assumed) 0.5 m/s^2 that is 1.6 cm, far
+    # below the 0.6 m/s * 0.05 s = 3 cm of the stale pair it replaces; longer dropouts drop the
+    # frame instead of inventing a path. sync_queue_size is the most sonar frames held while
+    # /lig_nav is behind, and the odometry history depth: a keyframe blocks the executor for
+    # a while and 20 messages of 100 Hz are only 0.2 s. The two bags are played by two
+    # `ros2 bag play` processes, so either stream can lead by seconds (the 63 GB kaist bag
+    # seeks slowly; the bags' starts differ by 0.3 s); 1000 messages = 10 s of /lig_nav.
+    sync_queue_size: 1000
+    # The v2.7 FLS looks 10 deg below the horizon, not slam.yaml's 30 (tilt30 programme). Three
+    # sources: (1) 김민종's v2.7 stonefish_description/data/robots/bluerov2/bluerov2.scn:276, FLS
+    # rpy 1.39626 rad = 10 deg down; (2) his v2.7 slam.py:118 default sonar.sonar_tilt_deg = 10.0;
+    # (3) the data: over 463 fls2 frames the first return of the centre beam / altitude is 2.69
+    # (25-75 %: 2.47-2.92), a steep-edge depression of 21.8 deg, which for a 20 deg vertical fov
+    # means a tilt of about 12 deg (30 deg would need 1.56). Evidence: tracks/eval-loc.md §14,
+    # eval-loc/ana/ana_fls_onset_v27.txt. The data guide's appendix says 1.0472 (60 deg), which
+    # contradicts all three. Affects the bearing projection and the FFT rotation tilt correction
+    # (off); the range projection does not use it.
+    sonar.sonar_tilt_deg: 10.0
+    # His run script passed nssm_enable:=false; main's launch has no such argument.
+    nssm.enable: false

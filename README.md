@@ -218,6 +218,12 @@ Located in `config/`:
 the simulator's FLS mounting (`bluerov2.scn`, where the `rpy` roll is measured from nadir:
 tilt = 90° − roll); `test_sonar_tilt_matches_sim_scenario.py` checks both repos.
 
+**`sync_max_delay` / `sync_queue_size` depend on `odom_type`.** With `odom_type: odometry` (default) they are the
+`ApproximateTimeSynchronizer` slop and per-stream queue; with `lignav` the sonar frame gets the LIGnav pose
+interpolated at its stamp, and they are the widest spacing of the two samples around a frame and the most sonar
+frames held while LIGnav is behind. The odometry subscription is `KEEP_ALL` in both (see `config/slam.yaml`,
+`CHANGELOG.md`).
+
 ### Update Methods
 
 - **log_odds**: Standard log-odds update (config: `config/mapping/method_log_odds.yaml`)
