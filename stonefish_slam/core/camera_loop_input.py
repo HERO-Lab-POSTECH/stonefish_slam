@@ -24,9 +24,12 @@ pool as before. Poses come from the node's own navigation pairing (``SonarNavPai
 dead-reckoning samples the keyframes are paired with, 30 s of history). At each keyframe the image
 nearest the keyframe stamp that the history covers is decoded and handed to
 ``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the
-image instant (the IMU's) and D = the keyframe's navigation pose to the one at the image instant. An
-image more than one image period (median of the buffered stamps' spacing) from the keyframe is stale
-— a gap in the stream — and is not used. (A dead-reckoning subscription of this input's own, in the
+image instant (the IMU's), D = the keyframe's navigation pose to the one at the image instant, and D's
+covariance: the navigation increment's random walk over |image - keyframe| (``odom_noise_density``, the
+model of the graph's navigation factor). However far the image lies from the keyframe it is used, with that
+wider covariance — the earlier rule that dropped an image more than one image period away was a hand
+threshold, and at server load ~40 it dropped a third of the keyframes (tracks/camera-loop.md §12.4, §13).
+(A dead-reckoning subscription of this input's own, in the
 default callback group with the keyframe processing, lagged behind it: live replay 12-08, 95 of 110
 and then 28 of 73 keyframes without a pose.) When no image arrives nothing is added. Runtime inputs
 only — no ground truth.
@@ -48,6 +51,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, level_from_body,
                                                            load_null_prior)
 from stonefish_slam.core.camera_vo_input import _decode, _stamp_s
+from stonefish_slam.core.scan_match_covariance import random_walk_covariance
 from stonefish_slam.core.visual_odometry import CameraRig
 
 
@@ -59,12 +63,6 @@ def nearest_covered(images, t: float, pose_at):
         if T is not None:
             return t_img, msg, T
     return None
-
-
-def image_period(stamps) -> float:
-    """Median spacing of the buffered image stamps, s (nan with fewer than two)."""
-    s = np.sort(np.asarray(stamps, float))
-    return float(np.median(np.diff(s))) if len(s) >= 2 else float('nan')
 
 
 def default_config(name: str) -> str:
@@ -132,9 +130,11 @@ class CameraLoopInput:
             if prior is None:
                 log.error(f"loop camera: null prior not used — {why}; candidates wait for the run's own null pool")
             rec.use_null_prior(prior)
-        return cls(node, qos, pose3_at, rec, path)
+        # D's covariance: the navigation increment model of the graph's navigation factor (declared by the node)
+        return cls(node, qos, pose3_at, rec, path, nav_density=g('odom_noise_density'))
 
-    def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = ''):
+    def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = '',
+                 nav_density=None):
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         self.log = node.get_logger()
         self.xyz = np.asarray(g('loop.camera.camera_xyz'), np.float64)
@@ -145,8 +145,9 @@ class CameraLoopInput:
         self._t_done = None             # stamp of the last keyframe processed
         self._t_first = None            # first image stamp received (with `received`: images missing in the stream)
         self.pose3_at = pose3_at
+        self.nav_density = np.zeros(3) if nav_density is None else np.asarray(nav_density, np.float64)
         # received: images that reached the callback; lost: images the middleware reports lost in transport
-        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, stale=0, no_floor=0, error=0, received=0, lost=0)
+        self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, no_floor=0, error=0, received=0, lost=0)
         group = MutuallyExclusiveCallbackGroup()   # not the default group: the keyframe processing is there
         node.create_subscription(CameraInfo, g('loop.camera.camera_info_topic'), self._on_info, qos,
                                  callback_group=group)
@@ -213,7 +214,7 @@ class CameraLoopInput:
         self.log.info(f"[CAMIN] key={key} ahead_s={(images[-1][0] - t_kf) if images else float('nan'):.2f} "
                       f"buffered={len(images)} received={self.count['received']} lost={self.count['lost']} "
                       f"span_s={(images[-1][0] - t_first) if images and t_first is not None else float('nan'):.2f}")
-        if len(images) < 2 or self.recognition.ground is None:
+        if not images or self.recognition.ground is None:
             self.count['no_image'] += 1
             return False
         pick = nearest_covered(images, t_kf, self._pose)
@@ -222,13 +223,11 @@ class CameraLoopInput:
             return False
         t_img, msg, T_img = pick
         self.recognition.last_dt_img = t_img - t_kf
-        if abs(t_img - t_kf) > image_period([t for t, _ in images]):
-            self.count['stale'] += 1
-            return False
         img = _decode(msg)
         gray = img[..., 0] if img.shape[2] == 1 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         D = dr_pose.between(gtsam.Pose2(float(T_img[0, 3]), float(T_img[1, 3]),
                                         float(np.arctan2(T_img[1, 0], T_img[0, 0]))))
-        ok = self.recognition.add(key, gray, altitude, level_from_body(T_img[:3, :3]), D)
+        ok = self.recognition.add(key, gray, altitude, level_from_body(T_img[:3, :3]), D,
+                                  random_walk_covariance(self.nav_density, abs(t_img - t_kf)))
         self.count['added' if ok else 'no_floor'] += 1
         return ok

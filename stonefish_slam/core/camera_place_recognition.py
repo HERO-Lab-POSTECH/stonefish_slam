@@ -60,7 +60,11 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
    it (tracks/camera-loop.md §10.4: 10 of 82 gate-passing calibration revisits > 1 m off).
 
 Images are taken at the image instant; D (the body at the image instant in the body at the keyframe
-instant, from dead reckoning) carries a registration and the footprint to the keyframe.
+instant, from dead reckoning) carries a registration and the footprint to the keyframe, and its error
+joins the covariance (``d_covariance``): the navigation increment's random walk over the image-to-keyframe
+interval, the model the graph's navigation factor uses (core/scan_match_covariance.random_walk_covariance,
+``odom_noise_density``). So an image far from its keyframe is used with a wider covariance rather than
+dropped by a threshold (tracks/camera-loop.md §13).
 """
 
 from __future__ import annotations
@@ -528,8 +532,10 @@ class CameraPlaceRecognition:
         self.nadir = np.asarray(T_bc, np.float64)[:2, 3].copy()
 
     # ------------------------------------------------------------------ keyframes
-    def add(self, key: int, gray: np.ndarray, altitude, R_lb: np.ndarray, D: gtsam.Pose2) -> bool:
-        """Store keyframe ``key``: word vector, floor points, footprint sector, D. False if no floor."""
+    def add(self, key: int, gray: np.ndarray, altitude, R_lb: np.ndarray, D: gtsam.Pose2, D_cov=None) -> bool:
+        """Store keyframe ``key``: word vector, floor points, footprint sector, D and its covariance (the
+        navigation increment's over the image-to-keyframe interval, D's right perturbation; None = 0).
+        False if no floor."""
         if self.ground is None:
             return False
         f = self.ground.features(gray, altitude, R_lb)
@@ -543,7 +549,7 @@ class CameraPlaceRecognition:
         sector = (float(np.percentile(r, 5)), float(np.percentile(r, 95)),
                   float(np.percentile(b, 5)), float(np.percentile(b, 95)))
         self.entries[key] = dict(vec=self.vocabulary.vector(image_descriptors(gray, self.orb)), floor=f,
-                                 sector=sector, D=D)
+                                 sector=sector, D=D, D_cov=np.zeros((3, 3)) if D_cov is None else np.asarray(D_cov))
         return True
 
     def sector(self, key: int):
@@ -585,12 +591,25 @@ class CameraPlaceRecognition:
         return zk, 0.5 * (U + U.T), 0.5 * (F + F.T), n, fit['scale']
 
     def measure(self, i: int, j: int):
-        """Keyframe i in keyframe j's frame: (gtsam.Pose2 z, 3x3 covariance, inlier count) or None."""
+        """Keyframe i in keyframe j's frame: (gtsam.Pose2 z, 3x3 covariance, inlier count) or None. The
+        covariance adds to the registration's two terms the error of the two D's that carry it to the keyframes
+        (``d_covariance``)."""
         m = self.measure_parts(i, j)
         if m is None:
             return None
         zk, U, F, n, _ = m
-        return zk, self.cov_scale * self.ground_sigma ** 2 * U + 0.5 * self.scale_sigma ** 2 * F, n
+        return (zk, self.cov_scale * self.ground_sigma ** 2 * U + 0.5 * self.scale_sigma ** 2 * F
+                + self.d_covariance(i, j, zk), n)
+
+    def d_covariance(self, i: int, j: int, zk: gtsam.Pose2) -> np.ndarray:
+        """The two D's errors in z_k = D_j z D_i^-1, right perturbation: D_j <- D_j Exp(d) gives
+        z_k Exp(Ad(z_k^-1 D_j) d), D_i <- D_i Exp(d) gives z_k Exp(-Ad(D_i) d) — so
+        Ad(z_k^-1 D_j) Sigma_Dj Ad(.)^T + Ad(D_i) Sigma_Di Ad(D_i)^T (tracks/camera-loop.md §13.1)."""
+        ei, ej = self.entries[i], self.entries[j]
+        Aj = zk.inverse().compose(ej['D']).AdjointMap()
+        Ai = ei['D'].AdjointMap()
+        Q = Aj @ ej.get('D_cov', np.zeros((3, 3))) @ Aj.T + Ai @ ei.get('D_cov', np.zeros((3, 3))) @ Ai.T
+        return 0.5 * (Q + Q.T)
 
     def precise(self, cov: np.ndarray) -> bool:
         """Whether a measurement with this covariance meets the loop tolerance at the module's confidence."""

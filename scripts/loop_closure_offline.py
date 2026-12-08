@@ -57,6 +57,7 @@ from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, em_sigma,
                                                            fit_camera_covariance, ground_residuals, load_null_prior)
 from stonefish_slam.core.loop_closure import LoopClosure, between_cov, fit_cov_scale
+from stonefish_slam.core.scan_match_covariance import random_walk_covariance
 from stonefish_slam.core.visual_odometry import CameraRig
 from stonefish_slam.utils.conversions import X
 
@@ -271,10 +272,15 @@ def camera_source(a, kfs, nav, sig):
     """The camera loop source with every keyframe's entry (the node adds each at its keyframe; an
     entry is only read once its keyframe is the newest or older). With --camera-calibrate the floor-point
     noise is fitted here first (EM); it gates the run when --camera-ground-sigma is 0, otherwise that
-    value does (one pooled over recordings), and the covariance scale is 1 (fitted afterwards)."""
+    value does (one pooled over recordings), and the covariance scale is 1 (fitted afterwards). Each entry's
+    D carries the navigation increment's covariance over |image - keyframe| (the node's odom_noise_density,
+    read from the package's config/slam.yaml)."""
     C = pickle.load(open(a.camera, 'rb'))
     path = a.camera_vocabulary or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config',
                                                'camera_vocabulary.npz')
+    import yaml
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'slam.yaml')) as fh:
+        density = yaml.safe_load(fh)['/**']['ros__parameters']['odom_noise_density']
     cam = CameraPlaceRecognition(Vocabulary.load(path), a.camera_ground_sigma,
                                  1.0 if a.camera_calibrate else a.camera_cov_scale,
                                  confidence=a.confidence, top_k=a.camera_top_k,
@@ -292,7 +298,8 @@ def camera_source(a, kfs, nav, sig):
     for k in sorted(kfs):
         n = by_t.get(round(kfs[k][2], 3))
         if n is not None:
-            cam.add(k, C['gray'][n], C['altitude'][n], np.asarray(C['R_lb'][n]), gtsam.Pose2(*C['D'][n]))
+            cam.add(k, C['gray'][n], C['altitude'][n], np.asarray(C['R_lb'][n]), gtsam.Pose2(*C['D'][n]),
+                    random_walk_covariance(density, abs(C['t_img'][n] - C['t'][n])))
     print('camera entries', len(cam.entries), 'of', len(kfs), 'keyframes', 'null prior', len(cam.null_prior), flush=True)
     cal = None
     if a.camera_calibrate:

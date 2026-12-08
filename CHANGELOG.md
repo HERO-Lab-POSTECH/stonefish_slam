@@ -251,6 +251,19 @@ All notable changes to this project will be documented in this file.
       카메라 루프 ≥ 1 — 통과. **모든 판 영상 붙음 ≥ 80 % 는 실패**: 87 · 59 · 62 · 67 · 66 · 60 %(높은 부하 다섯 판, 재생 중
       부하 중앙 36–44). 「항법 자세 없음」 은 판마다 0–3(전 31 · 74)으로 풀렸고, 남은 몫은 전송 손실 — 빠진 영상 ≈
       `message_lost` 누계(판마다 열 장 안), 도착 2.7–3.6 Hz 에서 「한 영상 주기」 오래됨 규칙에 걸림. 다음 설계는 lead 결정.
+  - **오래됨 규칙을 D 의 추측항법 오차로 (12-09, `feat/camera-loop-cov`, lead 승인)**. 「한 영상 주기보다 먼 영상은 버림」
+    (검토 6)은 손 문턱이었고 높은 부하에서 키프레임의 1/3 을 버렸다. 영상 시각 ↔ 키프레임 시각의 움직임을 옮기는 D 의
+    오차를 그래프의 항법 증분 모형 그대로(`random_walk_covariance(odom_noise_density, |Δt|)`, 새 상수 없음) 엔트리마다
+    두고, 측정 공분산에 Q_D = Ad(z_k⁻¹ D_j) Σ_Dj Ad(·)ᵀ + Ad(D_i) Σ_Di Ad(D_i)ᵀ 를 더한다(`d_covariance`; z_k = D_j z D_i⁻¹ 의
+    오른쪽 섭동). 노드는 고른 영상의 Δt 로, 오프라인은 카메라 입력 피클의 `t_img − t` 와 패키지 slam.yaml 의
+    `odom_noise_density` 로. `image_period` · `count['stale']` 삭제; 상한은 영상 버퍼 30 s 하나. 알려진 한계(ponytail):
+    항법이 함께 내는 공분산(DVL 끊김에 커짐)은 카메라 입력에 닿지 않아 밀도 모형만 씀. 공분산 설계(bb9caa8)는 그대로.
+    근거 krit tracks/camera-loop.md §13.
+    - 시험: `test_a_far_image_is_used_with_its_dead_reckoning_covariance_and_old_images_are_pruned`(옛 오래됨 시험을 바꿈),
+      `test_the_d_term_is_the_two_increments_carried_to_the_keyframe_measurement`(유한차분과 맞음 · |Δt| 와 함께 커짐),
+      `test_the_measured_covariance_holds_when_the_images_are_far_from_their_keyframes`(영상이 키프레임에서 1 s 까지,
+      D 잡음을 제 모형에서 뽑은 몬테카를로 — 백색화 고윳값 [0.8, 1.25]); 셋 모두 f40d401 에서 실패. 전체 pytest 525 통과 ·
+      4 건너뜀.
   - **독립 검토(12-09, 고정 630f7eb, 병합을 막는 결함 없음) 반영 — 귀무 사전 풀의 조건 대조 · 퇴화 맞춤 거절 · 좌표틀을
     가리는 공분산 시험 · k 정의 · 'none'**. 기본 설정 동작은 그대로(눈금 덤프 셋 오프라인 결정 여섯 판이 얼린 판과 한 줄도
     다르지 않음). 근거 krit tracks/camera-loop.md §12.3.

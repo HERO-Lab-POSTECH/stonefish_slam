@@ -372,7 +372,8 @@ class _FakeNode:
     """declare_parameter / get_parameter / create_subscription / get_logger, as the SLAM node."""
 
     def __init__(self, overrides):
-        self.params = {'loop.confidence': 0.99}
+        # declared by the SLAM node before the camera input (odom_noise_density: D's covariance)
+        self.params = {'loop.confidence': 0.99, 'odom_noise_density': [1.12e-3, 1.0e-3, 6.17e-3]}
         self.overrides = overrides
         self.subs, self.lines = [], []
 
@@ -431,22 +432,26 @@ def test_empty_topic_or_unreadable_vocabulary_leave_the_sonar_alone(load_module,
     assert inp is not None and len(node.subs) == 2 and inp.recognition.alpha == pytest.approx(0.002)
 
 
-def test_stale_or_pruned_images_are_not_used(load_module, tmp_path):
-    """Review #6: an image farther from the keyframe than one image period (a gap in the stream) is
-    stale; images older than the buffer are pruned at the keyframe too, not only on arrival."""
+def test_a_far_image_is_used_with_its_dead_reckoning_covariance_and_old_images_are_pruned(load_module, tmp_path):
+    """tracks/camera-loop.md §13: the rule that dropped an image more than one image period from its keyframe
+    (review #6) was a hand threshold; the image is used and D carries the navigation increment's covariance over
+    |image - keyframe| (odom_noise_density, the graph's navigation factor model). Images older than the last
+    keyframe processed are pruned at the next keyframe."""
     m = _input_module(load_module)
-    good = tmp_path / 'voc.npz'
-    rng = np.random.default_rng(1)
-    voc = __import__('stonefish_slam.core.camera_place_recognition', fromlist=['x']).train_vocabulary(
-        [rng.integers(0, 256, (40, 32), dtype=np.uint8) for _ in range(5)], k=32, iters=2)
-    voc.save(str(good))
-    inp = m.CameraLoopInput.create(_FakeNode({'loop.camera.vocabulary': str(good)}), None,
-                                   lambda ns: gtsam.Pose3())
+    from sensor_msgs.msg import Image
+    node = _FakeNode({'loop.camera.vocabulary': _voc_file(tmp_path)})
+    inp = m.CameraLoopInput.create(node, None, lambda ns: gtsam.Pose3())
     inp.recognition.set_camera(K, np.eye(4))
-    inp.images.extend((10.0 + 0.1 * k, 'msg') for k in range(10))      # 10.0 .. 10.9, period 0.1 s
-    assert m.image_period([t for t, _ in inp.images]) == pytest.approx(0.1)
-    assert inp.keyframe(1, 11.5, 4.0, gtsam.Pose2()) is False and inp.count['stale'] == 1
+    calls = []
+    inp.recognition.add = lambda *a: calls.append(a) or True
+    blank = bytes(3 * WIDTH * HEIGHT)
+    for k in range(10):                     # 10.0 .. 10.9 s
+        inp._on_image(_stamp(Image(height=HEIGHT, width=WIDTH, encoding='bgr8', step=3 * WIDTH, data=blank),
+                             round(10.0 + 0.1 * k, 3)))
+    assert inp.keyframe(1, 11.5, 4.0, gtsam.Pose2()) is True and 'stale' not in inp.count
     assert inp.recognition.last_dt_img == pytest.approx(-0.6)
+    q = np.asarray(node.params['odom_noise_density'])
+    assert np.allclose(calls[0][-1], np.diag(q ** 2 * 0.6))
     assert inp.keyframe(2, 20.0, 4.0, gtsam.Pose2()) is False and inp.count['no_image'] == 1
     assert len(inp.images) == 0 and inp.count['error'] == 0
 
@@ -485,13 +490,13 @@ def test_a_keyframe_processed_late_still_gets_its_image(load_module, tmp_path):
 
     arrive(0, 51)             # to 15.0 s: the keyframe at 10.5 s is processed 4.5 s behind the stream
     inp.keyframe(1, 10.5, 4.0, gtsam.Pose2())
-    assert (inp.count['no_pose'], inp.count['stale'], inp.count['error']) == (0, 0, 0)
+    assert (inp.count['no_pose'], inp.count['error']) == (0, 0)   # (no staleness rule since §13)
     assert inp.recognition.last_dt_img == pytest.approx(0.0, abs=1e-6)
     assert any(line.startswith('[CAMIN] key=1 ahead_s=4.50 ') for _, line in node.lines)
     nav_end[0] = 16.0         # navigation drained further; a 3 s buffer would hold only 15.0 .. 18.0 s now
     arrive(51, 81)            # to 18.0 s
     inp.keyframe(2, 12.5, 4.0, gtsam.Pose2())
-    assert (inp.count['no_pose'], inp.count['stale'], inp.count['error']) == (0, 0, 0)
+    assert (inp.count['no_pose'], inp.count['error']) == (0, 0)   # (no staleness rule since §13)
     assert inp.count['added'] + inp.count['no_floor'] == 2      # both keyframes used their own image
     assert min(t for t, _ in inp.images) >= 10.5                # pruned back to the last keyframe processed
 
@@ -668,3 +673,66 @@ def test_the_node_null_prior_is_off_refused_or_unreadable_with_the_reason(load_m
         errors = [line for kind, line in node.lines if kind == 'error']
         assert len(inp.recognition.null_prior) == used, path
         assert (not errors) if says is None else (len(errors) == 1 and says in errors[0]), errors
+
+
+def test_the_d_term_is_the_two_increments_carried_to_the_keyframe_measurement(cpr):
+    """tracks/camera-loop.md §13.1: z_k = D_j z D_i^-1; the two D's errors (right perturbation) give
+    Ad(z_k^-1 D_j) S_j Ad(.)^T + Ad(D_i) S_i Ad(D_i)^T — against finite differences of z_k, and growing with the
+    image-to-keyframe interval under the random-walk model."""
+    from stonefish_slam.core.scan_match_covariance import random_walk_covariance
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), 0.5, 1.0)
+    q = [1.12e-3, 1.0e-3, 6.17e-3]
+    Di, Dj, z = gtsam.Pose2(0.3, -0.1, 0.05), gtsam.Pose2(-0.2, 0.15, -0.08), gtsam.Pose2(4.0, -2.5, 0.4)
+    zk = Dj.compose(z).compose(Di.inverse())
+
+    def jac(which):
+        J = np.zeros((3, 3))
+        for a in range(3):
+            d = np.zeros(3)
+            d[a] = 1e-6
+            Dip = Di.compose(gtsam.Pose2.Expmap(d)) if which == 'i' else Di
+            Djp = Dj.compose(gtsam.Pose2.Expmap(d)) if which == 'j' else Dj
+            J[:, a] = gtsam.Pose2.Logmap(zk.between(Djp.compose(z).compose(Dip.inverse()))) / 1e-6
+        return J
+    traces = []
+    for dt_i, dt_j in ((0.05, 0.05), (0.6, 0.3), (1.5, 1.0)):
+        Si, Sj = random_walk_covariance(q, dt_i), random_walk_covariance(q, dt_j)
+        rec.entries = {0: dict(D=Dj, D_cov=Sj), 1: dict(D=Di, D_cov=Si)}
+        Q = rec.d_covariance(1, 0, zk)
+        Ji, Jj = jac('i'), jac('j')
+        assert np.allclose(Q, Ji @ Si @ Ji.T + Jj @ Sj @ Jj.T, rtol=1e-4, atol=1e-12)
+        traces.append(np.trace(Q))
+    assert traces[0] < traces[1] < traces[2]
+
+
+def test_the_measured_covariance_holds_when_the_images_are_far_from_their_keyframes(cpr):
+    """Images up to 1 s from their keyframes, D's dead-reckoning noise drawn from its own model (random walk over
+    |dt|, odom_noise_density) on top of the far-nadir registration of the review test: measure()'s covariance
+    with the D term whitens the spread of z_k about the true keyframe pose — every eigenvalue in [0.8, 1.25]."""
+    from stonefish_slam.core.scan_match_covariance import random_walk_covariance
+    rng = np.random.default_rng(23)
+    c, n, sigma = _FAR['c'], _FAR['n'], 0.05
+    q = np.array([1.12e-3, 1.0e-3, 6.17e-3])
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), ground_sigma=sigma,
+                                     cov_scale=1.0 / n, scale_sigma=0.0)
+    rec.nadir = c
+    A = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
+    des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+    th0, tau0 = 0.4, np.array([4.0, -2.5])
+    B0 = c + (A - c) @ cpr._rot(th0).T + tau0
+    z_true = gtsam.Pose2(*cpr.similarity_pose(1.0, th0, tau0, c))
+    err, covs = [], []
+    for _ in range(_FAR['draws']):
+        dti, dtj = rng.uniform(-1.0, 1.0, 2)
+        Di_t = gtsam.Pose2(0.4 * dti, 0.0, 0.05 * dti)      # the body moving 0.4 m/s, turning 0.05 rad/s
+        Dj_t = gtsam.Pose2(0.4 * dtj, 0.0, 0.05 * dtj)
+        Si, Sj = random_walk_covariance(q, abs(dti)), random_walk_covariance(q, abs(dtj))
+        Di = Di_t.compose(gtsam.Pose2.Expmap(rng.multivariate_normal(np.zeros(3), Si)))
+        Dj = Dj_t.compose(gtsam.Pose2.Expmap(rng.multivariate_normal(np.zeros(3), Sj)))
+        rec.entries = {0: dict(floor=(B0 + rng.normal(scale=sigma, size=B0.shape), des), D=Dj, D_cov=Sj),
+                       1: dict(floor=(A, des), D=Di, D_cov=Si)}
+        z, cov, k = rec.measure(1, 0)
+        err.append(gtsam.Pose2.Logmap(Dj_t.compose(z_true).compose(Di_t.inverse()).between(z)))
+        covs.append(cov)
+    ev = _whitened(err, covs)
+    assert np.all((ev > 0.8) & (ev < 1.25)), ev
