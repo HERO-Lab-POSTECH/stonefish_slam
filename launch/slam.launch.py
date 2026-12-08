@@ -12,13 +12,16 @@ Parameter precedence, last wins:
                                                    (e.g. config/real_bag_overrides.yaml; several
                                                     stack left to right, later wins)
     < mode preset < explicit launch arguments (enable_2d_mapping, enable_3d_mapping, update_method,
-                                               semantic and the PARAM_ARGS switches below)
+                                               semantic)
 
 mode:=localization → ICP on, loop closure off, no maps; mode:=mapping → no scan matching,
 2D map on / 3D map off (what the deleted wrappers passed). Both default to rviz:=false.
 
 Two read-only evaluation observers (SLAM-vs-ground-truth accuracy monitor and the
 2D trajectory-error accumulator) start alongside the node unless evaluate:=false.
+They read ground truth; nothing in the estimation path does. The SLAM input on the
+simulator is dead reckoning (dead_reckoning_node, IMU + DVL + pressure), started
+here whenever odom_topic is its output (dead_reckoning:=true/false forces it).
 """
 
 import os
@@ -43,26 +46,17 @@ MODE_PRESETS = {
     'localization': {
         'mode': 'localization-only',
         'ssm.enable': True,
-        'nssm.enable': False,
+        'loop.enable': False,
         'enable_2d_mapping': False,
         'enable_3d_mapping': False,
     },
     'mapping': {
         'mode': 'mapping-only',
         'ssm.enable': False,
-        'nssm.enable': False,
+        'loop.enable': False,
         'enable_2d_mapping': True,
         'enable_3d_mapping': False,
     },
-}
-
-
-# Launch arguments that each set one nested node parameter; empty = the yaml value.
-# The node validates the value and raises on an unknown one.
-PARAM_ARGS = {
-    'mapping_pose_source': ('mapping.pose_source', str),
-    'map_fusion_2d': ('mapping_2d.fusion_mode', str),
-    'effective_range': ('sonar.effective_range_max', float),
 }
 
 
@@ -71,6 +65,23 @@ def _yaml_default_update_method():
     with open(SLAM_YAML) as fh:
         params = yaml.safe_load(fh)['/**']['ros__parameters']
     return params['mapping_3d']['update_method']
+
+
+# The dead-reckoning node publishes here; slam.yaml makes it the default SLAM input.
+DEAD_RECKONING_TOPIC = '/dead_reck/odom'
+
+
+def _effective_odom_topic(yaml_paths):
+    """odom_topic as slam_node will see it: the last yaml that sets it wins."""
+    topic = ''
+    for path in yaml_paths:
+        with open(path) as fh:
+            doc = yaml.safe_load(fh) or {}
+        for section in doc.values():
+            params = (section or {}).get('ros__parameters', {}) if isinstance(section, dict) else {}
+            if 'odom_topic' in params:
+                topic = params['odom_topic']
+    return topic
 
 
 def _as_bool(text):
@@ -110,10 +121,6 @@ def launch_setup(context, *args, **kwargs):
     semantic = LaunchConfiguration('semantic').perform(context)
     if semantic:
         param_dict['semantic.enable'] = _as_bool(semantic)
-    for arg, (key, cast) in PARAM_ARGS.items():
-        value = LaunchConfiguration(arg).perform(context)
-        if value:
-            param_dict[key] = cast(value)
 
     parameters = [
         SLAM_YAML,
@@ -185,7 +192,22 @@ def launch_setup(context, *args, **kwargs):
         condition=IfCondition(LaunchConfiguration('evaluate')),
     )
 
-    return [slam_node, world_ned_to_map_tf, rviz_node, accuracy_monitor, traj_error]
+    # Dead reckoning (IMU + DVL + pressure) — the SLAM input whenever odom_topic is its
+    # output, which is the simulator default. '' = start it exactly then.
+    dr_arg = LaunchConfiguration('dead_reckoning').perform(context)
+    dr_on = (_as_bool(dr_arg) if dr_arg
+             else _effective_odom_topic(parameters[:-1]) == DEAD_RECKONING_TOPIC)
+    dead_reckoning = Node(
+        package='stonefish_slam',
+        executable='dead_reckoning_node',
+        name='dead_reckoning_node',
+        output='screen',
+        parameters=[os.path.join(PKG_SHARE, 'config', 'dead_reckoning.yaml'),
+                    {'vehicle_name': vehicle_name, 'use_sim_time': use_sim_time}],
+        condition=IfCondition(str(dr_on).lower()),
+    )
+
+    return [slam_node, dead_reckoning, world_ned_to_map_tf, rviz_node, accuracy_monitor, traj_error]
 
 
 def generate_launch_description():
@@ -216,19 +238,6 @@ def generate_launch_description():
             description='true/false; empty = config/slam.yaml. true subscribes to the '
                         'detection topic, labels cloud points and adds landmark factors'),
         DeclareLaunchArgument(
-            'mapping_pose_source', default_value='',
-            description="Pose the 2D/3D maps are built on: slam (factor graph) | odom (raw "
-                        "dead reckoning; maps only, localization keeps running). "
-                        "Empty = config/slam.yaml"),
-        DeclareLaunchArgument(
-            'map_fusion_2d', default_value='',
-            description="2D map cell fusion: ema (moving average) | max (max-hold). "
-                        "Empty = config/slam.yaml"),
-        DeclareLaunchArgument(
-            'effective_range', default_value='',
-            description='Usable sonar range in m (far image rows are cropped and the sonar '
-                        'geometry shrinks to match); 0 = full range. Empty = config/slam.yaml'),
-        DeclareLaunchArgument(
             'update_method', default_value=_yaml_default_update_method(),
             description='3D probability update: log_odds | weighted_avg | iwlo '
                         '(loads config/mapping/method_<name>.yaml)'),
@@ -240,6 +249,11 @@ def generate_launch_description():
             description='Optional yaml profile(s) loaded after config/slam.yaml; comma-separate '
                         'several to stack them, later wins (e.g. config/real_bag_overrides.yaml,'
                         'config/v2_7_scenario_overrides.yaml)'),
+        DeclareLaunchArgument(
+            'dead_reckoning', default_value='',
+            description='true/false; empty = start dead_reckoning_node exactly when the SLAM '
+                        f'odom_topic (yaml profiles) is {DEAD_RECKONING_TOPIC} — the simulator '
+                        'default; real-bag profiles use their own navigation topic'),
         DeclareLaunchArgument(
             'evaluate', default_value='true',
             description='Start the accuracy monitor and 2D trajectory-error accumulator'),

@@ -3,12 +3,10 @@
 Robust noise model wiring (T-C2):
 1. create_robust_full_noise_model uses c=3.0 (not 1.0)
 2. add_icp_factor accepts robust=True flag and applies robust model
-3. add_loop_closure calls add_icp_factor with robust=True
+   (loop factors: test_loop_closure.py, the NSSM queue and its PCM went 12-08)
 
-Failure handling (P0-3, P1-3, P1-14):
+Failure handling (P0-3):
 4. a failed ISAM2 update neither escapes nor poisons the pending factor queue
-5. verify_pcm tolerates a candidate with no covariance
-6. the NSSM queue ages out without a new loop closure
 """
 from types import SimpleNamespace
 
@@ -115,54 +113,6 @@ def test_add_icp_factor_default_is_nonrobust(load_factor_graph):
     noise_model = fg.graph.at(fg.graph.size() - 1).noiseModel()
     assert not isinstance(noise_model, gtsam.noiseModel.Robust), (
         f"Default add_icp_factor must be non-robust, got {type(noise_model)}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Test 3: add_loop_closure calls add_icp_factor with robust=True
-# ---------------------------------------------------------------------------
-
-def test_loop_closure_path_uses_robust(load_factor_graph, monkeypatch):
-    """add_loop_closure must call add_icp_factor with robust=True."""
-    fg = _make_fg(load_factor_graph)
-
-    captured = {}
-
-    original_add_icp = fg.add_icp_factor
-
-    def mock_add_icp(source_key, target_key, transform, cov=None, robust=False):
-        captured["robust"] = robust
-        original_add_icp(source_key, target_key, transform, cov=cov, robust=robust)
-
-    monkeypatch.setattr(fg, "add_icp_factor", mock_add_icp)
-
-    # Build a minimal ICPResult-like object that PCM will pass through.
-    # We bypass PCM by monkeypatching verify_pcm to always return [0].
-    class FakeICPResult:
-        source_key = 0
-        target_key = 1
-        source_pose = gtsam.Pose2(0.0, 0.0, 0.0)
-        target_pose = gtsam.Pose2(1.0, 0.0, 0.0)
-        estimated_transform = gtsam.Pose2(1.0, 0.0, 0.0)
-        cov = _identity_cov()
-        inserted = False
-
-    fake = FakeICPResult()
-    fg.nssm_queue = [fake]
-
-    # Force PCM to accept the candidate
-    monkeypatch.setattr(fg, "verify_pcm", lambda queue, min_pcm: [0])
-
-    # Add a keyframe so keyframes[0] and keyframes[1] exist
-    fake_kf = type("KF", (), {"constraints": [], "pose": gtsam.Pose2()})()
-    fg.keyframes = [fake_kf, fake_kf]
-
-    # Call add_loop_closure — it will internally call add_icp_factor
-    fg.add_loop_closure(fake)
-
-    assert "robust" in captured, "add_icp_factor was never called from add_loop_closure"
-    assert captured["robust"] is True, (
-        f"add_loop_closure must call add_icp_factor(robust=True), got robust={captured['robust']}"
     )
 
 
@@ -275,7 +225,7 @@ def test_isam_recovers_from_a_real_indeterminate_system(load_factor_graph):
 def test_failed_update_leaves_the_keyframe_with_a_covariance(load_factor_graph):
     """The early return must not leave `keyframes[-1].cov` as None.
 
-    verify_pcm and add_icp_factor both guard against None, so this is silent
+    add_icp_factor guards against None, so this is silent
     degradation rather than a crash — every loop closure the frame takes part in
     falls back to the fixed noise model without saying so.
     """
@@ -319,129 +269,6 @@ def test_a_failed_update_still_registers_its_values_in_isam(load_factor_graph):
     estimate = fg.isam.calculateEstimate()
     assert estimate.exists(X(1)) and estimate.exists(X(2)), (
         "the failed update's values were not retained — the cascade claim would hold"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Test 5 (P1-3): verify_pcm must not crash on a candidate without covariance
-# ---------------------------------------------------------------------------
-
-def _candidate(source_key, target_key, cov):
-    """A mutually consistent PCM candidate: the transform agrees with the poses,
-    so md == 0 and the whole set forms one clique when cov is present."""
-    source_pose = gtsam.Pose2(float(source_key), 0.0, 0.0)
-    target_pose = gtsam.Pose2(float(target_key), 0.0, 0.0)
-    return SimpleNamespace(
-        source_key=source_key,
-        target_key=target_key,
-        source_pose=source_pose,
-        target_pose=target_pose,
-        estimated_transform=target_pose.between(source_pose),
-        cov=cov,
-        inserted=False,
-    )
-
-
-def test_verify_pcm_skips_candidates_without_covariance(load_factor_graph):
-    """P1-3: cov is None whenever nssm.cov_samples == 0, and np.linalg.solve
-    raises LinAlgError on it. Claim no consistency instead of crashing."""
-    fg = _make_fg(load_factor_graph)
-    queue = [_candidate(i, 0, None) for i in range(3)]
-
-    assert fg.verify_pcm(queue, 3) == []
-
-
-def test_verify_pcm_still_matches_when_covariance_is_present(load_factor_graph):
-    """The None guard must not swallow real candidates."""
-    fg = _make_fg(load_factor_graph)
-    queue = [_candidate(i, 0, _identity_cov()) for i in range(3)]
-
-    assert fg.verify_pcm(queue, 3) != []
-
-
-# ---------------------------------------------------------------------------
-# Test 6 (P1-14): the NSSM queue must age out without a new loop closure
-# ---------------------------------------------------------------------------
-
-def test_update_graph_ages_out_stale_loop_closure_candidates(load_factor_graph):
-    """P1-14: trimming used to happen only when a NEW candidate arrived, so a
-    vehicle leaving a loopy area kept the queue non-empty forever — pinning
-    update_graph's pose refresh to the O(N) full-history path."""
-    fg = _make_fg(load_factor_graph)
-
-    kf0 = _keyframe(load_factor_graph, 0, 0.0)
-    fg.add_prior_factor(kf0)
-    fg.update_graph(kf0)
-
-    # A candidate from long ago, and no new loop closure will ever arrive.
-    fg.nssm_queue = [_candidate(0, 0, _identity_cov())]
-
-    for i in range(1, fg.pcm_queue_size + 3):
-        kf = _keyframe(load_factor_graph, i, float(i))
-        fg.add_odometry_factor(kf)
-        fg.update_graph(kf)
-
-    assert fg.nssm_queue == [], (
-        "stale candidate never aged out; the pose refresh stays on the O(N) path"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Test 4: verify_pcm Mahalanobis gate (inv→solve numerical stability, T-C3)
-# ---------------------------------------------------------------------------
-
-def _make_consistent_pair(consistent: bool):
-    """Build two FakeICPResult candidates whose composed cycle error is
-    near-zero (consistent) or large (inconsistent).
-
-    PCM composes: pjk2 = pj.between(pi * pil * plk); md = ||Logmap(pjk1.between(pjk2))||²_Σ.
-    With all poses at identity and matching transforms, the cycle closes (md≈0,
-    consistent). Offsetting one estimated_transform breaks consistency (md large).
-    """
-    import gtsam as _g
-
-    class C:
-        source_pose = _g.Pose2(0.0, 0.0, 0.0)
-        target_pose = _g.Pose2(0.0, 0.0, 0.0)
-        estimated_transform = _g.Pose2(0.0, 0.0, 0.0)
-        cov = np.eye(3) * 0.01
-        inserted = False
-
-    a, b = C(), C()
-    if not consistent:
-        # Large disagreement → md far above chi2.ppf(0.99,3)=11.34.
-        b.estimated_transform = _g.Pose2(10.0, 10.0, 1.0)
-    return [a, b]
-
-
-def test_verify_pcm_accepts_consistent_rejects_inconsistent(load_factor_graph):
-    """verify_pcm gate must accept a self-consistent pair and reject a grossly
-    inconsistent one — this pins the Mahalanobis gate behavior so the inv→solve
-    refactor is proven behavior-preserving."""
-    fg = _make_fg(load_factor_graph)
-
-    # Consistent pair: cycle closes, md≈0 < 11.34 → both in a clique of size 2.
-    consistent = _make_consistent_pair(consistent=True)
-    res_c = fg.verify_pcm(consistent, min_pcm_value=2)
-    assert len(res_c) == 2, f"consistent pair must form a clique of 2, got {res_c}"
-
-    # Inconsistent pair: md ≫ 11.34 → no edge → no clique of size 2.
-    inconsistent = _make_consistent_pair(consistent=False)
-    res_i = fg.verify_pcm(inconsistent, min_pcm_value=2)
-    assert len(res_i) < 2, f"inconsistent pair must NOT form a clique of 2, got {res_i}"
-
-
-def test_verify_pcm_mahalanobis_solve_matches_inv(load_factor_graph):
-    """The quadratic form error·Σ⁻¹·error must equal error·solve(Σ,error) on a
-    well-conditioned covariance — the identity that makes inv→solve safe."""
-    cov = np.array([[0.04, 0.001, 0.0],
-                    [0.001, 0.04, 0.0],
-                    [0.0, 0.0, 0.0004]])
-    error = np.array([0.05, -0.03, 0.01])
-    md_inv = error.dot(np.linalg.inv(cov)).dot(error)
-    md_solve = error.dot(np.linalg.solve(cov, error))
-    assert np.isclose(md_inv, md_solve, rtol=1e-9), (
-        f"inv and solve quadratic forms must match: {md_inv} vs {md_solve}"
     )
 
 
@@ -504,8 +331,8 @@ def _refresh_with_window(load_factor_graph, window, n=15):
 
 def test_pose_refresh_window_leaves_old_keyframes_stale(load_factor_graph):
     """The default window writes ISAM2's estimate back to the tail only, so an
-    older keyframe keeps whatever pose it had — this is what makes NSSM select
-    its target against stale poses."""
+    older keyframe keeps whatever pose it had (core/loop_closure.py refreshes
+    every keyframe itself after a loop goes in)."""
     moved = _refresh_with_window(load_factor_graph, 10, n=15)
     assert 0 not in moved, "keyframe 0 was refreshed; the window is not in effect"
     assert moved, "no keyframe refreshed at all — the fake estimate never landed"
@@ -516,18 +343,3 @@ def test_pose_refresh_window_zero_refreshes_the_whole_history(load_factor_graph)
     """<= 0 is the escape hatch the A/B needs: every keyframe follows ISAM2."""
     moved = _refresh_with_window(load_factor_graph, 0, n=15)
     assert 0 in moved, "keyframe 0 stayed stale with the window disabled"
-
-
-def test_a_pending_loop_closure_overrides_the_window(load_factor_graph):
-    """A non-empty nssm_queue must force the full refresh regardless of window —
-    that is the only path by which a loop closure reaches old keyframe poses."""
-    fg = _fg_with_chain(load_factor_graph, 12)
-    fg.pose_refresh_window = 10
-    fg.nssm_queue = [_candidate(11, 0, _identity_cov())]
-    before = fg.keyframes[0].pose.x()
-
-    fg.isam = _FakeEstimateISAM(fg.isam)
-    kf = _keyframe(load_factor_graph, 12, 12.0)
-    fg.add_odometry_factor(kf)
-    fg.update_graph(kf)
-    assert fg.keyframes[0].pose.x() != before

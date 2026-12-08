@@ -12,7 +12,7 @@
 | `config/slam.yaml` — Sonar hardware | FLS 소나 사양 | `sonar.horizontal_fov`, `sonar.num_beams`, `sonar.range_max`, `sonar.sonar_tilt_deg` |
 | `config/slam.yaml` — Feature extraction | CFAR 피처 추출 | `CFAR.alg`, `CFAR.Ntc`, `CFAR.Pfa`, `filter.threshold`, `filter.resolution` |
 | `config/slam.yaml` — Keyframes & noise | 키프레임·노이즈 모델 | `keyframe_duration`, `slam_icp_noise`, `slam_loop_robust_c` |
-| `config/slam.yaml` — ssm / nssm / pcm | 연속 스캔매칭(ICP)·루프 클로저·PCM | `ssm.enable`, `ssm.target_frames`, `nssm.enable`, `nssm.min_st_sep`, `pcm_queue_size`, `min_pcm` |
+| `config/slam.yaml` — ssm / loop | 연속 스캔매칭(ICP)·루프 클로저·PCM | `ssm.enable`, `ssm.target_frames`, `loop.enable`, `loop.confidence`, `loop.pcm_window` |
 | `config/slam.yaml` — fft_localization | ICP 시드용 FFT 추정 | `fft_localization.enable`, `max_position_error`, `use_dr_rotation` |
 | `config/slam.yaml` — mapping_2d / mapping_3d | 2D 점유그리드·3D OctoMap | `map_2d_resolution`, `map_3d_voxel_size`, `update_method`, `use_cpp_backend` |
 | `config/mapping/method_*.yaml` | 3D 갱신법별 값 (`update_method`가 선택) | `log_odds_occupied`, `intensity_threshold`, `sharpness`, `decay_rate` |
@@ -62,5 +62,5 @@ ros2 launch stonefish_slam slam.launch.py vehicle_name:=x500 rviz:=false
 | 페이지 | 다루는 범위 |
 |--------|------------|
 | [소나·피처 파라미터](sonar-feature.md) | `slam.yaml`(FLS 사양), `slam.yaml`(CFAR·필터·시각화) |
-| [위치추정·팩터그래프 파라미터](localization-graph.md) | `slam.yaml`(키프레임·노이즈·SSM), `slam.yaml`(NSSM·PCM), `icp.yaml`(libpointmatcher) |
+| [위치추정·팩터그래프 파라미터](localization-graph.md) | `slam.yaml`(키프레임·노이즈·SSM), `slam.yaml`(루프·PCM), `icp.yaml`(libpointmatcher) |
 | [매핑(2D·3D) 파라미터](mapping.md) | `slam.yaml`(2D/3D 공통), `mapping/method_*.yaml`(log_odds·weighted_avg·IWLO) |

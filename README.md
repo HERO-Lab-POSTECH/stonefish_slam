@@ -173,7 +173,7 @@ ros2 launch stonefish_slam slam.launch.py \
 
 Precedence, last wins: `config/slam.yaml` < `config/mapping/method_<update_method>.yaml`
 < `override_config` < `mode` preset < explicit `enable_*_mapping` / `update_method` arguments.
-Finer switches (`ssm.enable`, `nssm.enable`, `fft_localization.enable`, …) live in
+Finer switches (`ssm.enable`, `loop.enable`, `fft_localization.enable`, …) live in
 `config/slam.yaml`.
 
 ## ROS2 Topics
@@ -208,7 +208,7 @@ Located in `config/`:
 
 | File | Description |
 |------|-------------|
-| `slam.yaml` | Every `slam_node` parameter, in sections: data source, module switches, sonar hardware, CFAR feature extraction, keyframes/noise, SSM (ICP), NSSM/PCM loop closure, FFT localization, semantic labels, 2D/3D mapping |
+| `slam.yaml` | Every `slam_node` parameter, in sections: data source, module switches, sonar hardware, CFAR feature extraction, keyframes/noise, SSM (ICP), loop closure (`loop`), FFT localization, semantic labels, 2D/3D mapping |
 | `mapping/method_*.yaml` | Per-method 3D probability-update values; `update_method` picks one |
 | `icp.yaml`, `icp_real_bag.yaml` | ICP (libpointmatcher) chains; `icp_config_file` picks one |
 | `real_bag_overrides.yaml` | Real sea-trial profile (bag topics, compressed FLS, relaxed gates); `override_config` |
@@ -218,11 +218,10 @@ Located in `config/`:
 the simulator's FLS mounting (`bluerov2.scn`, where the `rpy` roll is measured from nadir:
 tilt = 90° − roll); `test_sonar_tilt_matches_sim_scenario.py` checks both repos.
 
-**`sync_max_delay` / `sync_queue_size` depend on `odom_type`.** With `odom_type: odometry` (default) they are the
-`ApproximateTimeSynchronizer` slop and per-stream queue; with `lignav` the sonar frame gets the LIGnav pose
-interpolated at its stamp, and they are the widest spacing of the two samples around a frame and the most sonar
-frames held while LIGnav is behind. The odometry subscription is `KEEP_ALL` in both (see `config/slam.yaml`,
-`CHANGELOG.md`).
+**Sonar + navigation pairing.** For both `odom_type`s the sonar frame gets the navigation pose interpolated at
+its own stamp (`core/lignav.py` `SonarNavPairer`). `sync_max_delay` is the widest spacing of the two samples around
+a frame and `sync_queue_size` the most sonar frames held while the navigation stream is behind. The navigation
+subscription is `KEEP_ALL` (see `config/slam.yaml`, `CHANGELOG.md`).
 
 ### Update Methods
 

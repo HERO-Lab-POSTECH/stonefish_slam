@@ -84,8 +84,6 @@ class SonarMapping2D:
         >>> map_image = mapper.get_map_image()
     """
 
-    FUSION_MODES = ('ema', 'max')  # fusion_mode values; see __init__
-
     def __init__(
         self,
         map_resolution: float = 0.1,
@@ -97,7 +95,6 @@ class SonarMapping2D:
         range_min: float = 0.5,
         keyframe_sample_threshold: int = 50,
         intensity_threshold: int = 50,
-        fusion_mode: str = 'ema',
         ros_logger=None
     ):
         """Initialize 2D mapping parameters.
@@ -112,15 +109,7 @@ class SonarMapping2D:
             range_min: Minimum sonar range in meters (default: 0.5, matches Stonefish config)
             keyframe_sample_threshold: Threshold for adaptive sampling (default: 50)
             intensity_threshold: Minimum intensity for pixels to affect map (default: 50)
-            fusion_mode: How a cell combines repeated observations (default: 'ema'):
-                'ema' — exponential moving average (alpha=0.3). Smooth, but a target
-                        seen strongly once fades after ~3-4 weak observations.
-                'max' — max-hold: a cell keeps its strongest observation ever.
-                        Preserves sparse strong targets against far-field haze.
         """
-        if fusion_mode not in self.FUSION_MODES:
-            raise ValueError(f"Invalid fusion_mode '{fusion_mode}' (use 'ema' or 'max')")
-        self.fusion_mode = fusion_mode
         self.map_resolution = map_resolution
         self.max_map_size = map_size
         self.sonar_range = sonar_range
@@ -658,23 +647,15 @@ class SonarMapping2D:
             map_flat = self.global_map_accum.ravel()
             count_flat = self.global_map_count.ravel()
 
-            if self.fusion_mode == 'max':
-                # Max-hold: keep the strongest observation each cell ever had, so
-                # sparse strong targets survive later haze/weak passes. ufunc.at
-                # applies every sample, so samples of one frame that land in the
-                # same cell keep their maximum — a fancy-index assignment would
-                # keep only the last of them.
-                np.maximum.at(map_flat, linear_indices, intensities_valid)
-            else:
-                # Exponential Moving Average fusion (alpha=0.3, ~3-4 frames effective)
-                old_intensities = map_flat[linear_indices]
-                new_intensities = ema_fusion(
-                    old_map=old_intensities,
-                    new_data=intensities_valid,
-                    alpha=0.3,
-                    threshold=0.0
-                )
-                map_flat[linear_indices] = new_intensities
+            # Exponential Moving Average fusion (alpha=0.3, ~3-4 frames effective)
+            old_intensities = map_flat[linear_indices]
+            new_intensities = ema_fusion(
+                old_map=old_intensities,
+                new_data=intensities_valid,
+                alpha=0.3,
+                threshold=0.0
+            )
+            map_flat[linear_indices] = new_intensities
 
             np.add.at(count_flat, linear_indices, 1)  # Track observation count
 

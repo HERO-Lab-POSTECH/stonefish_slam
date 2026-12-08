@@ -37,6 +37,7 @@ message assembly is in `core/slam.py`.
 import logging
 from bisect import bisect_left
 from collections import deque
+import threading
 from typing import Callable, Optional, Tuple
 
 import gtsam
@@ -164,6 +165,41 @@ class PoseBuffer(object):
         return pose, before, after, alpha
 
 
+class NavInbox(object):
+    """Navigation samples on their way from the navigation thread to the pairer, in arrival order.
+
+    One thread pushes (the navigation subscription's group), another drains (the sonar callback).
+    The pairer keeps `horizon_ns` of history (`SonarNavPairer.horizon_ns`); a sample older than that
+    before the newest one is of no use to it, so `push` drops it. Without that the queue grows
+    for as long as no sonar frame arrives (sonar off, wrong topic).
+    """
+
+    def __init__(self, horizon_ns: int):
+        self._horizon_ns = int(horizon_ns)
+        self._items = deque()                 # (stamp_ns, Pose3, payload)
+        self._lock = threading.Lock()
+
+    def push(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> None:
+        with self._lock:
+            self._items.append((stamp_ns, pose3, payload))
+            while self._items[0][0] < stamp_ns - self._horizon_ns:
+                self._items.popleft()
+
+    def drain(self) -> list:
+        """Everything queued so far, oldest first; the queue is empty after."""
+        with self._lock:
+            items = list(self._items)
+            self._items.clear()
+        return items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        with self._lock:
+            return iter(list(self._items))
+
+
 class SonarNavPairer(object):
     """Gives each sonar frame the navigation pose at the sonar's own stamp.
 
@@ -203,6 +239,7 @@ class SonarNavPairer(object):
         self._max_gap_ns = int(max_gap_s * 1e9)
         self._max_pending = max_pending
         self._poses = PoseBuffer(buffer_s)
+        self.horizon_ns = self._poses._buffer_ns
         self._pending = deque()               # (stamp_ns, sonar_msg)
         self.stats = {'age_last_s': 0.0, 'emitted': 0, 'held': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
                       'gap_max_s': 0.0, 'nearest_abs_sum_s': 0.0, 'nearest_abs_max_s': 0.0}

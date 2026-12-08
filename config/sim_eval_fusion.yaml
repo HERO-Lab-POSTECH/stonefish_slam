@@ -1,0 +1,29 @@
+# Fusion profile for the evaluation recordings (stonefish_sim feat/eval-dataset, scene
+# bluerov2_eval_a; noise table in the README of 2026-12-08-eval-a-r1). One profile shared by the
+# evaluation, loop-closure and camera lanes. Stack it after slam.yaml:
+#   ros2 launch stonefish_slam slam.launch.py ... override_config:=<share>/config/sim_eval_fusion.yaml
+#
+# Navigation input = dead_reckoning_node (IMU absolute attitude + DVL velocity + pressure).
+# Every value comes from the sensor spec or a calibration without ground truth:
+#   odom_noise_density x, y   random walk of the DVL-integrated position:
+#       x  DVL 0.2 % x 0.387 m/s (median speed) + 1.5 mm/s = 2.3 mm/s (README measured 2.5 mm/s)
+#          at 5 Hz: q = 0.0025 * sqrt(0.2 s) = 1.12e-3 m/sqrt(s)
+#       y  DVL 1.5 mm/s -> 6.7e-4 m/sqrt(s), plus the heading noise turning the velocity sideways
+#          (0.387 m/s * 0.2 s * 0.25 deg = 3.4e-4 m per sample -> 7.5e-4 m/sqrt(s)): 1.0e-3 m/sqrt(s)
+#   odom_heading_sigma        IMU absolute yaw 0.25 deg (1 sigma, white) = 4.36e-3 rad; the
+#                             0.5 deg/h heading drift adds 0.07 deg over a 500 s run (left out)
+#   odom_noise_density yaw    unused while odom_heading_sigma > 0 (the increment then carries
+#                             position only); the equivalent sqrt(2) * 0.25 deg at 1 s for reference
+#   ssm.icp_covariance_scale  innovation consistency without ground truth (eval.noise_calibration's
+#                             rule) on eval-a-r1 with the dead reckoning of 22157e1. Before that
+#                             fix: 756.4 (simulator run h2-sim-base-1), 887 on eval-a-r1
+#                             (tracks/eval-loc.md section 20)
+#   ssm.icp_robust_c          2.3849 = Cauchy constant of 95 % asymptotic efficiency, not tuned
+# Since 2026-12-08 these values are slam.yaml's defaults; kept so that the lanes' launch
+# commands stay valid (stacking it changes nothing on the simulator).
+/**:
+  ros__parameters:
+    ssm.icp_covariance_scale: 970.7
+    ssm.icp_robust_c: 2.3849
+    odom_noise_density: [1.12e-3, 1.0e-3, 6.17e-3]
+    odom_heading_sigma: 4.36e-3

@@ -11,10 +11,25 @@ the node ran slower than real time (tracks/review-port.md, worker report).
 slam.py cannot be imported without rclpy, so this file pins the wiring by AST.
 """
 import ast
+import importlib.util
+import sys
 import types
 from pathlib import Path
 
 import pytest
+
+
+def _by_path(rel, name):
+    """A pure core module by file path, as conftest's load_module does: stonefish_slam.core's __init__
+    imports rclpy (mapping_2d), which the CI runner does not have."""
+    spec = importlib.util.spec_from_file_location(name, str(Path(__file__).resolve().parents[2] / rel))
+    mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_lignav = _by_path('stonefish_slam/core/lignav.py', 'lignav_under_test')
+NavInbox, SonarNavPairer = _lignav.NavInbox, _lignav.SonarNavPairer
 
 PKG = Path(__file__).resolve().parents[1]
 REPO = PKG.parent
@@ -35,29 +50,33 @@ def _lignav_gate():
                 and any("SonarNavPairer" in ast.dump(b) for b in n.body))
 
 
-def test_lignav_pairs_by_interpolation_from_the_two_parameters_and_both_streams():
-    gate = _lignav_gate()
-    body = ast.Module(body=gate.body, type_ignores=[])
-    pairer = next(n for n in ast.walk(body) if isinstance(n, ast.Call)
+def test_the_greedy_synchronizer_is_gone():
+    tree = _slam_tree()
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
+            {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | \
+            {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+    assert "ApproximateTimeSynchronizer" not in names
+
+
+def test_pairer_is_built_from_the_two_parameters_and_fed_by_both_streams():
+    func = _func(_slam_tree(), "_init_subscribers_and_publishers")
+    pairer = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
                   and getattr(n.func, "id", None) == "SonarNavPairer")
     args = ast.dump(ast.Module(body=[ast.Expr(a) for a in pairer.args], type_ignores=[]))
-    assert "feature_odom_sync_max_delay" in args and "sync_queue_size" in args
-    registered = {(n.func.value.attr, n.args[0].attr) for n in ast.walk(body)
+    assert "feature_odom_sync_max_delay" in args and "sync_queue_size" in args, \
+        "the widest sample spacing and the pending-frame bound must come from the parameters"
+    registered = {(n.func.value.attr, n.args[0].attr) for n in ast.walk(func)
                   if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "registerCallback"
                   and isinstance(n.func.value, ast.Attribute)}
     assert registered == {("sonar_sub", "_sonar_callback"), ("odom_sub", "_nav_callback")}
-    assert "ApproximateTimeSynchronizer" not in ast.dump(body)
 
 
-def test_the_default_odometry_path_keeps_the_synchronizer_with_the_queue_parameter():
-    gate = _lignav_gate()
-    orelse = ast.Module(body=gate.orelse, type_ignores=[])
-    calls = [n for n in ast.walk(orelse) if isinstance(n, ast.Call)
-             and getattr(n.func, "id", None) == "ApproximateTimeSynchronizer"]
-    assert len(calls) == 1
-    assert not isinstance(calls[0].args[1], ast.Constant), "queue size is hard-coded again"
-    assert "sync_queue_size" in ast.dump(calls[0].args[1])
-    assert "slam_callback_integrated" in ast.dump(orelse)
+def test_both_odometry_types_reach_the_pairer():
+    """_nav_callback reads LIGnav and Odometry poses; _paired builds the Odometry for both."""
+    nav = ast.dump(_func(_slam_tree(), "_nav_callback"))
+    assert "lignav_local_pose3" in nav and "r2g" in nav
+    paired = ast.dump(_func(_slam_tree(), "_paired"))
+    assert "_lignav_to_world_odom" in paired and "slam_callback_integrated" in paired
 
 
 def _lift(name, namespace):
@@ -67,27 +86,53 @@ def _lift(name, namespace):
     return namespace[name]
 
 
-def test_nav_callback_hands_the_stamp_pose_and_message_to_the_pairer_in_order():
-    calls = []
-    node = types.SimpleNamespace(nav_pairer=types.SimpleNamespace(add_nav=lambda *a: calls.append(a)))
-    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
-    _lift("_nav_callback", {"_stamp_to_ns": lambda s: f"ns({s})",
+def _nav_node(odom_type):
+    """A node whose navigation callback queues for the pairer and publishes (both recorded)."""
+    published = []
+    node = types.SimpleNamespace(odom_type=odom_type, _nav_inbox=NavInbox(10 ** 18),
+                                 _publish_nav_rate_pose=lambda *a: published.append(a))
+    return node, published
+
+
+def test_nav_callback_queues_the_stamp_pose_and_message_for_the_pairer_in_order():
+    node, published = _nav_node("lignav")
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp=7))
+    _lift("_nav_callback", {"_stamp_to_ns": lambda s: s,
                             "lignav_local_pose3": lambda m: ("pose", m)})(node, msg)
-    assert calls == [("ns(STAMP)", ("pose", msg), msg)], "(stamp, pose, message): the pairer's add_nav order"
+    assert list(node._nav_inbox) == [(7, ("pose", msg), msg)], \
+        "(stamp, pose, message): the pairer's add_nav order"
+    assert published == [(msg, ("pose", msg))], "the same pose goes to the navigation-rate output"
 
 
-def test_sonar_callback_hands_the_stamp_and_frame_to_the_pairer():
+def test_nav_callback_gives_the_pairer_the_odometry_pose_for_odom_type_odometry():
+    node, published = _nav_node("odometry")
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp=7),
+                                pose=types.SimpleNamespace(pose="POSE_MSG"))
+    _lift("_nav_callback", {"_stamp_to_ns": lambda s: s,
+                            "lignav_local_pose3": None,
+                            "r2g": lambda p: ("g", p)})(node, msg)
+    assert list(node._nav_inbox) == [(7, ("g", "POSE_MSG"), msg)]
+    assert published == [(msg, ("g", "POSE_MSG"))]
+
+
+def test_sonar_callback_feeds_the_queued_navigation_first_then_the_frame():
     calls = []
-    node = types.SimpleNamespace(nav_pairer=types.SimpleNamespace(add_sonar=lambda *a: calls.append(a)))
+    pairer = types.SimpleNamespace(add_nav=lambda *a: calls.append(("nav",) + a),
+                                   add_sonar=lambda *a: calls.append(("sonar",) + a))
+    node = types.SimpleNamespace(nav_pairer=pairer, _nav_inbox=NavInbox(10 ** 18))
+    node._nav_inbox.push(1, "p1", "m1")
+    node._nav_inbox.push(2, "p2", "m2")
     frame = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
     _lift("_sonar_callback", {"_stamp_to_ns": lambda s: f"ns({s})"})(node, frame)
-    assert calls == [("ns(STAMP)", frame)]
+    assert calls == [("nav", 1, "p1", "m1"), ("nav", 2, "p2", "m2"), ("sonar", "ns(STAMP)", frame)]
+    assert not node._nav_inbox
 
 
 def test_paired_converts_with_the_sonar_stamp_and_the_nearer_message_then_runs_slam():
     seen = []
     odom = object()
     node = types.SimpleNamespace(
+        odom_type="lignav",
         _lignav_to_world_odom=lambda pose, stamp, nav: seen.append(("convert", pose, stamp, nav)) or odom,
         slam_callback_integrated=lambda sonar, o: seen.append(("slam", sonar, o)))
     sonar = types.SimpleNamespace(header=types.SimpleNamespace(stamp="SONAR_STAMP"))
@@ -113,19 +158,23 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
 
 
 def test_odometry_history_keeps_every_message():
-    """The odometry subscription is KEEP_ALL, with no depth.
+    """The navigation subscription is KEEP_ALL, with no depth; sonar stays bounded.
 
     A keyframe blocks the single-threaded executor for a while; any bounded depth
-    drops 100 Hz odometry meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40
-    with 1000; a v2.7 replay slower than real time still lost 77 % of the sonar
-    frames into holes at 1000).
+    drops navigation meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40 with
+    1000; a v2.7 replay slower than real time still lost 77 % of the sonar frames
+    into holes at 1000; evaluation recordings with 5 Hz dead reckoning: 77-207 frames
+    a run dropped for navigation gaps the recorded stream does not have).
     """
     tree = _slam_tree()
     assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                   and any(getattr(t, "id", None) == "odom_qos_profile" for t in n.targets))
     keywords = {k.arg: k.value for k in assign.value.keywords}
-    assert "KEEP_ALL" in ast.dump(keywords["history"])
+    assert ast.unparse(keywords["history"]) == "HistoryPolicy.KEEP_ALL"
     assert "depth" not in keywords, "a depth is ignored under KEEP_ALL and invites a bound again"
+    sonar = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", None) == "qos_sub_profile" for t in n.targets))
+    assert "KEEP_LAST" in ast.dump(sonar.value)
     sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     assert "odom_qos_profile" in ast.dump(sub.value)
@@ -138,3 +187,17 @@ def test_the_v27_profile_keeps_the_values_the_pairer_needs():
     assert p["sync_queue_size"] >= 100, "two players: either stream can lead by seconds (9 Hz sonar)"
     assert p.get("sync_max_delay", 0.5) >= 0.2, \
         "the replayed /lig_nav is lossy (gaps up to 0.21 s in 120 s): a tighter limit drops most frames"
+
+
+def test_inbox_stays_within_the_pairers_horizon_when_no_sonar_arrives():
+    """No sonar callback drains it: a minute and a half of 100 Hz navigation leaves the pairer's history."""
+    pairer = SonarNavPairer(lambda *a: None, 0.5, 20)
+    inbox = NavInbox(pairer.horizon_ns)
+    step = 10 * 10 ** 6
+    for i in range(9000):
+        inbox.push(i * step, None)
+    stamps = [s for s, _, _ in inbox]
+    newest = 8999 * step
+    assert stamps[-1] == newest and stamps[0] >= newest - pairer.horizon_ns
+    assert len(stamps) == pairer.horizon_ns // step + 1
+    assert [s for s, _, _ in inbox.drain()] == stamps and len(inbox) == 0

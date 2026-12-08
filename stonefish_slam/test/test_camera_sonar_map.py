@@ -1,0 +1,421 @@
+# SPDX-FileCopyrightText: 2026 Seungmin Kim
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Camera and sonar map channels, their fusion and the map reference — synthetic scenes.
+
+Expected values are geometry (where a plane is, how large a box is), not the
+code's own output. Modules are path-loaded (conftest `load_module`) so the
+package __init__ with its ROS imports stays out of the way.
+"""
+import numpy as np
+import pytest
+from scipy import ndimage
+
+GRID = "stonefish_slam/core/evidence_grid.py"
+CAM = "stonefish_slam/core/camera_ism.py"
+SONAR = "stonefish_slam/core/sonar_ism.py"
+STEREO = "stonefish_slam/core/stereo_depth.py"
+REF = "stonefish_slam/eval/map_reference.py"
+
+
+@pytest.fixture
+def mods(load_module):
+    return {name: load_module(path, f"{name}_under_test")
+            for name, path in (("grid", GRID), ("cam", CAM), ("sonar", SONAR), ("ref", REF))}
+
+
+# ----------------------------------------------------------------------------- evidence grid
+
+def test_grid_alignment_matches_octomap_keys(mods):
+    g = mods["grid"].EvidenceGrid((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0), 0.5, 0.1)
+    flat, inside = g.index(np.array([[0.0, 0.0, 0.0], [-0.01, 0.0, 0.0], [5.0, 0.0, 0.0]]))
+    assert inside.tolist() == [True, True, False]
+    # 0.0 lies in key 0 = [0, 0.5), -0.01 in key -1 = [-0.5, 0): different voxels
+    assert flat[0] != flat[1]
+    centers = g.centers(np.isin(np.arange(g.evidence.size), flat).reshape(g.shape))
+    assert sorted(centers[:, 0].tolist()) == [-0.25, 0.25]
+
+
+def test_add_frame_averages_within_a_voxel_and_counts_once(mods):
+    g = mods["grid"].EvidenceGrid((0, 0, 0), (1, 1, 1), 1.0, 0.2)
+    g.add_frame(np.array([[0.2, 0.2, 0.2], [0.8, 0.8, 0.8]]), np.array([2.0, -1.0]))
+    assert g.evidence[0, 0, 0] == pytest.approx(0.5)
+    assert g.updates[0, 0, 0] == 1
+
+
+def test_fuse_adds_evidence_and_decides_at_one_half(mods):
+    G = mods["grid"]
+    a = G.EvidenceGrid((0, 0, 0), (2, 1, 1), 1.0, 0.2)
+    b = G.EvidenceGrid.like(a)
+    p = np.array([[0.5, 0.5, 0.5], [1.5, 0.5, 0.5]])
+    a.add_frame(p, np.array([1.0, -3.0]))
+    b.add_frame(p, np.array([1.0, 0.5]))
+    f = G.fuse(a, b)
+    assert f.evidence[:, 0, 0] == pytest.approx([2.0, -2.5])
+    # logit(0.2) = -1.386: +2.0 crosses 0.5, a single +1.0 does not
+    assert f.occupied()[:, 0, 0].tolist() == [True, False]
+    assert not a.occupied()[0, 0, 0]
+
+
+def test_top_surface_is_the_smallest_z_in_ned(mods):
+    g = mods["grid"].EvidenceGrid((0, 0, 0), (1, 1, 4), 1.0, 0.2)
+    g.add_frame(np.array([[0.5, 0.5, 1.5], [0.5, 0.5, 3.5]]), np.array([5.0, 5.0]))
+    assert g.top_surface()[0, 0] == pytest.approx(1.5)
+
+
+def test_prior_from_ranges(mods):
+    assert mods["grid"].prior_from_ranges(0.3, [10.0, 12.0, 8.0, np.nan]) == pytest.approx(0.03)
+
+
+# ----------------------------------------------------------------------------- camera ISM
+
+def test_camera_ray_evidence_sign_follows_the_surface(mods):
+    cam = mods["cam"]
+    pts, ev = cam.ray_evidence(np.zeros(3), np.array([[0.0, 0.0, 1.0]]), [5.0], [0.05], [0.05],
+                               50.0, 0.02, 0.2)
+    z = pts[:, 2]
+    assert ev[np.argmin(np.abs(z - 5.0))] > 0                 # at the surface: occupied evidence
+    assert np.all(ev[z < 4.6] < 0)                            # in front: free
+    assert np.all(np.abs(ev[z > 5.3]) < 0.05)                 # behind: next to nothing
+
+
+def test_camera_frames_map_a_plane(mods):
+    G, cam = mods["grid"], mods["cam"]
+    g = G.EvidenceGrid((-6, -6, -1), (6, 6, 8), 0.25, 0.04)
+    rng = np.random.RandomState(1)
+    for x0 in np.linspace(-2, 2, 9):
+        origin = np.array([x0, 0.0, 0.0])
+        dirs = rng.normal(size=(400, 3))
+        dirs[:, 2] = np.abs(dirs[:, 2]) + 1.0
+        dirs /= np.linalg.norm(dirs, axis=1)[:, None]
+        ranges = 5.0 / dirs[:, 2] + rng.normal(scale=0.05, size=400)     # plane z = 5 (NED, down)
+        keep = cam.one_ray_per_voxel(origin + dirs * ranges[:, None], np.full(400, 0.05), 0.25)
+        pts, ev = cam.ray_evidence(origin, dirs[keep], ranges[keep], np.full(len(keep), 0.05),
+                                   np.full(len(keep), 0.05), 50.0, g.prior, g.resolution)
+        g.add_frame(pts, ev)
+    z = g.occupied_points()[:, 2]
+    assert len(z) > 50
+    assert np.mean(np.abs(z - 5.0) <= 0.25) > 0.9
+
+
+# ----------------------------------------------------------------------------- sonar ISM
+
+def _noise(rng, shape, sigma=1.5):
+    return np.clip(np.rint(rng.normal(scale=sigma, size=shape)), 0, 255)
+
+
+def test_echo_model_recovers_the_noise_of_a_mixture(mods):
+    sonar = mods["sonar"]
+    rng = np.random.RandomState(0)
+    n = 200000
+    noise = _noise(rng, int(0.8 * n))
+    gam = np.clip(np.rint(rng.gamma(4.0, 20.0, size=int(0.17 * n))), 0, 255)
+    uni = rng.randint(0, 256, size=int(0.03 * n))
+    hist = np.bincount(np.concatenate([noise, gam, uni]).astype(int), minlength=256)
+    m = sonar.EchoModel.fit(hist)
+    assert m.sigma == pytest.approx(1.5, rel=0.1)
+    assert m.weights[0] == pytest.approx(0.8, abs=0.02)
+    assert m.log_echo[100] > m.log_noise[100]
+    assert m.log_echo[0] < m.log_noise[0]
+
+
+def test_pixel_evidence_free_before_echo_unknown_behind(mods):
+    sonar = mods["sonar"]
+    geom = sonar.FlsGeometry(60.0, 20.0, 4, 100, 0.5, 20.0, 30.0)
+    rng = np.random.RandomState(0)
+    hist = np.bincount(np.concatenate([_noise(rng, 50000), rng.randint(40, 200, 5000)]).astype(int),
+                       minlength=256)
+    echo = sonar.EchoModel.fit(hist)
+    image = np.zeros((100, 4), np.uint8)
+    image[50, :] = 150                         # echo at row 50 (row 0 = far)
+    ev = sonar.pixel_evidence(image, echo, geom, 0.02, 0.3)
+    assert np.all(ev[60:, 0] < 0)              # nearer than the echo, silent: free
+    assert ev[50, 0] > 0                       # the echo: occupied evidence spread over its arc
+    assert np.all(np.abs(ev[:45, 0]) < 0.05)   # farther, in its shadow: about nothing
+
+
+def test_sonar_arc_is_shared_by_the_map_posterior(mods):
+    G, sonar = mods["grid"], mods["sonar"]
+    geom = sonar.FlsGeometry(60.0, 20.0, 4, 100, 0.5, 20.0, 30.0)
+    rng = np.random.RandomState(0)
+    hist = np.bincount(np.concatenate([_noise(rng, 50000), rng.randint(40, 200, 5000)]).astype(int),
+                       minlength=256)
+    echo = sonar.EchoModel.fit(hist)
+    image = np.zeros((100, 4), np.uint8)
+    image[50, :] = 150
+    g = G.EvidenceGrid((-5, -15, -10), (25, 15, 10), 0.5, 0.02)
+    T = np.eye(4)
+    pts0, ev0 = sonar.image_evidence(image, T, echo, geom, g.prior, g.resolution, prior_map=g)
+    _, ev_uniform = sonar.image_evidence(image, T, echo, geom, g.prior, g.resolution)
+    # an empty map is the uniform prior: same verdicts
+    assert np.all(ev0[ev_uniform < -0.5] < 0) and np.all(ev0[ev_uniform > 0.5] > 0)
+    on_arc = np.abs(np.linalg.norm(pts0, axis=1) - geom.ranges[50]) < 1e-6
+    marked = pts0[np.flatnonzero(on_arc)[len(np.flatnonzero(on_arc)) // 2]]
+    g.add_frame(marked[None, :], np.array([8.0]))       # the map already holds one reflector on that arc
+    pts1, ev1 = sonar.image_evidence(image, T, echo, geom, g.prior, g.resolution, prior_map=g)
+    same_voxel = np.all(np.floor(pts1 / 0.5) == np.floor(marked / 0.5), axis=1)
+    others = on_arc & ~same_voxel
+    # the echo is explained by the known reflector: its neighbours on the arc gain less
+    assert ev1[others].mean() < ev0[others].mean()
+
+
+def test_sonar_frames_carve_down_to_the_floor(mods):
+    G, sonar = mods["grid"], mods["sonar"]
+    geom = sonar.FlsGeometry(60.0, 20.0, 64, 100, 0.5, 20.0, 30.0)
+    floor = 6.0
+    rng = np.random.RandomState(2)
+
+    def render(x0):
+        img = _noise(rng, (100, 64))
+        for j, b in enumerate(geom.bearings):
+            for e in np.linspace(-geom.vertical_fov / 2, geom.vertical_fov / 2, 41):
+                d = geom.T_base_sonar[:3, :3] @ np.array([np.cos(e) * np.cos(b), np.cos(e) * np.sin(b), np.sin(e)])
+                if d[2] <= 0:
+                    continue
+                r = floor / d[2]
+                row = int(round((geom.range_max - r) / ((geom.range_max - geom.range_min) / geom.num_bins)))
+                if 0 <= row < 100:
+                    img[row, j] = min(255.0, 10.0 + rng.gamma(4.0, 25.0))     # echoes vary like real ones
+        return img.astype(np.uint8)
+
+    # Two parallel passes, a frame every half voxel: a floor voxel meets the
+    # first-return arc a few times, a water voxel is carved by the nearer views.
+    poses = [(x0, y0) for y0 in (0.0, 1.5) for x0 in np.arange(0.0, 12.0, 0.25)]
+    images = [render(x0) for x0, _ in poses]           # flat floor: the image does not depend on y
+    hist = sum(np.bincount(im.ravel(), minlength=256) for im in images)
+    echo = sonar.EchoModel.fit(hist)
+    g = G.EvidenceGrid((-2, -12, -2), (30, 12, 9), 0.5, 0.03)
+    for (x0, y0), im in zip(poses, images):
+        T = np.eye(4)
+        T[:2, 3] = x0, y0
+        pts, ev = sonar.image_evidence(im, T, echo, geom, g.prior, g.resolution, beam_stride=2)
+        g.add_frame(pts, ev)
+    z = g.occupied_points()[:, 2]
+    assert len(z) > 50
+    assert np.mean(np.abs(z - floor) <= 0.5) > 0.8
+
+
+def test_fls_mounting_read_from_the_scene_origin(load_module):
+    sonar = load_module(SONAR, "sonar_under_test")
+    st = load_module(STEREO, "stereo_under_test")
+    # bluerov2.scn: a camera-type sensor looks along +Z; roll 60 deg from nadir, yaw 90 deg -> 30 deg below level
+    T30 = st.transform((0.1, 0.0, 0.2), (np.radians(60.0), 0.0, np.pi / 2))
+    g = sonar.FlsGeometry.from_mounting(130.0, 20.0, 512, 500, 0.5, 40.0, T30)
+    assert g.depression_deg == pytest.approx(30.0, abs=1e-9)
+    tilted = sonar.FlsGeometry(130.0, 20.0, 512, 500, 0.5, 40.0, 30.0, (0.1, 0.0, 0.2))
+    np.testing.assert_allclose(g.T_base_sonar, tilted.T_base_sonar, atol=1e-12)
+    # the v2.7 robot file's roll 80 deg puts the boresight only 10 deg below level
+    T10 = st.transform((0.0, 0.0, 0.0), (np.radians(80.0), 0.0, np.pi / 2))
+    g10 = sonar.FlsGeometry.from_mounting(130.0, 20.0, 512, 500, 0.5, 40.0, T10)
+    assert g10.depression_deg == pytest.approx(10.0, abs=1e-9)
+
+
+# ----------------------------------------------------------------------------- stereo
+
+def test_lr_noise_fit_recovers_sigma_and_mismatch(load_module):
+    pytest.importorskip("cv2")
+    st = load_module(STEREO, "stereo_under_test")
+    rng = np.random.RandomState(0)
+    good = rng.normal(scale=np.sqrt(2) * 0.4, size=90000)
+    bad = rng.uniform(-48, 48, size=10000)
+    sigma_d, eps = st.fit_lr_noise(np.concatenate([good, bad]), 48)
+    assert sigma_d == pytest.approx(0.4, rel=0.05)
+    assert eps == pytest.approx(0.1, abs=0.01)
+
+
+def test_stereo_depth_of_a_fronto_parallel_plane(load_module):
+    cv2 = pytest.importorskip("cv2")
+    st = load_module(STEREO, "stereo_under_test")
+    K = np.array([[417.0, 0, 320], [0, 417.0, 240], [0, 0, 1]])
+    T_l = st.transform((0.30, -0.06, 0.0), (1.0472, 0.0, 1.571))
+    T_r = st.transform((0.30, 0.06, 0.0), (1.0472, 0.0, 1.571))
+    depth = st.StereoDepth(K, (640, 480), T_l, T_r, min_range=2.0)
+    assert depth.baseline == pytest.approx(0.12)
+    rel = depth.relative_pose()
+    assert rel[:3, 3] == pytest.approx([-0.12, 0.0, 0.0], abs=1e-3)   # right camera at +x of the left one
+    rng = np.random.RandomState(0)
+    texture = cv2.GaussianBlur(rng.uniform(0, 255, size=(480, 800)).astype(np.float32), (0, 0), 1.5)
+    d = 10                                       # disparity of a plane at Z = f B / d = 5.0 m
+    left = np.clip(texture[:, 40:680] + rng.normal(0, 1, (480, 640)), 0, 255).astype(np.uint8)
+    right = np.clip(texture[:, 40 + d:680 + d] + rng.normal(0, 1, (480, 640)), 0, 255).astype(np.uint8)
+    depth.calibrate([(left, right, None)])
+    m = depth.measure(left, right)
+    centre = (np.abs(m["pixels"][:, 0] - 320) < 100) & (np.abs(m["pixels"][:, 1] - 240) < 100)
+    z = m["ranges"][centre] * m["directions"][centre, 2]
+    assert np.median(z) == pytest.approx(417.0 * 0.12 / d, rel=0.03)
+    assert np.median(m["eps"][centre]) < 0.5
+
+
+def test_temporal_calibration_sees_motion_errors(load_module):
+    cv2 = pytest.importorskip("cv2")
+    st = load_module(STEREO, "stereo_temporal_under_test")
+    K = np.array([[417.0, 0, 320], [0, 417.0, 240], [0, 0, 1]])
+    T_l = st.transform((0.30, -0.06, 0.0), (1.0472, 0.0, 1.571))
+    T_r = st.transform((0.30, 0.06, 0.0), (1.0472, 0.0, 1.571))
+    depth = st.StereoDepth(K, (640, 480), T_l, T_r, min_range=2.0)
+    rng = np.random.RandomState(0)
+    texture = cv2.GaussianBlur(rng.uniform(0, 255, size=(480, 800)).astype(np.float32), (0, 0), 1.5)
+    left = np.clip(texture[:, 40:680], 0, 255).astype(np.uint8)
+    right = np.clip(texture[:, 50:690], 0, 255).astype(np.uint8)       # plane at Z = f B / 10
+    depth.calibrate([(left, right, None)])
+    pair = (left, right, None)
+    still, _ = depth.calibrate_temporal([(pair, pair, np.eye(4))])
+    moved = np.eye(4)
+    moved[2, 3] = 0.5            # claim B is 0.5 m closer although the images say otherwise
+    wrong, _ = depth.calibrate_temporal([(pair, pair, moved)])
+    assert still < 0.2
+    assert wrong > 2 * still
+
+
+# ----------------------------------------------------------------------------- map reference
+
+def test_box_on_flat_seabed_volume_and_split(mods):
+    ref = mods["ref"]
+    res = 0.25
+    top = np.full((40, 40), 10.0)                # NED: seabed at z = 10
+    top[10:18, 20:28] = 9.0                      # a 2 m x 2 m box, 1 m tall
+    seabed = ref.seabed_from_top(top, 7.5, res)
+    box = np.zeros((40, 40), bool)
+    box[10:18, 20:28] = True
+    assert np.max(np.abs(seabed[~box] - 10.0)) < 1e-9
+    # under the box the ball rises at most its sagitta over the 1 m to the nearest seabed cell
+    sagitta = 7.5 - np.sqrt(7.5 ** 2 - 1.0 ** 2)
+    assert 0.0 < np.max(10.0 - seabed[box]) <= sagitta + 1e-9
+    labels, count, _ = ref.structures(top, seabed, 0.5)
+    assert count == 1
+    truth = ref.true_volumes(top, seabed, labels, count, res)
+    assert 4.0 - 4.0 * sagitta <= truth[0] < 4.0
+    est = ref.height_volumes(top, seabed, labels, count, res)
+    acc, mean = ref.volume_accuracy(est, truth)
+    assert mean == pytest.approx(1.0)
+    # PLAN's literal M1: occupied voxels above the seabed; a shell-only map undercounts
+    occ = np.zeros((40, 40, 50), bool)           # z voxels of 0.25 m from z = 0
+    occ[10:18, 20:28, 36] = True                 # only the top face, z in [9.0, 9.25)
+    vox = ref.voxel_volumes(occ, np.array([0, 0, 0]), res, labels, count, seabed)
+    assert vox[0] == pytest.approx(64 * res ** 3)
+
+
+def _rot(yaw, roll=0.0):
+    cy, sy, cr, sr = np.cos(yaw), np.sin(yaw), np.cos(roll), np.sin(roll)
+    return np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1.0]]) @ np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+
+
+def test_perfect_map_on_undulating_seabed_scores_the_column_fill_ceiling(mods):
+    """Regression guard of the M1b scorer: a perfect voxel map (true tops snapped to voxel
+    centres) on a seabed that undulates like the evaluation world (0.9 m over ~30 m) must score
+    close to what the exact seabed gives — the 2.5D column-fill ceiling. The flat-disk opening
+    used before 2026-12-08 sank under such a seabed and fails this by a wide margin
+    (evaluation world: perfect map 0.64 vs ceiling 0.88; ball 0.82)."""
+    ref = mods["ref"]
+    res, radius = 0.3, 7.5
+    sea = lambda x, y: 10.0 + 0.45 * np.sin(2 * np.pi * x / 30.0) * np.cos(2 * np.pi * y / 26.0)
+    g = np.arange(-12.0, 12.0 + 1e-9, 0.2)
+    X, Y = np.meshgrid(g, g, indexing='ij')
+    V = np.c_[X.ravel(), Y.ravel(), sea(X, Y).ravel()]
+    idx = np.arange(len(g) ** 2).reshape(len(g), len(g))
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
+    terrain = V[np.r_[np.c_[a, b, c], np.c_[a, c, d]]]
+    objects, truths = [], []
+    for (v, f), R, xy, half_height, volume in (
+            (ref.box_mesh((2.0, 1.0, 1.0)), _rot(0.35), (-6.0, -6.0), 0.5, 2.0),
+            (ref.box_mesh((1.2, 1.2, 0.6)), _rot(0.0), (-3.75, 0.0), 0.3, 0.864),
+            (ref.sphere_mesh(0.6), _rot(0.0), (3.75, 6.5), 0.6, 4 / 3 * np.pi * 0.6 ** 3),
+            (ref.cylinder_mesh(0.3, 3.0), _rot(0.6, np.pi / 2), (0.0, -4.0), 0.3, np.pi * 0.09 * 3.0),
+            (ref.cylinder_mesh(0.5, 1.5), _rot(0.0), (6.0, -3.0), 0.75, np.pi * 0.25 * 1.5)):
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = (xy[0], xy[1], sea(*xy) - half_height)          # resting on the seabed
+        objects.append(ref.place_mesh(v, f, 1.0, T))
+        truths.append(volume)
+    key_min, shape = np.array([-40, -40]), (80, 80)
+    top = ref.column_top(ref.sample_surface(np.concatenate([terrain] + objects), 100.0), key_min, shape, res)
+    top = (np.floor(top / res) + 0.5) * res                          # a perfect voxel map
+    exact_bed = ref.column_top(ref.sample_surface(terrain, 100.0), key_min, shape, res)
+    labels = ref.footprint_labels(objects, key_min, shape, res)
+
+    def m1b(seabed):
+        return ref.volume_accuracy(ref.height_volumes(top, seabed, labels, len(objects), res), truths)
+
+    ceiling_acc, ceiling = m1b(exact_bed)
+    _, ball = m1b(ref.seabed_from_top(top, radius, res))
+    r = int(np.ceil(radius / res))
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    disk = xx * xx + yy * yy <= (radius / res) ** 2
+    eroded = ndimage.minimum_filter(np.where(np.isnan(top), np.inf, -top), footprint=disk, mode='constant',
+                                    cval=np.inf)
+    eroded = np.where(np.isinf(eroded), -np.inf, eroded)
+    flat_bed = -ndimage.maximum_filter(eroded, footprint=disk, mode='constant', cval=-np.inf)
+    _, flat = m1b(flat_bed)
+    assert 0.80 < ceiling < 0.90                  # the 2.5D ceiling of this scene (0.85)
+    assert ball >= ceiling - 0.07                 # the scorer's own seabed costs little (0.81)
+    assert flat <= ceiling - 0.15                 # the bug this guards against (0.63)
+    # 2.5D caveat: the sphere and the lying pipe are overstated even with the exact seabed
+    est = ref.height_volumes(top, exact_bed, labels, len(objects), res)
+    assert est[2] > 1.05 * truths[2] and est[3] > 1.05 * truths[3]
+
+
+def test_m1b_terms_split_coverage_height_and_seabed(mods):
+    ref = mods["ref"]
+    res = 0.25
+    gt_top = np.full((40, 40), 10.0)
+    gt_top[10:18, 20:28] = 9.0                                  # 2 m x 2 m x 1 m box: 4 m^3
+    gt_bed = np.full((40, 40), 10.0)
+    labels = np.zeros((40, 40), int)
+    labels[10:18, 20:28] = 1
+    map_top = gt_top.copy()
+    map_top[10:14, 20:28] = np.nan                              # half the footprint never seen
+    map_top[14:18, 20:28] = 8.5                                 # the seen half 0.5 m too high
+    map_bed = np.full((40, 40), 10.2)                           # the map's seabed 0.2 m too deep
+    t = ref.height_volume_terms(map_top, map_bed, gt_top, gt_bed, labels, 1, res)
+    assert t['truth_hf'][0] == pytest.approx(4.0)
+    assert t['coverage_loss'][0] == pytest.approx(2.0)
+    assert t['height_error'][0] == pytest.approx(0.5 * 2.0)
+    assert t['seabed_error'][0] == pytest.approx(0.2 * 2.0)
+    assert t['observed_fraction'][0] == pytest.approx(0.5)
+    est = ref.height_volumes(map_top, map_bed, labels, 1, res)[0]
+    assert est == pytest.approx(t['estimate'][0])
+    assert est - t['truth_hf'][0] == pytest.approx(t['seabed_error'][0] + t['height_error'][0] - t['coverage_loss'][0])
+
+
+def _box_triangles(lo, hi):
+    (x0, y0, z0), (x1, y1, z1) = lo, hi
+    v = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], dtype=float)
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    return v[np.array([t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))])]
+
+
+def test_known_object_footprints_label_their_columns(mods):
+    ref = mods["ref"]
+    res = 0.25
+    a = _box_triangles((0.05, 0.05, 9.0), (0.95, 0.95, 10.0))     # 1 m x 1 m -> 4 x 4 cells
+    b = _box_triangles((2.05, 1.05, 9.5), (2.45, 1.95, 10.0))     # 0.5 m x 1 m -> 2 x 4 cells
+    c = _box_triangles((2.6, 3.1, 9.0), (3.1, 3.35, 10.0))      # covers parts of 3 x 2 cells, 2 centres
+    labels = ref.footprint_labels([a, b, c], np.array([0, 0]), (20, 20), res)
+    assert (labels == 1).sum() == 16 and (labels == 2).sum() == 8
+    assert labels[0, 0] == 1 and labels[8, 4] == 2 and labels[5, 5] == 0
+    assert (labels == 3).sum() == 2 and labels[10, 12] == 3 and labels[11, 12] == 3 and labels[12, 12] == 0
+
+
+def test_primitive_meshes_enclose_their_volume(mods):
+    ref = mods["ref"]
+    v, f = ref.box_mesh((2.0, 1.0, 0.5))
+    assert ref.closed_volume(v, f) == (pytest.approx(1.0), True)
+    v, f = ref.cylinder_mesh(0.5, 1.5)
+    vol, closed = ref.closed_volume(v, f)
+    assert closed and vol == pytest.approx(np.pi * 0.25 * 1.5, rel=2e-3)     # 64-gon: 0.16 % short
+    v, f = ref.sphere_mesh(0.6)
+    vol, closed = ref.closed_volume(v, f)
+    assert closed and vol == pytest.approx(4 / 3 * np.pi * 0.6 ** 3, rel=1e-2)
+    # an open surface is flagged, not trusted
+    assert ref.closed_volume(v, f[:-5])[1] is False
+
+
+def test_mask_scores(mods):
+    ref = mods["ref"]
+    a = np.zeros((4, 4), bool)
+    a[:2] = True
+    b = np.zeros((4, 4), bool)
+    b[1:3] = True
+    s = ref.mask_scores(a, b)
+    assert s["precision"] == pytest.approx(0.5) and s["recall"] == pytest.approx(0.5)
+    assert s["iou"] == pytest.approx(1 / 3) and s["area_accuracy"] == pytest.approx(1.0)

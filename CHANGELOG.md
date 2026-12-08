@@ -4,7 +4,234 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- **옛 루프 탐색(NSSM)과 옛 PCM 큐 삭제 — 새 루프 모듈로 바꿈 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」 ·
+  「루프는 켜야하지 않겠나」)**. 문은 `loop.enable` 하나이고 기본은 켬이다(아래 Added 첫 줄).
+  - 코드: `SLAMNode.add_nonsequential_scan_matching`, `Localization.initialize_nonsequential_scan_matching`(SHGO 전역
+    탐색 — numpy 전역 난수를 써서 재생을 비결정적으로 만들던 것)과 `nssm_params`, `FactorGraph` 의 `nssm_queue` ·
+    `_trim_nssm_queue` · `add_loop_closure` · `verify_pcm` · `inflate_loop_cov` · `pcm_queue_size` · `min_pcm` ·
+    `loop_along_sigma_scale` · `last_clique_size` · `last_pcm_rows`, `update_graph` 의 「대기 루프가 있으면 전체 갱신」
+    분기(새 모듈은 루프를 넣은 뒤 모든 키프레임을 스스로 갱신한다). `find_cliques` · `create_robust_full_noise_model`
+    · `robust_loop_c`(`slam_loop_robust_c`)는 새 모듈이 쓰므로 남김. SSM 의 SHGO 초기화는 그대로.
+  - 파라미터: `nssm.*` 여덟 · `pcm_queue_size` · `min_pcm` · `slam_loop_along_sigma_scale`. 계수 줄의
+    `nssm_attempted` · `nssm_init_ok` · `nssm_icp_ok` 와 `[INSTR] loop src=…` · `[INSTR] pcm` 줄도 함께 — 새 모듈은
+    시도마다 `[LOOP]` 한 줄, 키프레임마다 `[INSTR] loop` 계수 줄을 남긴다. `pcm_accepted` 는 새 모듈이 센다.
+  - 시험: `test_localization_nssm_bounds.py` · `test_loop_cov_inflation.py`, `test_factor_graph.py` 의
+    `add_loop_closure` · `verify_pcm` · NSSM 큐 시험 여섯.
+  - 근거: 평가 녹화 라이브 재생에서 옛 탐색이 받은 루프의 69–91 % 가 정답에서 1 m 넘게 어긋났다(A-r1 182 중 125,
+    B-r1 89 중 81, 평가 전용). 실 bag 프로파일은 `nssm.cov_samples: 0` 이라 PCM 이 어떤 쌍도 견주지 못해 루프를
+    받을 수 없었다.
+
+- **옛 경로와 쓰이지 않던 스위치 삭제 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」)** — 기본 동작은 그대로다.
+  어떤 프로파일(`slam.yaml` · `real_bag_overrides.yaml` · `v2_7_scenario_overrides.yaml` · `sim_eval_fusion.yaml`)도
+  아래 삭제 값을 기본과 다르게 설정하지 않아 **프로파일 동작 변경은 없다**(`sim_eval_fusion.yaml` 은 기본과 같은 세 줄만 걷음).
+  - **교체 경로**: `ssm.fuse_odometry` 삭제. ICP 가 항법을 대체하는 분기(새 포즈를 target * ICP 로 넣던 `else`)가 없어지고
+    융합(ICP 인자 + 항법 인자, 새 포즈는 항법 예측에서 시작)만 남는다.
+  - **고정 ICP 노이즈 · 점-점 Hessian**: `ssm.icp_covariance`(fixed · point_to_point · point_to_line) 삭제 — 그래프는
+    점-선 공분산만 쓴다. 점-점 Hessian 은 선택지에서만 빠지고 `[INSTR] kf` 의 `h` 칸(평가 도구가 읽는다)에는 남는다.
+  - **고정 항법 노이즈**: `odom_covariance`(fixed · random_walk) 삭제 — 항법 증분 공분산은 메시지 공분산 또는
+    `odom_noise_density`뿐이다. `odom_noise_density` 는 이제 항상 양수 셋이어야 한다(검증). `odom_heading_sigma` 가
+    random_walk 를 요구하던 검사도 걷음.
+  - **쓰이지 않던 스위치 셋**: `mapping.pose_source`(와 `DeadReckoningPoseView` · `mapping_keyframes` · 런치 인자
+    `mapping_pose_source`), `mapping_2d.fusion_mode`(와 `SonarMapping2D` 의 max 분기 · 런치 인자 `map_fusion_2d`),
+    `sonar.effective_range_max`(와 `utils/sonar.py` 의 `effective_range_geometry` · `crop_far_rows`, 특징 추출의 자르기,
+    semantic 결합 금지 검사, 런치 인자 `effective_range`). `launch/slam.launch.py` 의 `PARAM_ARGS` 와
+    `scripts/run_v2_7_scenario.sh` 의 `EFFECTIVE_RANGE` · `MAP_FUSION_2D` · `MAPPING_POSE_SOURCE` 도 걷음.
+  - 시험: `test_effective_range.py` · `test_dead_reckoning_pose_view.py` 삭제, `test_mapping_2d_accumulation.py` 의 max 융합 시험
+    넷 삭제, `test_fusion_default.py` · `test_scan_match_fusion.py` 는 삭제된 값 확인을 걷고 남은 배선(ICP 뒤 항법 인자가 새 포즈를 넣음)만 확인.
+    `P4_FLAGS.md` 의 max 중복 셀 · 행→거리 모형 두 항목도 그 기능과 함께 걷음.
+  - **지우지 못한 것**: `slam_odom_noise` · `slam_icp_noise` — 인자 노이즈 선택은 사라졌으나 이 두 값은 기본 경로에서 다른 역할로
+    쓰인다(SSM 전역 초기화 탐색 창과 비용 척도, 빈 구간의 항법 모델, 점-선 공분산 퇴화 시 대체, SSM 표본 공분산 하한(`ssm.cov_samples` > 0)과 공분산 없는 ICP 인자의 모델).
+    지우려면 그 역할을 새로 설계해야 해 기본 동작이 바뀐다. `yaml` 주석에 역할을 적음. 3D 지도의 파이썬 폴백도 그대로 —
+    파이썬 경로를 고정하는 시험 다섯 파일이 확장 없이도 도는 시험이라 지우면 확장 없는 환경의 시험이 깨진다.
+
+### Fixed
+
+- **지도 부피 M1b 의 지도 해저면을 문서대로 굴림공으로 (채점 결함, 점수가 내려감 — lead 결정 12-08 「정직한 숫자가 먼저」)**
+  (`eval/map_reference.seabed_from_top`). 문서(모듈 docstring, cam-b 설계 §4.1)는 「그 반경의 공이 표면 아래에서 굴러
+  닿는 곳」 이라 적었으나 코드는 평평한 원판(최소 · 최대 필터)이었다. 원판은 기울기 · 굴곡을 못 따라가 평가 세계의 해저면
+  (15 m 안에서 0.9 m 오르내림) 아래로 약 1 voxel 가라앉았고, **완벽한 voxel 지도를 0.64 로 매겼다**(정확한 해저면이면
+  0.88, box_flat −0.03). 이제 반경 7.5 m(설계 §4.1 에서 결과 전에 정한 값 그대로, 새 매개변수 없음)의 구면 구조 요소로 연다.
+  같은 완벽 지도가 0.82 다.
+  - **점수 변화(fused 지도, 기지물 9 개 M1b 평균, 옛 → 새)**: A-r1 정답 자세 0.767 → 0.623 · 융합 SLAM 0.756 → 0.646,
+    B-r1 0.792 → 0.756 · 0.773 → 0.707, A-r2 0.804 → 0.606 · 0.791 → 0.616(A-r2 의 SLAM 자세는 융합을 끈 판). 옛 값은 원판의 가라앉음이 지도 쪽 치우침
+    (A 경로: 먼 스테레오 깊이 퍼짐으로 해저면 판 윗면이 1 voxel 높음, B 경로: 소나 빈 공간 증거가 둥근 물체 꼭대기를 깎아
+    1 voxel 낮음)을 메운 값이었다. 지도 쪽 치우침은 다음 일이다(지도 다시 짓기 필요).
+  - **M1b 의 두 한계를 docstring 에 적음**: (1) 2.5D — 칸마다 지도 꼭대기에서 지도 해저면까지 채우므로, 밑이 빈 물체
+    (누운 관 · 구 · 누운 드럼)는 완벽한 지도도 크게 잡는다. 완벽 지도 상한은 이 해저면으로 0.82–0.85, 정확한 해저면으로
+    0.87–0.89(칸 0.1–0.3 m), 구는 0.68–0.82. (2) 기지물과 지도의 대응은 정답 발자국(칸 중심이 물체 아래인 칸)으로 한다 —
+    알려진 위치 · 모양이 칸을 고르고, 지도를 분할하지 않는다. 추정은 정답 높이를 읽지 않는다.
+  - **한 장면 메시만 주는 평가(`evaluate --mesh`, 보관 bag)는 정답 해저면도 이 함수로 구하므로 정답 자체가 크게 바뀐다 —
+    옛 `--mesh` 결과와 견줄 수 없다.** 공은 구조물 밑에서 반경 − √(반경² − w²)(w: 가장 가까운 해저면 칸까지 거리)만큼
+    오르므로, 넓은 구조물일수록 참 부피가 준다. 보관 cam-b 명령(infrastructure 메시, 배율 1.5, 영역 ±7.5 m, 0.3 m
+    격자)에서 구조물 17 → 8 개, 참 부피 합 147.9 → 47.9 m³, 가장 큰 구조물 129.0 m³(558 칸) → 37.7 m³(203 칸), 그 밑
+    해저면이 최대 3.41 m 오름(독립 검토 12-08 측정). 정답과 추정이 같은 정의를 쓰므로 M1b 자체는 일관되나, cam-b 의
+    `maps_1hz*` · `maps_smoke*` · `decomp_v1/v2` 등 옛 `--mesh` 결과는 다시 낼 수 없다.
+  - **`--seabed-radius` 의 뜻도 바뀜**: 작은 반경은 이제 물체 안으로 깎아 든다(반경 2 m 면 폭 2 m 물체 밑에서 0.27 m
+    오름, 원판은 0). 보관 `cam-b/new_a-r1/eval_center_r2.0_terraintruth` 는 같은 인자로 다시 낼 수 없다.
+  - 시험: `test_perfect_map_on_undulating_seabed_scores_the_column_fill_ceiling` — 평가 세계만큼 굴곡진 합성 해저면에
+    기지물 다섯, 완벽 voxel 지도의 M1b 가 정확한 해저면 상한(0.85)에서 0.07 안(0.81)이고 원판이면 0.15 넘게 떨어짐(0.63)을
+    확인한다. 다음 채점 결함이 여기서 드러난다. `test_box_on_flat_seabed_volume_and_split` 는 공의 성질(상자 밖 해저면은
+    그대로, 상자 밑은 활꼴 높이 안에서만 오름)로 고침.
+
 ### Added
+
+- **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
+  넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
+  DVL 메시지만 `velocity_covariance=[-1]*9` · `velocity=99` 로 다시 직렬화(`dvl_outage_relay.py` 와 같은 뜻). 끊김 시작을 미리 정한
+  규칙으로 고르는 `find_clear_outage.py`(첫 DVL stamp + 120 s 이후 첫 DVL stamp 중 고도 센서가 뒤 60 s 내내 ≥ 3.0 m). 추정 경로
+  코드 변경 없음. 시험 `test_eval_bag_tools.py`.
+
+- **평가 입력 bag 에 규격 편향 넣기 — `make_eval_bag.py --bias-mode {constant,deviation} --bias-seed N` (통합 판 12-08, 운영자 「편향 넣어」: 주 평가 입력은 현실적 센서 편향을 포함한다)**
+  — 시뮬레이터 잡음은 백색이라 추측항법이 비현실적으로 좋다. `stonefish_slam.eval.nav_bias` 의 실현(`realisations(mode, 1, seed)[0]`)과 데이터시트 크기(DVL
+  0.2 %, TRAX2 0.25 deg, FI200P 0.5 deg/h)를 그대로 쓰되(식은 import, 복사 없음) 추측항법 출력이 아니라 센서 메시지에 넣는다: DVL 속도 전 축 x (1 + s)
+  (공분산 -1 · 비유한 표본은 그대로), IMU 자세 q -> Rz(e) q (e = b0 + a1 cos(psi - phi) + d (t - t0), psi 는 편향 없는 상대 방위). R(psi + e)(1 + s)v =
+  (1 + s)R(e)R(psi)v 라 nav_bias 가 추측항법 궤적에 넣는 것과 같다. 편향 없는 경로는 원본 바이트 그대로. 추정 경로 코드 변경 없음.
+  시험 `test_eval_bag_tools.py`(실현 값 일치 · 합성 bag 왕복).
+
+- **확률 루프 클로저 (`core/loop_closure.py`, `loop.enable` 기본 켬 — 기본 동작 변경)**. 손 문턱 대신 자세 불확실도와
+  하나의 신뢰수준(`loop.confidence` 0.99, PCM 과 같은 값; FFT 시드 검정도 같은 값을 읽는다)으로 판정한다. 정답은
+  읽지 않는다(시험이 소스를 확인). 개발 갈래 `feat/loop-closure` 의 설계 · 측정은 krit 작업 폴더 `tracks/loop.md`.
+  - 자격: 과거 키프레임은 차량의 소나 자국이 그 자국을 한 번 완전히 벗어난 뒤에만 후보(자국 = 그 키프레임 점 거리
+    5~95 백분위 띠 × 수평 화각). 후보: 상대 자세 분포(두 주변 공분산의 독립 합) 아래 기대 자국 겹침(무향 변환)이
+    가장 큰 하나.
+  - 정합: 그래프 예측에서 시작한 점 겹침 f(x)(원천 점 중 ρ = 복셀/2 안에 대상 점이 있는 비율)의 국소 최대
+    (Nelder-Mead). 유의성: 함께 볼 수 없는 곳에 같은 탐색을 돌린 경험 귀무(서로 다른 값 99 개가 찰 때까지는 후보를
+    미뤘다가 그 풀로 검정, PCM 전 다시 검정).
+  - 공분산: −log f 의 헤시안(라플라스) × `loop.covariance_scale` 0.041. 눈금은 정답 없이 맞췄다 —
+    `scripts/loop_closure_offline.py --calibrate`: 키프레임마다 자료를 공유하지 않는 가장 가까운 앞 키프레임과 같은
+    정합을 하고, 항법만의 예측과 그 결합 공분산에 대한 혁신의 NIS 중앙값을 χ²₃ 중앙값에 맞춤(평가 녹화 셋: 0.038 ·
+    0.038 · 0.059, 묶어서 0.041).
+  - 검증: 그래프 예측 대비 χ²₃ 검정. 일관성: PCM(Mangelson 외 ICRA 2018 의 오차 공분산 — 두 측정 + 두 경로, iSAM2
+    결합 주변 공분산), 최소 개수 `loop.min_pcm` 4 는 자료를 공유하지 않는 루프 수로 센다, 창 = max(`loop.pcm_window`,
+    min_pcm × source_frames) = 20. 뒤단 Cauchy `slam_loop_robust_c` 3.0.
+  - `FactorGraph.update_graph` 는 ISAM2 갱신이 실패하면 False 를 돌려준다(그때 루프는 들어간 것으로 세지 않는다).
+  - 덤프(`loop.dump_path`)와 `scripts/loop_closure_offline.py`(같은 그래프를 다시 풀어 변형을 같은 입력에서 견줌,
+    `--nav-bias` · `--calibrate` · `--cov-scale`).
+  - 프로파일: `slam.yaml` 의 `loop:` 블록. **`real_bag_overrides.yaml` — 실데이터 동작 변경**: 옛 탐색(켬, 5 키프레임마다,
+    `cov_samples 0` 이라 루프를 받을 수 없던 상태) 대신 새 모듈이 키프레임마다 시도하고 루프를 넣을 수 있다.
+    `loop.source_frames: 3` 은 옛 값 그대로이고, 눈금은 같은 source_frames 3 에서 같은 방법으로 맞춘
+    `loop.covariance_scale: 0.065`(시뮬 세 녹화 묶음, 녹화별 0.057 · 0.079 · 0.086 — 쌓는 프레임 수가 헤시안을
+    바꾼다). 실소나에서는 맞추지 않았다 — 실 bag 덤프에 `--calibrate` 로 다시 맞출 것. v2.7 프로파일은
+    `loop.enable: false`(옛 `nssm.enable: false` 그대로, 판정 대기). 런치 모드 프리셋(localization · mapping)도
+    `loop.enable: False`.
+  - 판정(오프라인, 같은 덤프 다시 풀기, 세 평가 녹화 × 무편향 + eval-loc 항법 편향 8 실현 = 27 판, P 코어):
+    **명백히 틀린 루프 0**(라벨 모호 5 — A-r1 의 같은 쌍, 정답 방위가 −120°/s 로 도는 순간). 같은 27 판에서 검토
+    고침 · 눈금 1 판은 틀린 루프 11 개였다. 받음 A-r1 0–39 · A-r2 13–18 · B-r1 0(짧은 경로 57 키프레임: 귀무 풀이
+    키 37 에야 차고 서로 독립인 루프 4 개를 모으지 못함). 편향 DR 대비 개선도는 deviation 에서 매끈 최대 +0.27 ·
+    인과 +0.17, 루프 끔 대비 가장 나쁜 변화 −0.048 · −0.019(constant 1 · 3, 평균 오차로 0.007 · 0.004 m). 덤프는
+    통합 판 이전 추측항법의 녹화 재생이라 통합 판 그대로의 수치가 아니다.
+
+- **옛 루프 탐색(NSSM)을 기본에서 끔 (기본 동작 변경, 통합 판 12-08)** — `slam.yaml` `nssm.enable: false`. 평가 녹화의
+  라이브 재생에서 받은 루프 대부분이 틀렸고(A-r1 182 개 중 125 개, B-r1 89 개 중 81 개가 정답에서 1 m 넘게 어긋남 —
+  평가 전용 측정), 융합 기본값의 평가는 모두 끈 채로 했다. 대체할 확률 루프 모듈은 아직 합치지 않았다.
+  `real_bag_overrides.yaml` 은 예전대로 켬을 명시하고, v2.7 프로파일은 원래 꺼져 있었다.
+  → 같은 날 새 루프 모듈로 바꾸고 NSSM 을 지움(위 Added 첫 줄, Removed 첫 줄).
+
+- **평가 · 위치 갈래** (`feat/eval-localization`, 2026-12-07~08). B1 · 추측항법 고침 셋 · 공분산 배선 · 항법 구독 ·
+  **융합 기본값**(아래 굵은 줄들)을 빼면 기본값은 모두 기존 동작이다. 측정과 근거는 krit 작업 폴더 `tracks/eval-loc.md`:
+  - `stonefish_slam/eval/` — 오프라인 평가. 궤적: N1(끝 오차 ÷ 정답 경로 길이) · N2(5·10·20·50 m 구간
+    상대 오차) · N3 · R(τ 0.25·0.5·1·2 m, 방위 5°) · ATE · 방위 RMSE, 정렬 first(주) · umeyama · none.
+    지도: M1 부피 정확도 · F-score@τ · Chamfer · 체적 IoU · `compare_maps`(T1 형상 정답 · T2 정답 자세
+    지도). 정답은 기록된 bag 토픽에서만 읽는다(`python3 -m stonefish_slam.eval`). 첫 v2.7 재생의
+    `metrics.py` 를 옮긴 것으로 그 결과를 최대 차 2.8e-13 으로 재현한다
+  - **B1 (기본 동작 변경)** 시뮬 기본 입력이 정답 `/bluerov2/odometry` 에서 추측항법 `/dead_reck/odom`
+    (IMU + DVL + 압력)으로 바뀐다. `slam.launch.py` 는 yaml 프로파일들의 `odom_topic` 이 그 토픽일 때만
+    `dead_reckoning_node` 를 띄운다(인자 `dead_reckoning`, 빈 값 = 자동). 추측항법 노드의 정답 구독은
+    `gt_compare_topic`(기본 '')으로 옵트인
+  - **추측항법 센서 읽기 셋 (동작 변경)**: DVL 속도를 센서→동체로 돌린다(`dvl_mount_rpy`, 시뮬 DVL 은
+    아래 향 rpy 3.14 0 0 이라 y · z 가 반대였다), IMU 장착을 실제로 적용하고 roll +90° 하드코딩을 뺀다
+    (`imu_pose`, 시뮬 0), 압력 기준을 센서 속성으로(`pressure_reference`, Stonefish 는 게이지 — 깊이가
+    10 m 얕았다). 장착값은 시험이 `bluerov2.scn` 에 묶는다. tilt30-shallow 추측항법 단독 ATE 0.350 →
+    0.049 m, 깊이 오차 −10.07 → +0.016 m, roll 오차 90° → 0°
+  - **추측항법 IMU 짝 (동작 변경)**: DVL 표본마다 IMU 자세를 그 stamp 에서 보간한다(SLAM 의 소나–항법 짝과
+    같은 `core/lignav.py` `SonarNavPairer`, 회전 slerp). 근사 동기화기(slop 0.1 s)는 추측항법 노드에서 사라진다.
+    그 동기화기 아래에서 추측항법 방위는 회전 중 늦었다 — 2026-12-08 평가 녹화 셋에서 방위 오차를 요 각속도에
+    맞추면 지연 36 · 44 · 50 ms(상관 −0.76 · −0.88 · −0.92), 회전 중 방위 오차 1.0 · 1.5 · 1.2° 대 직진 0.26°.
+    IMU 구독은 KEEP_ALL. IMU 끊김은 DVL 표본을 버리지 않고(끊김을 건너 slerp), 버퍼보다 오래된 DVL 표본은
+    버린다. 시험 `test_dead_reckoning_imu_pairing.py`(일정 요 각속도에서 지연 0, ±π 감김 포함)
+  - **추측항법 걸음 변위를 가운데 방위로 (동작 변경)**: DVL 걸음(0.2 s)의 동체 변위를 걸음 양 끝 방위의
+    가운데로 돌린다(`core/nav_covariance.py` `step_displacement`, 중점 규칙 — 속도 사다리꼴과 같은 2차).
+    걸음 시작 방위로 돌리면 회전 중 변위 방향이 dt/2 = 0.1 s 늦는다(1차). 시험
+    `test_dead_reckoning_step.py`: 원 궤적에서 길이 오차가 해석 한계 (ω dt)²/24 안, dt 를 반으로 하면 오차
+    약 1/4(시작 방위 판은 약 1/2)
+  - **ICP 배율 다시 맞춤 (기본값 변경)**: `ssm.icp_covariance_scale` 756.4 → 970.7(`slam.yaml` ·
+    `sim_eval_fusion.yaml`). 같은 정답 없는 혁신 일관성 규칙(앞 절반, χ²₃ 중앙값)을 새 추측항법(22157e1)의
+    eval-a-r1 에서 — 설정 녹화. 옛 값은 09-02 h2-sim-base-1 · 옛 추측항법(eval-a-r1 에서 옛 추측항법으로는 887).
+    오프라인 융합(루프 없음)의 새 추측항법 대비 개선도는 무편향 A-r1 −0.21 → −0.19, B-r1 −0.42 → −0.38,
+    A-r2 +0.20 → +0.19 로 거의 그대로 — 루프 없는 융합은 새 추측항법보다 두 녹화에서 나쁘다
+  - `ssm.fuse_odometry`(기본 false) — ICP 가 성공해도 항법 증분 인자를 같은 키프레임 쌍에 함께 넣는다.
+    false(기존)는 ICP 가 항법을 **대체**하고, 루프가 없으면 그래프가 사슬이라 공분산과 무관하게 ICP
+    증분의 합성이 해가 된다(v2.7 에서 SLAM 방위 RMSE 20° 대 항법 0.08° 의 원인)
+  - `ssm.icp_covariance`(fixed · point_to_line · point_to_point) · `ssm.icp_covariance_scale` ·
+    `ssm.icp_robust_c`(Cauchy, 2.3849 = 95 % 효율 상수), `odom_covariance`(fixed · random_walk) ·
+    `odom_noise_density` — 원리적 잡음 모형 노브. 값은 프로파일이 출처와 함께 준다
+  - `[INSTR] kf` — 순차 정합마다 두 키프레임 시각 · 항법 증분 · ICP 결과 · 시드 · 채택 · 두 헤시안 공분산
+  - 융합(`ssm.fuse_odometry: true`)일 때 새 키프레임의 초기값을 ICP 결과가 아니라 항법 예측으로 넣는다.
+    ISAM2 는 넣은 값에서 선형화하므로, ICP 결과에서 시작하면 ICP 인자의 잔차가 0 이라 강건 커널이
+    작동하지 않았다(재생 v27-arm-1 에서 확인)
+  - `stonefish_slam/eval/noise_calibration.py` — 융합 잡음 모형의 값을 기록에서 정한다: 기준 궤적이
+    있으면 항법 랜덤워크 밀도 q 와 median NEES 배율, 없으면 혁신(항법 증분 − ICP 증분)의 median NIS
+    일관성으로 ICP 배율(`python3 -m stonefish_slam.eval.noise_calibration`). 수조 · 실해역 재보정 경로
+  - `odom_heading_sigma`(기본 0 = 끔) — 항법이 **절대 방위**(AHRS · INS)를 줄 때 키프레임마다 방위 단항
+    인자를 넣고 항법 증분은 위치만 묶는다. 절대 방위의 오차는 묶인 백색이라 두 키프레임 차의 분산이
+    간격과 무관한 2σ² 인데, 증분(랜덤워크)으로 넣으면 치우친 ICP 가 방위를 끌고 간다(시험: 120 키프레임,
+    ICP 치우침 0.3°/키프레임에서 증분 모형 27° 대 단항 0.3°)
+  - `stonefish_slam/eval/nav_bias.py` — 평가 조건: 기록된 추측항법 궤적에 실기 규격의 계통 오차(DVL 축척
+    0.2 % · 방위 0.25° · 방위 표류 0.5°/h)를 오프라인으로 넣는다. Stonefish 잡음은 백색뿐이라 시뮬 추측항법이
+    실기보다 덜 표류하기 때문이다. 방위 0.25° 는 일정 편향(`constant`)과 방위에 따른 한 주기 지자기
+    편차(`deviation`) 두 모드로 나눈다. 일정 편향은 추측항법이 시작 방위를 0 으로 두고 평가가 첫 자세를
+    맞추므로 지표에서 정확히 지워진다 — `constant` 는 사실상 축척 · 표류만 보고, 남는 방위 오차는 편차다
+    (왕복 경로에서 다리마다 부호가 바뀌어 경로 길이에 비례해 쌓인다). 실현값은 시드로 고정해 갈래마다 같은
+    오차로 그래프를 다시 푼다(`python3 -m stonefish_slam.eval.nav_bias BAG --mode deviation --out-dir D`).
+    추정기에는 들어가지 않는다
+  - **추측항법 → SLAM 공분산 배선 (동작 변경, 융합 경로)** — `core/nav_covariance.py`: 추측항법이 걸음마다
+    수평 위치 공분산을 표준 선형 전파로 쌓는다. DVL 표본이 유효하면 그 속도 공분산(메시지가 주면 그 값,
+    0 이면 규격 `dvl_velocity_spec`), 유효하지 않으면(메시지 공분산 −1 · 비유한 · 범위 초과 — 노드는 마지막
+    유효 속도를 유지) 거의 등속 모형(Bar-Shalom 외 2001, 6 장)으로 속도 오차가 랜덤워크
+    (`dvl_hold_acceleration_density`)로 자라고, 절대 방위 백색 오차(`imu_heading_sigma`)가 걸음 변위를 옆으로
+    돌린다. `/dead_reck/odom` 의 pose.covariance(x · y, yaw)로 내고, slam 융합 경로는 키프레임 증분의 위치
+    공분산을 P(t_j) − P(t_i) 를 앞 키프레임 좌표로 돌린 값으로 쓴다 — 보고가 없으면(`/lig_nav`) q 랜덤워크.
+    DVL 이 끊기면 그래프가 항법을 덜 믿게 된다. 유지 밀도는 정답 없이 기록에서 정한다
+    (`eval.noise_calibration.velocity_hold_density`), DVL 끊김 시험 조건 `eval.nav_bias.apply_dvl_outage`
+  - **항법 구독이 표본을 잃지 않게 (동작 변경)** — `odom_qos_profile` 을 KEEP_ALL 로. 키프레임을 처리하는 동안
+    단일 스레드 실행기가 돌지 않아, 깊이 20 이력은 그보다 긴 멈춤마다 항법 표본을 잃었고 짝짓기는 그 구멍을
+    항법 끊김으로 보고 소나 프레임을 버렸다(평가 녹화 런마다 77 ~ 207 프레임, 기록된 항법 흐름에는 없는 틈).
+    항법 메시지는 작고 짝짓기가 정해진 창만 들고 있으므로 읽는 쪽에서 버릴 까닭이 없다. 소나는 깊이 20 유지.
+    아래 「v2.7 통합 시나리오 이식」 의 KEEP_ALL 과 같은 변경이다 — 두 브랜치가 따로 넣었고, 합칠 때 주석 · 시험을 하나로 맞췄다
+  - **융합이 기본값 (기본 동작 변경, 2026-12-08)** — `slam.yaml`: `ssm.fuse_odometry: true`,
+    `ssm.icp_covariance: point_to_line` × 970.7(정답 없는 혁신 보정 — 처음 756.4, 추측항법 고침 뒤 위의 「ICP 배율 다시 맞춤」), `ssm.icp_robust_c: 2.3849`,
+    `odom_covariance: random_walk`(추측항법이 공분산을 주면 그 값, 없으면 q [1.12e-3, 1.0e-3, 6.17e-3] —
+    평가 장면의 장비 규격), `odom_heading_sigma: 4.36e-3`(TRAX2 0.25°). 세 평가 녹화에서 융합 ≥ 대체
+    (대체는 추측항법보다 20–40 배 나쁨), DVL 끊김에서 +0.76 ~ +0.87. v2.7 은 `v2_7_scenario_overrides.yaml`
+    에 자기 값(q · ICP 배율 보정). 옛 대체 경로와 고정 잡음은 코드에 남기고 지울 후보로 적음(운영자 승인
+    대상). `config/sim_eval_fusion.yaml` 은 이제 기본값과 같다 — 시험이 둘을 묶는다
+
+- **카메라 상대 운동 요인** (`core/visual_odometry.py` · `core/camera_vo_input.py`, `camera_vo.enable` 기본 끔, `feat/camera-vo-factor`, 2026-12-08) — 키프레임 쌍마다 카메라 몸체 Pose2 증분 + 추정 공분산(x `cov_scale`)을 Cauchy(2.3849) BetweenFactorPose2 로 넣는다. 실행 경로에 GT · 장면 모델 없음(영상 · CameraInfo · 장착값 · 추측항법 자세만). 스테레오: ORB 상호 최근접 짝, 옥타브별 잡음(ORB-SLAM 의 층별 정보) · 좌우 행 잔차로 잰 잡음, 역깊이 점, RANSAC EPnP 초기값, 두 시점 스테레오 번들 조정(LM, Schur 소거), 공분산 s^2 sigma^2 S^-1. 좌우 영상 시각이 다르면(보관 시뮬 bag: 우 영상이 32 ms 먼저) 그 사이 몸체 이동을 추측항법으로 넣는다. 영상 시각 ↔ 키프레임 시각은 추측항법으로 옮긴다. 단안: MAGSAC++ 기본행렬 → yaw 만. 보관 스테레오 bag 오프라인(V4, GT 는 평가에만, `tools/camera_vo_offline`): 1.5 s 쌍 290 개 중 192 개 성공, 병진 오차 중앙 6 cm(이동 0.73 m), yaw 0.15°, 축척 1.000, 시차는 메시 광선 대비 편향 0.02 px. NEES 중앙 10(기대 2.4) — 공분산이 아직 약 4 배 낙관적이라 `cov_scale` 을 추측항법 대비 혁신으로 정답 없이 맞춘다. 영상 시각은 GT 대비 약 −75 ms 늦게 찍힌다(`time_offset`)
+- **카메라 · 소나 3D 지도의 확률 통합과 지도 평가** (`feat/camera-sonar-map`, 밤샘 cam-b). 센서별
+  역센서모형으로 같은 voxel 격자에 로그 오즈 증거를 쌓고 더한다. 손 문턱이 없다. 노드 배선은 아직
+  없고 오프라인 스크립트로 쓴다:
+  - `core/evidence_grid.py` — octomap 키 정렬의 조밀 증거 격자, `fuse`(채널 합), 판정 사후 0.5,
+    사전 p0 = 해상도 / 측정 거리 중앙값. 한 프레임의 voxel 평균은 격자 전체 bincount 로 낸다(정렬 없음)
+  - `core/stereo_depth.py` — 좌우 촬영 시각 차(시뮬 34 ms)를 IMU 각속도 · DVL 속도로 보정해 정류,
+    SGBM 양방향, 좌우 일관성 혼합 EM 으로 sigma_d 와 화소별 오정합 확률. 카메라 장착은 호출자가
+    준다(시뮬 오른쪽 CameraInfo 의 Tx = 0 을 타지 않는다)
+  - `core/camera_ism.py` — 첫 표면 거리 = (1 − eps) 가우스 + eps 균일인 광선 모형
+  - `core/sonar_ism.py` — 세기 혼합(잡음 · 에코) EM, 고각 호의 voxel 수로 정한 반사 확률, 첫 귀환
+    빔 모형. `prior_map=` 를 주면 호를 지도 사후확률로 나눠 갖는 순차 갱신(통합 지도를 주면 카메라가
+    소나 고각을 정하는 융합). FLS 빔 배치 · 장착은 장면 파일의 `<specs>` · `<origin>` 에서 읽는다
+    (`FlsGeometry.from_mounting`, 손 상수 아님 — v2.7 장면은 FLS 가 10° 아래, 우리 장면은 30°)
+  - `eval/map_reference.py` — 장면 메시 → 높이장 · 굴림공 해저면 · 구조물 · 실제 부피, M1a · M1b ·
+    2D 마스크 점수(평가 전용). 기지물 목록(종류 · 자세 · 메시 · 부피)이 있으면 그 메시 발자국과
+    부피를 M1 정답으로 쓴다(`footprint_labels`, evaluate `--scene`). 목록은 `scene` 부속 명령이
+    Stonefish 세계 파일의 static 에서 만든다(기본 도형은 정확한 부피, 모델은 닫힌 메시 부피 — 닫히지
+    않은 메시는 표시). `eval/mapping.py` 는 평가·위치 갈래 사본(재적재 때 대체)
+  - `scripts/camera_sonar_map.py` — 추출한 bag 프레임 + 자세(slam | dr | gt)로 지도 생성(build),
+    정답 메시 대비 평가(evaluate). 지도 자세의 깊이 · roll · pitch 는 압력 · IMU 에서 직접 쓴다 —
+    시뮬에서 `dead_reckoning_node` 의 z 는 약 −10 m(게이지 압력에서 대기압을 뺌), roll 은 +90° 어긋난다
+  - 시험 `test_camera_sonar_map.py` 19 개(합성 평면 · 바닥 깎기 · 상자 부피 · 잡음 모형 복원 · 호 나눔 ·
+    시간 보정 · 장면 장착 읽기 · 기지물 발자국 · 기본 도형 부피)
 
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 기존 동작이다
@@ -105,7 +332,14 @@ All notable changes to this project will be documented in this file.
   `set_parameters` 기하와 콜백 자르기까지).
 - **노드가 실시간보다 느리다.** KEEP_ALL 이면 항법을 잃지는 않지만, 노드가 실시간보다 느린 동안은 DDS
   읽기 큐와 대기 소나 프레임이 늘어난다(코드로 막지 못한다). v2.7 120 s 재생 끝에 소나 307 프레임이
-  대기 중이었다. 고칠 길은 항법 · 소나 구독을 처리와 분리하는 다중 스레드 실행기(콜백 그룹)다.
+  대기 중이었다. 출력(`/slam/odom` · `/slam/pose`)은 다중 스레드 실행기의 별도 콜백 그룹으로 처리에서
+  떼었다(Changed 「SLAM 자세 출력을 항법 속도로」). 처리 자체(소나 프레임 · 키프레임)는 아직 실시간보다 느리다
+  (평가 녹화 B 라이브: 소나 6206 프레임 중 3650 을 짝지음).
+- **출력 도착 지연 (GIL).** 출력 자세의 stamp 는 빠짐없이 항법 속도지만, 키프레임 처리 스레드가 GIL 을 쥔 동안
+  출력 스레드가 기다린다. 평가 녹화 B 라이브 1 판: 같은 stamp 의 추측항법 도착보다 중앙 1 ms · p99 0.37 s · 최대
+  1.35 s 늦음(0.25 s 넘는 묶음 15 개; 가장 큰 셋은 처리 스레드가 쉬지 않고 프레임을 처리하던 때). 첫 판(항법 두 번
+  구독, 처리한 프레임이 적음)은 최대 0.28 s 였다. `cpp/cfar.cpp` · `cpp/pcl.cpp` 바인딩은 계산 중
+  GIL 을 놓지 않는다(`ray_processor.cpp` 만 놓음). 어느 호출이 지연을 만드는지는 재지 않았다.
 - **`PoseBuffer` 시각 되감김의 한계.** 30 s 버퍼 안에서 되감긴 시각은 비워지지 않고 순서 어긋남으로
   무시된다. 비운 뒤에도 `SonarNavPairer._pending` 에 남은 옛 소나 프레임이 앞을 막을 수 있다. 노드를 매번
   새로 띄우는 `run_v2_7_scenario.sh` 에서는 닿지 않는다.
@@ -126,6 +360,48 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **루프 PCM 의 최소 개수 `loop.min_pcm` 4 를 확률 상한에서 유도 (기본 동작 변경, 통합 판 12-08)** — 파라미터 `loop.min_pcm` 삭제.
+  자료를 공유하지 않는 루프의 최소 개수 k 는 C(W, k)·α^k ≤ α 를 만족하는 가장 작은 수다(W = PCM 창, α = 1 − `loop.confidence`;
+  틀린 루프 k 개가 창 안에서 각각 유의성을 우연히 통과해 서로 일관일 확률의 보수적 상한 — 신뢰수준 · 창에서 값이 나오고 손으로 고른 수가
+  없어진다). W = 20, α = 0.01 이면 k = 3(k = 2 는 0.019, 3 은 0.0011). `loop.pcm_window` 기본은 10 → 20 이다(쓰이던 창은
+  max(10, 4 × 5) = 20 으로 그대로). `scripts/loop_closure_offline.py --min-pcm` 은 실험용 덮어쓰기로 남고 기본은 유도값.
+  판정과 수치는 krit 작업 폴더 `tracks/loop.md` §12.8.
+
+- **SLAM 자세 출력을 항법 속도로 (동작 변경)** (`feat/slam-nav-rate-output`, 12-08). `/stonefish_slam/slam/odom` ·
+  `/slam/pose` 를 소나 처리 흐름이 아니라 항법 표본마다 낸다. 자세 = 최신 최적화 키프레임 자세 ⊕ (그 키프레임
+  시각의 항법 ⊖ 지금 항법)(SE(2), REP-105 의 map→odom 보정과 같은 꼴), 높이 · roll · pitch 는 항법 표본의 것 —
+  옛 출력이 키프레임 아닌 소나 프레임에 계산하던 식 그대로다(`core/nav_rate_output.py`). 보정은 처리가 끝난
+  프레임마다(최적화가 키프레임을 옮기면) 바뀐다. stamp 는 항법 표본의 것(전에는 소나 프레임), 공분산은 전과 같이
+  최신 키프레임의 것. 항법 구독(KEEP_ALL, 하나)이 자기 콜백 그룹에서 출력을 내고 표본을 대기열(deque)에 넣으며,
+  기본 그룹의 소나 콜백이 프레임을 짝에 넣기 전에 그 대기열을 도착 순서대로 비운다. `main()` 은 두 스레드
+  `MultiThreadedExecutor`. 소나–항법 짝과 키프레임 처리(피처 · FFT · ICP · 그래프 · 루프 · 카메라)는 기본 그룹
+  한 스레드에서만 돈다 — 두 그룹이 나누는 것은 잠금 하나로 지키는 기준(키프레임 자세 · 그 항법 자세 · 공분산),
+  항법 대기열(생산자 하나 · 소비자 하나), 한 번 정해지면 안 바뀌는 LIGnav 기준 T0 뿐이다. 옛 출력 경로는 남기지
+  않았다(스위치 없음).
+  까닭: 출력이 키프레임을 처리하는 동안 멈췄다 — 평가 녹화 B 라이브 재생에서 최대 3.5 s 끊긴 뒤 최대 2.1 m
+  건너뛰었고, 6 분에 0.3 m 넘는 건너뜀이 107 번이었다(운영자가 영상에서 본 「갑자기 확확 꺾이는」 곳).
+  라이브 재생 B(P 코어, 기본 프로파일, 판마다 1 번 — 효과 주장 아님, 재생은 e9b49a8 로 rebase 하기 전 판):
+  고치기 전(integ-b1-2) `/slam/odom` 8.24 Hz · stamp 최대 간격 3.67 s · 0.3 m 넘는 걸음 102 번(최대 1.89 m) →
+  5.00 Hz · 0.22 s · 0 번(최대 0.145 m) — 셋 다 추측항법 `/dead_reck/odom` 과 같다. 보정(SLAM − 추측항법)은 출력
+  사이에 최대 3 mm 움직였다. 짝지은 소나 프레임 2915 → 3650(녹화 6206 중), 키프레임 145 → 155, 짝 대기 넘침
+  0 → 4. 평균 위치 오차(정답은 평가에만)는 SLAM 0.015 m 대 추측항법 0.014 m(항법 stamp 에서; 고치기 전 0.033 대
+  0.030 은 소나 stamp 에서라 절대값끼리는 견줄 수 없다). 항법을 두 번 구독(기본 그룹에 짝용 하나 더)한 첫 판은
+  실행기가 준비된 구독을 만든 순서로 내놓아 프레임이 밀린 동안 소나가 차례를 가져갔고, 짝 쪽 항법이 늦어
+  짝 대기 중앙 4 → 9 · 넘침 82 · 프레임 2595 였다.
+  시험 `test_nav_rate_output.py`(옛 출력과 비트 같음 · 경쟁 읽기 · 스레드 간 대기열 · 배선 AST · 콜백).
+
+- **FFT 시드 게이트를 χ² 검정으로 (동작 변경)** (`fix/fft-gate-chi2`, 카메라 가 갈래, 12-08). FFT 위치를
+  추측항법 증분과 고정 거리(`fft_localization.max_position_error` 0.25 m, real bag 1.0 m)로 견주던 것을
+  d² = (FFT − 추측항법)ᵀ (Σ_FFT + Σ_추측항법 증분)⁻¹ (FFT − 추측항법) ≤ χ²₂(`loop.confidence`, 0.99) 로 바꿨다.
+  Σ_추측항법 증분은 항법 인자와 같은 `_navigation_increment_cov`(추측항법이 낸 P(t_j) − P(t_i), 없으면 랜덤워크
+  q), Σ_FFT 는 FFT 가 이미 내던 공분산이다. 유의수준은 루프 모듈과 같은 이름 하나(선언되지 않았을 때만 선언).
+  `max_position_error` 파라미터는 없앴다. 회전 판정(`max_rotation_error`)과 ICP 뒤 검사는 그대로다(손 문턱).
+  까닭: DVL 끊김(B-r1 60 s 라이브)에서 추측항법이 틀린데 기준이 그 추측항법이라, 맞는 FFT 17 개 중 15 개가
+  기각되고 ICP 가 추측항법 시드 근처의 틀린 값으로 수렴했다(시드 오차 중앙 0.49 m). 기록을 새 게이트로 다시
+  판정하면 끊김 안 13 개를 새로 받아 시드 오차 0.19 m, 정상 구간 받아들임은 4–6 % 줄고(새로 기각된 것은 FFT 0.22 m
+  · 추측항법 0.006 m) 시드는 조금 나아진다. 근거 krit `tracks/cam-a.md` B4.12 · B4.13.
+  시험 `test_fft_gate_chi2.py`(χ² 경계 · 정상/끊김 공분산 · confidence 한 곳 · 배선 AST).
+
 - **`odom_type: lignav` 의 소나–항법 짝은 소나 stamp 시각의 자세를 보간해 짓는다**
   (`core/lignav.py` `SonarNavPairer`, 독립 검토 #2). 동기화기는 slop 안에 처음 들어온 odom 과 짝을
   지어, 소나가 먼저 오면 짝이 slop 끝(50 ms)에 붙었다 — 키프레임마다 DR 이 40–50 ms 늦었다(실 재생
@@ -142,7 +418,9 @@ All notable changes to this project will be documented in this file.
   보간 오차는 간격 g 에서 최대 a·g²/8(a=0.5 m/s² 가정, g=0.5 s 에서 1.6 cm)),
   `sync_queue_size` 는 항법을 기다리는 소나 프레임 상한이다.
   `[INSTR] sync` 줄은 같은 필드에 `interp=1 nearest_mean nearest_max gap_max pending dropped_*` 를
-  덧붙인다. **`odom_type: odometry`(기본 · sim) 는 동기화기 그대로다.** 같은 보간을 sim 에 적용해 재생해 보았으나
+  덧붙인다. **`odom_type: odometry`(기본 · sim) 는 동기화기 그대로다.** *(통합 판에서 바뀜: 평가 · 위치 갈래의
+  항법 구독 KEEP_ALL 이 입력 큐 손실을 없애, 통합 판은 두 odom_type 모두 이 보간으로 짝짓는다 — 그 갈래의 재생
+  확인에서 항법 틈으로 버린 소나 프레임 207 → 19, 그중 12 는 녹화된 항법 흐름 자체의 틈.)* 같은 보간을 sim 에 적용해 재생해 보았으나
   (기본 slop 0.5 s 에서 붙은 항법이 평균 0.16–0.20 s 낡았다) 노드가 실시간보다 느려 입력 큐에서 항법을
   잃었고, 보간은 프레임 ~2100 개 중 1528 개를 버려 키프레임이 152 → 94 로 줄거나(간격 상한에서 버림),
   가까운 낡은 표본을 붙이게(`held` 505 / 610, 평균 0.29 s) 되어 되돌렸다. 시험: `test_lignav.py`(보간 정확도 · 도착 순서 · 끊김 · 상한), `test_sync_pairing.py`(배선)
@@ -504,6 +782,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **독립 검토(통합 판 오후 변경) 낮음 항목 정리 (통합 판 12-08)** — 동작 변경은 앞의 셋, 나머지는 글과 import.
+  - 항법 대기열(`slam.py` `_nav_inbox`)이 소나가 안 오는 동안 한없이 자라던 것: 짝(`SonarNavPairer`)이 쓰는 이력(30 s)보다
+    오래된 표본을 새 표본이 들어올 때 버린다(`NavInbox`, 새 상수 없음 — 짝의 `horizon_ns`). 비우는 때는 그대로(소나 콜백).
+  - 루프 인자를 넣다 예외가 나면 이미 그래프에 올라간 인자가 다음 키프레임의 갱신에 들어가고 후보는 안 넣은 것으로 남아
+    같은 루프가 두 번 들어갈 수 있던 것: 넣기 전 대기 인자 수로 되돌린다.
+  - `odom_noise_density` 선언 기본값 `[0, 0, 0]` 은 검증에 늘 걸려 `slam.yaml` 없이는 노드가 못 떴다: 선언 기본값을
+    `slam.yaml` 값(평가 장면 데이터시트 유도)과 같게.
+  - 글: `LoopClosure` 문서 문자열(창이 k 를 정함), `slam_icp_noise` 의 지금 역할(위 「지우지 못한 것」 줄 포함), NSSM ·
+    `min_pcm` · `pcm_queue_size` 가 남은 사이트 문서 · `CONVENTIONS.md` · `P4_FLAGS.md`, 안 쓰는 import 둘(`Parameter`, `X`).
+  - `find_clear_outage.py`: 고도 기록이 창의 처음부터 끝까지(양 끝과 창 안 모든 DVL 표본이 고도 표본 한 주기 안 — 주기는 그 bag 의
+    고도 표본 간격 중앙값) 덮을 때만 맑은 창으로 본다. `make_eval_bag.py` 문서 문자열을 코드(공분산 −1 또는 비유한 속도는 건너뜀)에 맞춤.
 - **`use_cpp_backend` 에서 `self.octree` 가 `None` 이라 죽던 두 자리**
   (`core/mapping_3d.py`). 둘 다 `config/slam.yaml` 노브만으로 도달하는 크래시였고,
   같은 사실 하나에서 나온다 — C++ 백엔드를 쓰면 파이썬 옥트리는 아예 만들어지지

@@ -37,7 +37,7 @@ _EXPLICIT_IMPORTS = {
         {'g2n', 'n2g', 'pose322'},
     ('stonefish_slam/core/slam.py', 'stonefish_slam.utils.io'): {'CodeTimer'},
     ('stonefish_slam/core/slam.py', 'stonefish_slam.utils.conversions'):
-        {'X', 'g2n', 'g2r', 'n2g', 'n2r', 'r2g'},
+        {'g2n', 'g2r', 'n2g', 'n2r', 'r2g'},
     ('stonefish_slam/core/slam.py', 'stonefish_slam.utils.visualization'):
         {'ros_colorline_trajectory', 'ros_constraints'},
     ('stonefish_slam/core/slam.py', 'stonefish_slam.utils.topics'): {

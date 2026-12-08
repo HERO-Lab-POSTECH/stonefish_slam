@@ -50,7 +50,7 @@ class FFTLocalizationNode(Node):
         # here(노드명이 slam_node가 아님) — yaml을 재튜닝하면 여기도 갱신하거나
         # params 파일을 직접 넘겨라.
         # Only the pure-estimation parameters are declared here; the SLAM validation
-        # parameters (validate_with_odom, max_position_error, max_rotation_error,
+        # parameters (validate_with_odom, the chi-square position test, max_rotation_error,
         # use_dr_rotation) are intentionally omitted because this node publishes
         # raw transforms without odom validation.
         self.declare_parameter('fft_localization.range_min', 0.5)

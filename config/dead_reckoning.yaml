@@ -7,9 +7,45 @@ dead_reckoning_node:
     # Localization node
     dvl_max_velocity: 2.0
 
-    # [x y z roll pitch yaw] in radians
-    imu_pose: [0.0, 0.0, 0.0, -1.5708, 0.0, 0.0]  # roll = -90 degrees
-    # imu_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # IMU mounting, body <- IMU as [x y z roll pitch yaw] (m, rad); the node turns the IMU
+    # attitude into the body attitude with it. Simulator value: bluerov2.scn
+    # <sensor name="imu_filter"> <origin rpy="0 0 0">, and on the tilt30 bags the IMU attitude
+    # equals ground truth (roll / pitch / yaw differences: mean 0.000 deg, std <= 0.006 deg).
+    # The old value roll -90 deg was never read; the node added +90 deg to roll in code instead,
+    # which put the dead-reckoning roll at ~90 deg. test_dead_reckoning_sensor_frames.py holds
+    # this to the .scn.
+    imu_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # What the pressure sensor reads at the surface: absolute (atmosphere, the FluidPressure
+    # definition) | gauge (0). Stonefish's pressure sensor is gauge: fit against ground-truth
+    # depth on the tilt30 bags gives a 0 Pa intercept (-0.2 / +1.8 Pa), so 'absolute' put
+    # the dead-reckoning depth ~10 m too shallow. A real sensor: its datasheet.
+    pressure_reference: 'gauge'
+
+    # DVL mounting, rotation base_link <- DVL frame as [roll, pitch, yaw] rad. The DVL reports
+    # velocity in its own frame. This is the simulator's mounting: stonefish_description
+    # bluerov2.scn <sensor name="dvl"> <origin rpy="3.14 0.0 0.0"> (facing down), which flips the
+    # y and z velocity axes — measured on the 2026-09-03 tilt30-shallow bag: DVL vs ground-truth
+    # body twist gain x +1.000, y -1.000, z -1.000. test_dead_reckoning_sensor_frames.py holds this
+    # value to the .scn. A real vehicle sets its own mounting here.
+    dvl_mount_rpy: [3.14, 0.0, 0.0]
+
+    # Horizontal position covariance published with the dead reckoning (core/nav_covariance.py);
+    # the SLAM fusion path takes each keyframe increment's covariance from it, so a DVL dropout
+    # (the node then keeps the last valid velocity) shows up as growing uncertainty.
+    #   dvl_velocity_spec [scale, offset m/s], used only when the DVL message reports no covariance
+    #     (all zeros = unknown): Pathfinder velocity accuracy 0.2 % (performance-verification plan)
+    #     + 1.5 mm/s, the simulator's additive DVL noise. The simulator's DVL does report one
+    #     (Stonefish noise model; eval-a-r1: sigma median 2.25 mm/s = 0.2 % x 0.375 m/s + 1.5 mm/s).
+    #   dvl_hold_acceleration_density: how fast the true velocity leaves the held one, as a random
+    #     walk. Calibrated without ground truth from the dead reckoning of eval-a-r1
+    #     (stonefish_slam.eval.noise_calibration.velocity_hold_density: the smallest density that
+    #     covers the measured body-velocity change at every lag 1-60 s on both axes; the maximum is
+    #     the along-track axis at 20 s).
+    #   imu_heading_sigma: TRAX2 heading accuracy 0.25 deg = 4.36e-3 rad (white in the simulator).
+    dvl_velocity_spec: [0.002, 0.0015]
+    dvl_hold_acceleration_density: 3.5e-3
+    imu_heading_sigma: 4.36e-3
 
     # keyframe spacing for the dead reckoning system
     keyframe_duration: 1.0
