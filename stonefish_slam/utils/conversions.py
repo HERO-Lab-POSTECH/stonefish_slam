@@ -1,12 +1,8 @@
-from typing import Any, TYPE_CHECKING
 import numpy as np
 import gtsam
-import cv2
-import cv_bridge
 from sensor_msgs_py import point_cloud2 as pc2  # ROS2
 from geometry_msgs.msg import Pose
 from std_msgs.msg import Header
-import struct
 
 __all__ = [
     'X',
@@ -16,17 +12,8 @@ __all__ = [
     'g2n',
     'r2g',
     'g2r',
-    'r2n',
-    'build_rgb_cloud',
     'n2r',
 ]
-
-if TYPE_CHECKING:
-    try:
-        from sonar_oculus.msg import OculusPing
-    except ImportError:
-        OculusPing = Any
-
 
 def X(x:int) -> gtsam.symbol:
     """convert an integer to a gtsam symbol
@@ -246,71 +233,6 @@ def g2r(gtsam_obj:gtsam.Pose3) -> Pose:
         )
 
 
-bridge = cv_bridge.CvBridge()
-
-
-def r2n(ros_msg: Any) -> np.array:  # OculusPing type
-    """Convert a ros message of type OculusPing to a numpy array
-
-    Args:
-        ros_msg (OculusPing): the input sonar message
-
-    Raises:
-        NotImplementedError: catch the wrong types
-
-    Returns:
-        np.array: the image data in numpy array form
-    """
-
-    if ros_msg._type == "sonar_oculus/OculusPing":
-        
-        img = r2n(ros_msg.ping)
-        img = np.clip(
-            cv2.pow(img / 255.0, 255.0 / ros_msg.fire_msg.gamma) * 255.0, 0, 255
-        )
-        return np.float32(img)
-    elif ros_msg._type == "sensor_msgs/Image":
-        img = bridge.imgmsg_to_cv2(ros_msg, desired_encoding="passthrough")
-        return np.array(img, "uint8")
-    elif ros_msg._type == "sensor_msgs/PointCloud2":
-        rows = ros_msg.width
-        cols = sum(f.count for f in ros_msg.fields)
-        return np.array([p for p in pc2.read_points(ros_msg)]).reshape(rows, cols)
-    else:
-        raise NotImplementedError(
-            "Not implemented from {} to numpy".format(str(type(ros_msg)))
-        )
-
-def build_rgb_cloud(arr:np.array) -> pc2:
-    """Convert an array of [xyz,rgb] to a ROS point cloud with colors
-
-    Args:
-        arr (np.array): the input array
-
-    Returns:
-        pc2: a ROS point cloud 2
-    """
-
-    # define the point cloud fields and header
-    # ROS2: Create PointField objects properly
-    from sensor_msgs.msg import PointField
-    header = Header()
-    fields = [
-        PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
-        PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
-        PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
-        PointField(name='rgb', offset=12, datatype=PointField.UINT32, count=1),
-    ]
-
-    # parse out and convert the RGB values to RGBA
-    points = []
-    for row in arr:
-        r, g, b = int(row[2]), int(row[3]), int(row[4])
-        rgb = struct.unpack('I', struct.pack('BBBB', b, g, r, 255))[0]
-        points.append( [row[0], row[1], 0., rgb] )
-    return pc2.create_cloud(header, fields, points)
-    
-
 def n2r(numpy_arr:np.array, msg:any) -> any:
     """Package a nump array as the target ros message type in msg
 
@@ -325,17 +247,7 @@ def n2r(numpy_arr:np.array, msg:any) -> any:
         any: the output message
     """
     
-    if msg == "Image":
-        if numpy_arr.ndim == 2 or numpy_arr.shape[2] == 1:
-            return bridge.cv2_to_imgmsg(numpy_arr, encoding="8U")
-        else:
-            return bridge.cv2_to_imgmsg(numpy_arr, encoding="rgb8")
-    elif msg == "ImageBGR":
-        return bridge.cv2_to_imgmsg(numpy_arr, encoding="bgr8")
-    elif msg == "PointCloudXYZ":
-        header = Header()
-        return pc2.create_cloud_xyz32(header, np.array(numpy_arr))
-    elif msg == "PointCloudXYZI":
+    if msg == "PointCloudXYZI":
         # ROS2: Create PointField objects properly
         from sensor_msgs.msg import PointField
         header = Header()
@@ -375,7 +287,5 @@ def n2r(numpy_arr:np.array, msg:any) -> any:
             PointField(name="label", offset=16, datatype=PointField.FLOAT32, count=1),
         ]
         return pc2.create_cloud(header, fields, np.array(numpy_arr))
-    elif msg == "PointCloudXYZRGB":
-        return build_rgb_cloud(numpy_arr)
     else:
         raise NotImplementedError("Not implemented from numpy array to {}".format(msg))

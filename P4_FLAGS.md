@@ -195,7 +195,7 @@ P3(기업표준 구조·명명 통일·재구조화·모듈화)에서 **동작 �
 
 이전 P3가 예시 폴더만 보고 "구조 재정리 불필요"로 일반화한 오류를 바로잡고자, 두 repo 전체 트리를 ROS2/Python 표준에 전수 대조(41 에이전트, 122 관찰, 적대 검증). 그 결과 **동작보존인데 P3에서 빠진 구조 결함**을 처리했다. 시스템 pybind11(`/usr/lib/cmake/pybind11/`)이 `find_package`로 잡히고 vendored 경로는 CMakeLists 어디서도 참조 안 됨을 실측 확인 → 제거해도 .so 빌드 불변(pytest 20 passed+1xfailed 유지).
 - **vendored pybind11 제거**: `stonefish_slam/cpp/pybind11/` 346파일 `git rm`(시스템 pybind11 사용, 빌드 dead tree였음). 무의미해진 `pytest.ini`의 `--ignore`/`cpp/pybind11` 규칙도 정리(일반 `*/pybind11/*` 방어는 유지).
-- **orphan 진단스크립트 명시화**: `scripts/diagnose_center_dip.py`(178줄, install 미등록 ad-hoc 진단노드)는 `nodes/`(배포 진입점)가 아니라 `scripts/`가 정당한 자리임을 `scripts/README.md`로 문서화(이동 아님 — `nodes/`로 옮기면 오히려 배포 노드로 오인). 감사의 "nodes/로 이동" 제안은 과교정이라 기각.
+- **orphan 진단스크립트 명시화**: `scripts/diagnose_center_dip.py`(178줄, install 미등록 ad-hoc 진단노드 — **2026-12-08 호출자 0 · 하드코딩 20 m/45° 가 현 설정과 달라 삭제됨**, CHANGELOG `[Unreleased]` Removed)는 `nodes/`(배포 진입점)가 아니라 `scripts/`가 정당한 자리임을 `scripts/README.md`로 문서화(이동 아님 — `nodes/`로 옮기면 오히려 배포 노드로 오인). 감사의 "nodes/로 이동" 제안은 과교정이라 기각.
 - **(sim repo 대칭 정리)**: `stonefish_thruster_manager/launch/{build,install,log}` 커밋된 colcon 산출물 21파일 `git rm` + `.gitignore`에 `**/build|install|log` 보강. `stonefish_ros2/package.xml`의 가짜 rosidl 2줄(`rosidl_default_generators`·`member_of_group rosidl_interface_packages` — `rosidl_generate_interfaces()` 없음) 제거.
 
 ---

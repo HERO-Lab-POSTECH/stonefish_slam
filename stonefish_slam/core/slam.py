@@ -25,7 +25,7 @@ from stonefish_slam.core.lignav import LIGnavAnchor, SonarNavPairer, lignav_loca
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.types import DeadReckoningPoseView, Keyframe, STATUS, ICPResult
 from stonefish_slam.core.mapping_2d import SonarMapping2D
-from stonefish_slam.core.mapping_3d import SonarMapping3D
+from stonefish_slam.core.mapping_3d import SonarMapping3D, mapping_3d_config_from_params
 from stonefish_slam.core.feature_extraction import FeatureExtraction
 from stonefish_slam.core.localization_fft import FFTLocalizer
 from stonefish_slam.core.semantic import (
@@ -34,7 +34,7 @@ from stonefish_slam.core.semantic import (
 from stonefish_slam.cpp import pcl
 from stonefish_slam.utils.sonar import crop_far_rows, effective_range_geometry
 from stonefish_slam.utils.topics import (
-    LOCALIZATION_ODOM_TOPIC, SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
+    SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
     SLAM_NS, SLAM_ODOM_TOPIC, SLAM_POSE_TOPIC, SLAM_TRAJ_TOPIC)
 
 
@@ -227,6 +227,7 @@ class SLAMNode(Node):
         self.declare_parameter('mapping_3d.decay_rate', 0.05)
         self.declare_parameter('mapping_3d.min_alpha', 0.3)
         self.declare_parameter('mapping_3d.use_cpp_ray_processor', True)
+        self.declare_parameter('mapping_3d.gaussian_sigma_factor', 2.5)  # was fixed by the mapper's default
 
         # SLAM integration parameters (slam.yaml)
         self.declare_parameter('enable_2d_mapping', False)
@@ -593,54 +594,9 @@ class SLAMNode(Node):
         if self.enable_3d_mapping:
             self.get_logger().info("Initializing 3D mapping...")
 
-            # Build 3D mapping config dict (includes sonar + 3D-specific params)
-            mapping_3d_config = {
-                # Sonar parameters (shared from sonar_config)
-                'range_max': sonar_config['range_max'],
-                'range_min': sonar_config['range_min'],
-                'horizontal_fov': sonar_config['horizontal_fov'],
-                'vertical_fov': sonar_config['vertical_fov'],
-                'num_beams': sonar_config['num_beams'],
-                'num_bins': sonar_config['num_bins'],
-                'sonar_position': sonar_config['sonar_position'],
-                'sonar_tilt_deg': sonar_config['sonar_tilt_deg'],
-                # 3D threshold, not self.intensity_threshold (that one is the
-                # 2D occupancy grid's, mapping_2d.intensity_threshold).
-                'intensity_threshold': self.get_parameter('mapping_3d.intensity_threshold').value,
-
-                # 3D mapping specific
-                'voxel_resolution': self.get_parameter('mapping_3d.map_3d_voxel_size').value,
-                'min_probability': self.get_parameter('mapping_3d.min_probability').value,
-                'log_odds_occupied': self.get_parameter('mapping_3d.log_odds_occupied').value,
-                'log_odds_free': self.get_parameter('mapping_3d.log_odds_free').value,
-                'log_odds_min': self.get_parameter('mapping_3d.log_odds_min').value,
-                'log_odds_max': self.get_parameter('mapping_3d.log_odds_max').value,
-                'adaptive_update': self.get_parameter('mapping_3d.adaptive_update').value,
-                'adaptive_threshold': self.get_parameter('mapping_3d.adaptive_threshold').value,
-                'adaptive_max_ratio': self.get_parameter('mapping_3d.adaptive_max_ratio').value,
-                'use_cpp_backend': self.get_parameter('mapping_3d.use_cpp_backend').value,
-                'enable_propagation': self.get_parameter('mapping_3d.enable_propagation').value,
-                'propagation_radius': self.get_parameter('mapping_3d.propagation_radius').value,
-                'propagation_sigma': self.get_parameter('mapping_3d.propagation_sigma').value,
-                'use_range_weighting': self.get_parameter('mapping_3d.use_range_weighting').value,
-                'lambda_decay': self.get_parameter('mapping_3d.lambda_decay').value,
-                'enable_gaussian_weighting': self.get_parameter('mapping_3d.enable_gaussian_weighting').value,
-                'use_dda_traversal': self.get_parameter('mapping_3d.use_dda_traversal').value,
-                'bearing_step': self.get_parameter('mapping_3d.bearing_step').value,
-
-                # Update method + its method-specific params. Without these
-                # SonarMapping3D falls back to log_odds regardless of what
-                # config/slam.yaml and the method_*.yaml file select.
-                'update_method': self.get_parameter('mapping_3d.update_method').value,
-                'sharpness': self.get_parameter('mapping_3d.sharpness').value,
-                'decay_rate': self.get_parameter('mapping_3d.decay_rate').value,
-                'min_alpha': self.get_parameter('mapping_3d.min_alpha').value,
-                'use_cpp_ray_processor': self.get_parameter('mapping_3d.use_cpp_ray_processor').value,
-
-                # Fixed parameters
-                'max_frames': 0,
-                'dynamic_expansion': True,
-            }
+            # Sonar + 3D-specific params, one table shared with the standalone node.
+            mapping_3d_config = mapping_3d_config_from_params(
+                lambda name: self.get_parameter(name).value)
 
             # Create mapper
             self.mapper_3d = SonarMapping3D(config=mapping_3d_config)
@@ -1190,15 +1146,11 @@ class SLAMNode(Node):
         if icp_config and self.localization is not None:
             self.localization.icp.loadFromYaml(icp_config)
 
-        # Extract robot ID from odometry topic
-        # LOCALIZATION_ODOM_TOPIC = "/bluerov2/odometry" → rov_id = "bluerov2"
-        if LOCALIZATION_ODOM_TOPIC.startswith('/'):
-            parts = LOCALIZATION_ODOM_TOPIC.split('/')
-            self.rov_id = parts[1] if len(parts) > 1 else ""
-        else:
-            self.rov_id = ""
-
-        self.get_logger().info(f"Detected vehicle ID: '{self.rov_id}' from topic {LOCALIZATION_ODOM_TOPIC}")
+        # Vehicle id for frame names: the vehicle_name parameter (it used to be cut out of the
+        # hard-coded LOCALIZATION_ODOM_TOPIC '/bluerov2/odometry', so any other vehicle was
+        # still named bluerov2 in frame ids).
+        self.rov_id = self.get_parameter('vehicle_name').value
+        self.get_logger().info(f"Vehicle ID: '{self.rov_id}'")
 
         # call the configure function
         self.configure()
@@ -1720,7 +1672,7 @@ class SLAMNode(Node):
                         # Update 3D map if enabled
                         if self.enable_3d_mapping and self.mapper_3d:
                             try:
-                                self.mapper_3d.update_map_from_slam(
+                                self.mapper_3d.update_from_keyframes(
                                     new_keyframes
                                 )
 
