@@ -62,8 +62,9 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
 Images are taken at the image instant; D (the body at the image instant in the body at the keyframe
 instant, from dead reckoning) carries a registration and the footprint to the keyframe, and its error
 joins the covariance (``d_covariance``): the navigation increment's random walk over the image-to-keyframe
-interval, the model the graph's navigation factor uses (core/scan_match_covariance.random_walk_covariance,
-``odom_noise_density``). So an image far from its keyframe is used with a wider covariance rather than
+interval (core/scan_match_covariance.random_walk_covariance, ``odom_noise_density`` — the graph's navigation
+factor model only without a reported navigation covariance and with ``odom_heading_sigma`` 0; how it differs in
+the default setting: the ponytail note in core/camera_loop_input.py). So an image far from its keyframe is used with a wider covariance rather than
 dropped by a threshold (tracks/camera-loop.md §13).
 """
 
@@ -441,7 +442,8 @@ def save_null_prior(path: str, null, conditions: dict) -> None:
 
 def load_null_prior(path: str, rec: 'CameraPlaceRecognition'):
     """(draws, '') when the file's pool was drawn under ``rec``'s null_conditions, else (None, why): a pool drawn
-    with another gate, vocabulary, top_k, ORB feature count or bird's-eye grid is the null of another test."""
+    with another gate, vocabulary, top_k, ORB feature count, bird's-eye grid or camera mount is the null of
+    another test."""
     with np.load(path) as z:
         null = np.asarray(z['null'], np.float64)
         stored = json.loads(str(z['conditions'])) if 'conditions' in z.files else None
@@ -477,14 +479,18 @@ class CameraPlaceRecognition:
         tolerance: the loop tolerance ``precise`` holds a registration to, m (loop.camera.tolerance).
         null_prior: inlier counts of the calibration recordings' null draws (loop.camera.null_prior),
             the pool tested against until the run's own holds null_min; None or empty = none.
+        mount: the left camera's mount as configured, loop.camera.camera_xyz + camera_rpy (6 values): the
+            bird's-eye view, so the null's inlier counts, depend on it — a condition of a prior pool (None = not
+            given). Known before the CameraInfo that ``set_camera`` waits for, when the prior is read.
     """
 
     GROUND_GRID = dict(res=0.04, fwd=(2.0, 14.0), lat=(-9.0, 9.0))   # GroundImage's grid (computation settings)
 
     def __init__(self, vocabulary: Vocabulary, ground_sigma: float, cov_scale: float,
                  confidence: float = 0.99, top_k: int = 5, n_features: int = 2000, scale_sigma: float = 0.0,
-                 tolerance: float = 1.0, null_prior=None):
+                 tolerance: float = 1.0, null_prior=None, mount=None):
         self.vocabulary = vocabulary
+        self.mount = None if mount is None else [float(v) for v in np.ravel(mount)]
         self.top_k = max(1, int(top_k))
         self.confidence = float(confidence)
         self.alpha = (1.0 - self.confidence) / self.top_k               # 0.002 at 0.99 and 5
@@ -520,10 +526,10 @@ class CameraPlaceRecognition:
     def null_conditions(self) -> dict:
         """What the inlier-count null depends on, stored with a prior pool (save_null_prior) and checked when one
         is read (load_null_prior): the inlier gate, top_k (which pairs are drawn), the vocabulary, ORB's feature
-        count and the bird's-eye grid."""
+        count, the bird's-eye grid and the camera mount."""
         g = self.GROUND_GRID
         return dict(gate=self.gate, top_k=self.top_k, vocabulary=self.vocabulary.digest(), n_features=self.n_features,
-                    ground_grid=[g['res'], *g['fwd'], *g['lat']])
+                    ground_grid=[g['res'], *g['fwd'], *g['lat']], mount=self.mount)
 
     def set_camera(self, K, T_bc: np.ndarray) -> None:
         """Intrinsics (CameraInfo.k) and the left camera's mount (4x4 body <- camera); the camera's nadir

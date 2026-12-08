@@ -25,8 +25,9 @@ dead-reckoning samples the keyframes are paired with, 30 s of history). At each 
 nearest the keyframe stamp that the history covers is decoded and handed to
 ``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the
 image instant (the IMU's), D = the keyframe's navigation pose to the one at the image instant, and D's
-covariance: the navigation increment's random walk over |image - keyframe| (``odom_noise_density``, the
-model of the graph's navigation factor). However far the image lies from the keyframe it is used, with that
+covariance: the navigation increment's random walk over |image - keyframe| (``odom_noise_density``; the
+graph's navigation factor uses it only when the navigation reports no covariance and ``odom_heading_sigma`` is
+0 — the ponytail note in ``_keyframe``). However far the image lies from the keyframe it is used, with that
 wider covariance — the earlier rule that dropped an image more than one image period away was a hand
 threshold, and at server load ~40 it dropped a third of the keyframes (tracks/camera-loop.md §12.4, §13).
 (A dead-reckoning subscription of this input's own, in the
@@ -115,7 +116,8 @@ class CameraLoopInput:
             return None
         rec = CameraPlaceRecognition(voc, g('loop.camera.ground_sigma'), g('loop.camera.covariance_scale'),
                                      confidence=g('loop.confidence'), top_k=g('loop.camera.top_k'),
-                                     scale_sigma=g('loop.camera.scale_sigma'), tolerance=g('loop.camera.tolerance'))
+                                     scale_sigma=g('loop.camera.scale_sigma'), tolerance=g('loop.camera.tolerance'),
+                                     mount=[*g('loop.camera.camera_xyz'), *g('loop.camera.camera_rpy')])
         prior_path = g('loop.camera.null_prior')
         if prior_path == 'none':
             log.info("loop camera: no null prior (loop.camera.null_prior 'none'); candidates wait for the run's own "
@@ -130,7 +132,8 @@ class CameraLoopInput:
             if prior is None:
                 log.error(f"loop camera: null prior not used — {why}; candidates wait for the run's own null pool")
             rec.use_null_prior(prior)
-        # D's covariance: the navigation increment model of the graph's navigation factor (declared by the node)
+        # D's covariance: the random-walk density of the navigation increment (declared by the node; see the
+        # ponytail note in _keyframe for how it differs from the graph's model in the default setting)
         return cls(node, qos, pose3_at, rec, path, nav_density=g('odom_noise_density'))
 
     def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = '',
@@ -172,6 +175,12 @@ class CameraLoopInput:
     def _on_image(self, msg) -> None:
         t = _stamp_s(msg.header.stamp)
         with self._lock:
+            if self.images and t < self.images[-1][0]:
+                # time went back (the same bag played again with the node alive): the buffered images, the last
+                # keyframe processed and the first stamp belong to the old timeline — start them again, or the old
+                # images at the front are never pruned (review 12-09: 7,070 images, 6.5 GB)
+                self.images.clear()
+                self._t_done = self._t_first = None
             self.images.append((t, msg))
             self.count['received'] += 1
             if self._t_first is None:
@@ -208,7 +217,7 @@ class CameraLoopInput:
                 self._prune(self._t_done)
             images = list(self.images)
             t_first = self._t_first
-        self._t_done = t_kf
+            self._t_done = t_kf     # under the lock: the image thread resets it when time goes back
         # how far this keyframe is processed behind the image stream, and the stream so far (images missing =
         # span x rate + 1 - received, of which `lost` in transport)
         self.log.info(f"[CAMIN] key={key} ahead_s={(images[-1][0] - t_kf) if images else float('nan'):.2f} "
@@ -227,6 +236,16 @@ class CameraLoopInput:
         gray = img[..., 0] if img.shape[2] == 1 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         D = dr_pose.between(gtsam.Pose2(float(T_img[0, 3]), float(T_img[1, 3]),
                                         float(np.arctan2(T_img[1, 0], T_img[0, 0]))))
+        # ponytail: D's covariance is the random-walk density model alone, not the graph's model in the default
+        # setting. (1) The navigation's reported covariance is not used: the graph takes the increment's position
+        # part from P(t_j) - P(t_i) when the navigation reports one (it grows over a DVL dropout); the pairing
+        # does not hand the image instant's P here. (2) With odom_heading_sigma > 0 (default 4.36e-3) the graph
+        # holds heading by a unary factor per keyframe: relative heading sigma sqrt(2) sigma_h = 6.17e-3 rad at
+        # any |dt|, where the random walk gives 6.17e-3 sqrt(|dt|) — 3-6x optimistic at 0.03-0.1 s (about 4-6 cm
+        # over a 6 m baseline, small against the camera's 0.17-0.33 m), conservative beyond 1 s. Upgrade: the
+        # pairing returns the navigation covariance with the pose (increment_position_covariance, as
+        # slam._navigation_increment_cov) and yaw takes 2 sigma_h^2 when the heading factor is on; a model change
+        # re-runs the pre-live gate and the live judgement (krit tracks/camera-loop.md §13).
         ok = self.recognition.add(key, gray, altitude, level_from_body(T_img[:3, :3]), D,
                                   random_walk_covariance(self.nav_density, abs(t_img - t_kf)))
         self.count['added' if ok else 'no_floor'] += 1

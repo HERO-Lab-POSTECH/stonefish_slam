@@ -131,6 +131,10 @@ def main():
     ap.add_argument('--camera-top-k', type=int, default=5)                # the node's loop.camera.top_k
     ap.add_argument('--camera-xyz', default='0.30,-0.06,0.0')             # the node's loop.camera.camera_xyz
     ap.add_argument('--camera-rpy', default='1.0472,0.0,1.571')           # the node's loop.camera.camera_rpy
+    ap.add_argument('--odom-noise-density', default='',
+                    help="x,y,yaw — the node's odom_noise_density, D's covariance per entry ('' = the package's "
+                         "config/slam.yaml; a run under a profile that overrides it, e.g. "
+                         "config/v2_7_scenario_overrides.yaml, passes that profile's value)")
     ap.add_argument('--camera-calibrate', default='', help='CAMCAL.json: fit the camera\'s ground_sigma (gates the '
                                                            'run with --camera-ground-sigma 0) and covariance scale')
     ap.add_argument('--nav-bias', default='',
@@ -273,19 +277,22 @@ def camera_source(a, kfs, nav, sig):
     entry is only read once its keyframe is the newest or older). With --camera-calibrate the floor-point
     noise is fitted here first (EM); it gates the run when --camera-ground-sigma is 0, otherwise that
     value does (one pooled over recordings), and the covariance scale is 1 (fitted afterwards). Each entry's
-    D carries the navigation increment's covariance over |image - keyframe| (the node's odom_noise_density,
-    read from the package's config/slam.yaml)."""
+    D carries the navigation increment's covariance over |image - keyframe| (the node's odom_noise_density:
+    --odom-noise-density, else the package's config/slam.yaml)."""
     C = pickle.load(open(a.camera, 'rb'))
     path = a.camera_vocabulary or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config',
                                                'camera_vocabulary.npz')
-    import yaml
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'slam.yaml')) as fh:
-        density = yaml.safe_load(fh)['/**']['ros__parameters']['odom_noise_density']
+    if a.odom_noise_density:
+        density = sig(a.odom_noise_density)
+    else:
+        import yaml
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'slam.yaml')) as fh:
+            density = yaml.safe_load(fh)['/**']['ros__parameters']['odom_noise_density']
     cam = CameraPlaceRecognition(Vocabulary.load(path), a.camera_ground_sigma,
                                  1.0 if a.camera_calibrate else a.camera_cov_scale,
                                  confidence=a.confidence, top_k=a.camera_top_k,
                                  scale_sigma=0.0 if a.camera_calibrate else a.camera_scale_sigma,
-                                 tolerance=a.camera_tolerance)
+                                 tolerance=a.camera_tolerance, mount=[*sig(a.camera_xyz), *sig(a.camera_rpy)])
     if not a.camera_calibrate and a.camera_null_prior != 'none':   # calibration: the run's own draws only
         prior, why = load_null_prior(a.camera_null_prior or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'camera_null_prior.npz'), cam)

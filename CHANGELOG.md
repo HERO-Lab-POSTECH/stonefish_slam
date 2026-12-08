@@ -276,6 +276,25 @@ All notable changes to this project will be documented in this file.
       틀림 0(네 판), 녹화마다 카메라 루프(r3 5 · 6, r4 4 · 9), 영상 붙음 99.6–100 %(§12.4 의 59–87 % 에서). 카메라 루프 24 개
       최대 0.39 m / 1.8°, 그중 15 개가 |Δt| > 0.1 s 영상(최대 1.02 s). 붙은 영상 |Δt| 중앙 0.09–0.15 s · 최대 2.2–2.6 s.
       네 판 모두 높은 부하(재생 중 중앙 38–46), 전송 손실 판마다 4,335–4,929 장(도착 2.9–3.8 Hz) — 시험 환경 한계.
+  - **둘째 독립 검토(12-09, 고정 11fc998, 막는 결함 없음) 반영.**
+    - 시각이 뒤로 가면 영상 버퍼 상한이 무너짐: 노드를 띄운 채 같은 bag 을 다시 재생하면 첫 재생의 영상이 버퍼 앞에 남아 30 s
+      prune 도 키프레임 prune 도 닿지 않았다(검토자 탐침 7,070 장 · 6.5 GB). 가장 새 영상보다 이른 영상이 오면 버퍼 ·
+      마지막 처리 키프레임 · 첫 시각을 비우고 다시 시작한다(`_on_image`); `_t_done` 은 잠금 안에서 적는다. 탐침 70 장.
+      시험 `test_a_bag_played_again_restarts_the_image_buffer`(고치기 전 실패).
+    - D 시험 둘이 ROS 없으면 실패: `scan_match_covariance` 를 패키지 경로로 부르던 것을 conftest `load_module` 로.
+    - 오프라인 D 밀도가 프로필 덮어쓰기를 따르지 않음: `loop_closure_offline --odom-noise-density x,y,yaw`(빈 값 = 패키지
+      slam.yaml; v2.7 프로필 `v2_7_scenario_overrides.yaml` 은 [0.07342, 0.08034, 0.000247]).
+    - 귀무 사전 풀 조건에 카메라 장착이 없음: `CameraPlaceRecognition(mount=xyz + rpy)` 가 `null_conditions` 에 들어간다
+      (노드 `create` 는 loop.camera.camera_xyz · camera_rpy, 오프라인은 --camera-xyz · --camera-rpy). 배포
+      `config/camera_null_prior.npz` 는 같은 뽑기 1,292 에 장착 [0.30, −0.06, 0.0, 1.0472, 0.0, 1.571](눈금 실행이 쓴
+      오프라인 기본값 = slam.yaml)만 조건에 더해 다시 씀.
+    - 문서만(동작 그대로): D 모형이 기본 설정의 그래프 모형과 다름 — ponytail 주석(`camera_loop_input._keyframe`): 보고된
+      항법 공분산 차를 쓰지 않음, `odom_heading_sigma` > 0 이면 그래프의 상대 방위 σ 는 √2 σ_h = 6.17e-3 rad 로 |Δt| 와
+      무관한데 랜덤워크는 6.17e-3 √|Δt| — |Δt| 0.03–0.1 s 에서 3–6 배 낙관(1 s 위로는 보수적), 업그레이드 길. 모형을
+      바꾸면 관문 · 라이브를 다시 돌려야 하므로 오늘은 바꾸지 않음.
+    - 확인: 눈금 덤프 셋(eval-a-r1 · a-r2 · b-r1) 손실 없는 오프라인 B 편향 없음 · deviation 0 여섯 판의 결정 줄이 ad406bc 와
+      같음(장착을 더한 배포 사전 풀 1,292 그대로 쓰임). 컨테이너 전체 pytest 525 → 526 통과 · 4 건너뜀. ROS 없는 venv 에서
+      카메라 시험 파일 실패 2 → 0.
   - **독립 검토(12-09, 고정 630f7eb, 병합을 막는 결함 없음) 반영 — 귀무 사전 풀의 조건 대조 · 퇴화 맞춤 거절 · 좌표틀을
     가리는 공분산 시험 · k 정의 · 'none'**. 기본 설정 동작은 그대로(눈금 덤프 셋 오프라인 결정 여섯 판이 얼린 판과 한 줄도
     다르지 않음). 근거 krit tracks/camera-loop.md §12.3.

@@ -10,7 +10,7 @@ records and which camera candidates count. Prints loop.camera.scale_sigma and lo
 were drawn under, as the null prior (loop.camera.null_prior: the pool candidates are tested against until a
 run's own holds null_min; a run under other conditions refuses it). The recordings must share the level
 (alpha, confidence) and the null's conditions (inlier gate — the ground sigma —, top_k, vocabulary, ORB
-feature count, bird's-eye grid); a fit with too few values or no solution stops with its reason.
+feature count, bird's-eye grid, camera mount); a fit with too few values or no solution stops with its reason.
 """
 import argparse
 import json

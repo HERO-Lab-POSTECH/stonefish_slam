@@ -519,6 +519,32 @@ def test_the_image_buffer_reaches_back_no_further_than_the_navigation_history(lo
     assert inp.count['received'] == 401
 
 
+def test_a_bag_played_again_restarts_the_image_buffer(load_module, tmp_path):
+    """Review 12-09 (second): with the node alive and the same bag played again, the stamps go back to the start.
+    The images of the first play stayed at the front, where neither the 30 s prune (newest - HISTORY_S) nor the
+    keyframe prune (the last keyframe processed, now ahead of every new keyframe) reached them — the buffer grew
+    without bound (the reviewer's probe: 7,070 images, 6.5 GB). An image older than the newest buffered starts the
+    buffer, the last keyframe processed and the first stamp again."""
+    m = _input_module(load_module)
+    from sensor_msgs.msg import Image
+    inp = m.CameraLoopInput.create(_FakeNode({'loop.camera.vocabulary': _voc_file(tmp_path)}), None,
+                                   lambda ns: gtsam.Pose3())
+    inp.recognition.set_camera(K, np.eye(4))
+    inp.recognition.add = lambda *a: True
+    blank = bytes(3 * WIDTH * HEIGHT)
+    peak = 0
+    for play in range(2):                 # 60 s at 10 Hz, twice; a keyframe every 5 s processed 3 s behind
+        for k in range(600):
+            inp._on_image(_stamp(Image(height=HEIGHT, width=WIDTH, encoding='bgr8', step=3 * WIDTH, data=blank),
+                                 round(0.1 * k, 3)))
+            if k >= 80 and k % 50 == 30:
+                inp.keyframe(1000 * play + k, round(0.1 * k - 3.0, 3), 4.0, gtsam.Pose2())
+            peak = max(peak, len(inp.images))
+    ts = [t for t, _ in inp.images]
+    assert peak <= 10 * m.CameraLoopInput.HISTORY_S + 1 and max(ts) - min(ts) <= m.CameraLoopInput.HISTORY_S
+    assert inp.count['added'] == 2 * 11 and (inp.count['no_image'], inp.count['no_pose'], inp.count['error']) == (0, 0, 0)
+
+
 def test_images_the_middleware_reports_lost_are_counted(load_module, tmp_path):
     """The arrival rate fell to 3.8-6.6 Hz at load ~40: images lost in transport (the middleware's
     message_lost event) are counted apart from the ones that reached the callback."""
@@ -618,22 +644,28 @@ def test_the_covariance_fit_gives_no_numbers_from_too_few_values_or_no_solution(
 
 def test_a_null_prior_is_used_only_under_the_conditions_it_was_drawn_under(cpr, tmp_path):
     """Review 12-09: the prior file held the draws only. It stores the inlier gate, top_k, the vocabulary's digest,
-    ORB's feature count and the bird's-eye grid; another value of any of them refuses it, as does a file without."""
+    ORB's feature count, the bird's-eye grid and (second review) the camera mount; another value of any of them
+    refuses it, as does a file without."""
     rng = np.random.default_rng(6)
     voc = cpr.Vocabulary(rng.integers(0, 256, (4, 32), dtype=np.uint8), np.ones(4))
-    rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0)
+    mount = [0.30, -0.06, 0.0, 1.0472, 0.0, 1.571]
+    rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, mount=mount)
     path = str(tmp_path / 'prior.npz')
     cpr.save_null_prior(path, np.arange(600), rec.null_conditions())
     null, why = cpr.load_null_prior(path, rec)
     assert why == '' and len(null) == 600
-    grid = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0)
+    grid = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, mount=mount)
     grid.GROUND_GRID = dict(res=0.05, fwd=(2.0, 14.0), lat=(-9.0, 9.0))
-    for other, key in ((cpr.CameraPlaceRecognition(voc, ground_sigma=0.6, cov_scale=1.0), 'gate'),
-                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, top_k=4), 'top_k'),
-                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, n_features=1000), 'n_features'),
+    tilted = [0.30, -0.06, 0.0, 1.2217, 0.0, 1.571]                  # the camera pitched down 70 deg, not 60
+    for other, key in ((cpr.CameraPlaceRecognition(voc, ground_sigma=0.6, cov_scale=1.0, mount=mount), 'gate'),
+                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, top_k=4, mount=mount), 'top_k'),
+                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, n_features=1000, mount=mount),
+                        'n_features'),
                        (cpr.CameraPlaceRecognition(cpr.Vocabulary(voc.words[::-1], voc.idf), ground_sigma=0.5,
-                                                   cov_scale=1.0), 'vocabulary'),
-                       (grid, 'ground_grid')):
+                                                   cov_scale=1.0, mount=mount), 'vocabulary'),
+                       (grid, 'ground_grid'),
+                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, mount=tilted), 'mount'),
+                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0), 'mount')):
         null, why = cpr.load_null_prior(path, other)
         assert null is None and 'other conditions' in why and key in why, (key, why)
     np.savez(str(tmp_path / 'bare.npz'), null=np.arange(600))     # the file as shipped before: draws only
@@ -649,7 +681,8 @@ def test_the_shipped_null_prior_matches_the_shipped_configuration(cpr):
     loop = yaml.safe_load((config / 'slam.yaml').read_text(encoding='utf-8'))['/**']['ros__parameters']['loop']
     cam = loop['camera']
     rec = cpr.CameraPlaceRecognition(cpr.Vocabulary.load(str(config / 'camera_vocabulary.npz')), cam['ground_sigma'],
-                                     cam['covariance_scale'], confidence=loop['confidence'], top_k=cam['top_k'])
+                                     cam['covariance_scale'], confidence=loop['confidence'], top_k=cam['top_k'],
+                                     mount=[*cam['camera_xyz'], *cam['camera_rpy']])
     null, why = cpr.load_null_prior(str(config / 'camera_null_prior.npz'), rec)
     assert why == '' and len(null) == 1292, why
 
@@ -675,11 +708,12 @@ def test_the_node_null_prior_is_off_refused_or_unreadable_with_the_reason(load_m
         assert (not errors) if says is None else (len(errors) == 1 and says in errors[0]), errors
 
 
-def test_the_d_term_is_the_two_increments_carried_to_the_keyframe_measurement(cpr):
+def test_the_d_term_is_the_two_increments_carried_to_the_keyframe_measurement(cpr, load_module):
     """tracks/camera-loop.md §13.1: z_k = D_j z D_i^-1; the two D's errors (right perturbation) give
     Ad(z_k^-1 D_j) S_j Ad(.)^T + Ad(D_i) S_i Ad(D_i)^T — against finite differences of z_k, and growing with the
     image-to-keyframe interval under the random-walk model."""
-    from stonefish_slam.core.scan_match_covariance import random_walk_covariance
+    random_walk_covariance = load_module('stonefish_slam/core/scan_match_covariance.py',
+                                         'scan_match_covariance_under_test').random_walk_covariance
     rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), 0.5, 1.0)
     q = [1.12e-3, 1.0e-3, 6.17e-3]
     Di, Dj, z = gtsam.Pose2(0.3, -0.1, 0.05), gtsam.Pose2(-0.2, 0.15, -0.08), gtsam.Pose2(4.0, -2.5, 0.4)
@@ -705,11 +739,12 @@ def test_the_d_term_is_the_two_increments_carried_to_the_keyframe_measurement(cp
     assert traces[0] < traces[1] < traces[2]
 
 
-def test_the_measured_covariance_holds_when_the_images_are_far_from_their_keyframes(cpr):
+def test_the_measured_covariance_holds_when_the_images_are_far_from_their_keyframes(cpr, load_module):
     """Images up to 1 s from their keyframes, D's dead-reckoning noise drawn from its own model (random walk over
     |dt|, odom_noise_density) on top of the far-nadir registration of the review test: measure()'s covariance
     with the D term whitens the spread of z_k about the true keyframe pose — every eigenvalue in [0.8, 1.25]."""
-    from stonefish_slam.core.scan_match_covariance import random_walk_covariance
+    random_walk_covariance = load_module('stonefish_slam/core/scan_match_covariance.py',
+                                         'scan_match_covariance_under_test').random_walk_covariance
     rng = np.random.default_rng(23)
     c, n, sigma = _FAR['c'], _FAR['n'], 0.05
     q = np.array([1.12e-3, 1.0e-3, 6.17e-3])
