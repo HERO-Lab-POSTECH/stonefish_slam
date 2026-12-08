@@ -63,7 +63,8 @@ def test_both_odometry_types_reach_the_pairer():
     nav = ast.dump(_func(_slam_tree(), "_nav_callback"))
     assert "lignav_local_pose3" in nav and "r2g" in nav
     paired = ast.dump(_func(_slam_tree(), "_paired"))
-    assert "_lignav_to_world_odom" in paired and "slam_callback_integrated" in paired
+    assert "_lignav_to_world_odom" in paired and "_release_paired_frames" in paired
+    assert "slam_callback_integrated" in ast.dump(_func(_slam_tree(), "_release_paired_frames"))
 
 
 def _lift(name, namespace):
@@ -106,30 +107,44 @@ def test_sonar_callback_feeds_the_queued_navigation_first_then_the_frame():
     calls = []
     pairer = types.SimpleNamespace(add_nav=lambda *a: calls.append(("nav",) + a),
                                    add_sonar=lambda *a: calls.append(("sonar",) + a))
-    node = types.SimpleNamespace(nav_pairer=pairer, _nav_inbox=NavInbox(10 ** 18))
+    node = types.SimpleNamespace(nav_pairer=pairer, _nav_inbox=NavInbox(10 ** 18),
+                                 _release_paired_frames=lambda: calls.append(("release",)))
     node._nav_inbox.push(1, "p1", "m1")
     node._nav_inbox.push(2, "p2", "m2")
     frame = types.SimpleNamespace(header=types.SimpleNamespace(stamp="STAMP"))
     _lift("_sonar_callback", {"_stamp_to_ns": lambda s: f"ns({s})"})(node, frame)
-    assert calls == [("nav", 1, "p1", "m1"), ("nav", 2, "p2", "m2"), ("sonar", "ns(STAMP)", frame)]
+    assert calls == [("nav", 1, "p1", "m1"), ("nav", 2, "p2", "m2"), ("sonar", "ns(STAMP)", frame),
+                     ("release",)], "frames waiting for the altimeter are released on every sonar frame"
     assert not node._nav_inbox
 
 
-def test_paired_converts_with_the_sonar_stamp_and_the_nearer_message_then_runs_slam():
+def test_paired_converts_with_the_sonar_stamp_and_the_nearer_message_then_waits_for_the_altimeter():
     seen = []
     odom = object()
     node = types.SimpleNamespace(
-        odom_type="lignav",
+        odom_type="lignav", _frames_waiting_altitude=[],
         _lignav_to_world_odom=lambda pose, stamp, nav: seen.append(("convert", pose, stamp, nav)) or odom,
-        slam_callback_integrated=lambda sonar, o: seen.append(("slam", sonar, o)))
+        _release_paired_frames=lambda: seen.append(("release",)))
     sonar = types.SimpleNamespace(header=types.SimpleNamespace(stamp="SONAR_STAMP"))
     _lift("_paired", {})(node, sonar, "POSE", "NAV")
-    assert seen == [("convert", "POSE", "SONAR_STAMP", "NAV"), ("slam", sonar, odom)]
+    assert seen == [("convert", "POSE", "SONAR_STAMP", "NAV"), ("release",)]
+    assert node._frames_waiting_altitude == [(sonar, odom)], "the pair waits for the altimeter, in order"
 
     seen.clear()                                                     # the anchor may skip a frame
+    node._frames_waiting_altitude.clear()
     node._lignav_to_world_odom = lambda *a: None
     _lift("_paired", {})(node, sonar, "POSE", "NAV")
-    assert seen == [], "a frame the anchor skips must not reach the SLAM callback"
+    assert seen == [] and node._frames_waiting_altitude == [], \
+        "a frame the anchor skips must not reach the SLAM callback"
+
+
+def test_the_navigation_inbox_keeps_navigations_data_time_after_draining():
+    inbox = NavInbox(10 ** 18)
+    assert inbox.newest_ns is None
+    inbox.push(5, "p", "m")
+    inbox.push(3, "p", "m")                                         # out of order: data time stays 5
+    inbox.drain()
+    assert inbox.newest_ns == 5
 
 
 def test_every_pair_is_measured_and_logged_on_its_own_line():

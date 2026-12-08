@@ -293,7 +293,8 @@ def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_or
     got = []
     node = types.SimpleNamespace(
         odom_type="odometry", _nav_inbox=NavInbox(10 ** 18), _publish_nav_rate_pose=lambda *a: None,
-        nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None))
+        nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None),
+        _release_paired_frames=lambda: None)
     n = 20000
     consuming = threading.Event()
 

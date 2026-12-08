@@ -28,6 +28,14 @@ All notable changes to this project will be documented in this file.
     DR 의 IMU 짝짓기(200)도 같은 규칙.
   - 고도는 그 순간 마지막에 받은 값을 썼다. → 표본을 stamp 와 함께 쌓고(항법 그룹에서 받음) 프레임마다 그 stamp
     이하 최신 표본을 쓴다(`_altitude_at`). 키프레임 처리(FFT · 루프 자국 · 계측 줄)는 키프레임이 실어 온 고도만 읽는다.
+    그래도 그 표본이 **아직 도착하지 않았으면** 더 묵은 표본이 들어갔다(12-09: 1 CPU 판이 0.5 s 묵은 5.15 m 대
+    5.08 m → FFT 시드 2 mm → 루프 z 수 cm; 같은 설정 4 CPU 두 판도 부하가 오른 판에서 갈림). → 짝지은 프레임은
+    그 stamp 이하 표본이 더 올 수 없을 때 순서대로 나간다(`_release_paired_frames` · `_altitude_settled`, 소나 콜백
+    스레드): 최신 표본이 stamp 이상이거나, 최신 + 관측 최단 간격이 stamp 뒤거나, 고도계가 멈춘 것으로 보일 때
+    (항법 자료 시각이 최신 표본보다 「둔 표본이 도착 때 보인 최대 lag + 관측 주기(중앙 간격)」 넘게 앞섬 — DVL
+    끊김). 끊김 첫머리의 프레임은 그만큼(정상 때 lag ≈ 수 ms + 5 Hz 주기 0.2 s)까지만 기다리고, 그 뒤 프레임은
+    기다리지 않는다. 고도계가 없으면 기다리지 않는다. 새 상수 없음(표본 · 지평 30 s 에서 셈). `NavInbox.newest_ns`
+    (항법 자료 시각) 추가, `[INSTR] sync` 에 `alt_waiting` · `alt_stalled` · `alt_stall_wait_max` 를 붙임.
   - 함께: 의미 탐지 구독과 `camera_vo` 구독을 키프레임 그룹으로(그래프 · 버퍼를 한 스레드만 만짐, 둘 다 기본 꺼짐).
     `[INSTR] sync` 는 고른 순간의 값으로 처리 시작에 찍히고 `sel_lag`(고를 때 노드 시계 − stamp) · `kf_wait`(대기열에서
     기다린 s) · `kf_queue` 를 붙인다(`queue=` 칸은 빠짐). `[INSTR] counters` 의 `feat_frames` 는 이제 특징을 뽑은
@@ -38,7 +46,8 @@ All notable changes to this project will be documented in this file.
   - `scripts/fake_detection_publisher.py` 의 설명은 아직 `filter.skip` 을 말한다(고치지 않음).
   - 시험: 새 `test_keyframe_choice.py`(특징이 앞서 받은 프레임 수와 무관 · 사이 프레임이 빠져도 같은 키프레임 ·
     소나 경로가 그래프에 닿지 않음 · 처리 그룹 · 가드 조건이 대기열을 순서대로 비움 · 고도 stamp 조회 · 처리 쪽은
-    키프레임 고도만), `test_lignav.py` · `test_dead_reckoning_imu_pairing.py`(개수 → stamp 지평),
+    키프레임 고도만 · 늦게 오는 고도 표본을 기다림 · 고도계 멈춤(DVL 끊김)에서 lag + 주기까지만 기다림 · 고도계
+    없으면 안 기다림), `test_lignav.py` · `test_dead_reckoning_imu_pairing.py`(개수 → stamp 지평),
     `test_sync_pairing.py`(입력 셋 RELIABLE · KEEP_ALL · 파라미터 없음), `test_nav_rate_output.py`(그룹 둘 · 스레드 셋).
 
 ### Removed

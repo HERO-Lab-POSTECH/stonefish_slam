@@ -178,12 +178,22 @@ class NavInbox(object):
         self._horizon_ns = int(horizon_ns)
         self._items = deque()                 # (stamp_ns, Pose3, payload)
         self._lock = threading.Lock()
+        self._newest_ns = None                # navigation's data time: the newest stamp pushed, kept after drain
 
     def push(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> None:
         with self._lock:
             self._items.append((stamp_ns, pose3, payload))
+            if self._newest_ns is None or stamp_ns > self._newest_ns:
+                self._newest_ns = stamp_ns
             while self._items[0][0] < stamp_ns - self._horizon_ns:
                 self._items.popleft()
+
+    @property
+    def newest_ns(self):
+        """The newest navigation stamp received so far (None before the first): how far navigation's
+        data has come, which the altimeter wait compares the altimeter against (slam.py)."""
+        with self._lock:
+            return self._newest_ns
 
     def drain(self) -> list:
         """Everything queued so far, oldest first; the queue is empty after."""

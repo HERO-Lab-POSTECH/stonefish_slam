@@ -342,12 +342,21 @@ class SLAMNode(Node):
         # Altimeter. Samples are kept with their stamps (_altitude_callback, navigation group) and a
         # frame is projected with the newest sample stamped at or before its own stamp
         # (_altitude_at): the value last received when the frame happens to be handled depends on
-        # thread timing (tracks/spread.md). `altitude_m` is that value for the frame the sonar
+        # thread timing (tracks/spread.md), and a frame waits until no sample at or before its stamp
+        # can still arrive (_release_paired_frames). `altitude_m` is that value for the frame the sonar
         # callback is selecting (feature extraction reads it there); keyframe processing reads the
         # altitude its keyframe carries (`frame.altitude`), never this.
         self.altitude_m = None
-        self._altitude_history = deque()      # (stamp_ns, metres), increasing stamps
+        # (stamp_ns, metres, lag_ns): increasing stamps; lag = navigation's data time when the sample
+        # arrived minus its stamp (None before navigation's first sample)
+        self._altitude_history = deque()
         self._altitude_lock = threading.Lock()
+        self._altitude_interval_ns = None     # (shortest, median) interval between the samples kept
+        self._altitude_lag_max_ns = None      # the largest arrival lag among the samples kept
+        # Paired frames waiting until no altimeter sample at or before their stamp can still arrive
+        # (_release_paired_frames), oldest first; and how often the altimeter was found stalled.
+        self._frames_waiting_altitude = deque()
+        self.altitude_wait_stats = {'stalled': 0, 'stall_wait_max_s': 0.0}
         # Keyframes chosen by the sonar callback, waiting for keyframe processing (its own
         # callback group, _process_next_keyframe), oldest first.
         self._keyframes_waiting = deque()
@@ -1385,6 +1394,9 @@ class SLAMNode(Node):
         (ns) of this keyframe. Taken when the sonar callback chooses the keyframe and logged
         when its processing starts (_process_keyframe adds how long it waited); `sel_lag` is the
         node clock minus `t` at the choice, how far the choosing is behind the input.
+        `alt_waiting` is the paired frames still waiting for the altimeter, `alt_stalled` how many
+        frames went on a stalled altimeter and `alt_stall_wait_max` the most navigation data time
+        (s) one of those waited past its stamp (_altitude_settled).
         """
         s = self.sync_stats
         mean = s['abs_sum'] / s['pairs'] if s['pairs'] else float('nan')
@@ -1398,9 +1410,12 @@ class SLAMNode(Node):
                      f"held={st['held']} dropped_old={st['dropped_old']} dropped_gap={st['dropped_gap']} "
                      f"dropped_overflow={st['dropped_overflow']}")
         lag = (self.get_clock().now().nanoseconds - s['t_ns']) * 1e-9
+        a = self.altitude_wait_stats
         return (f"[INSTR] sync dt={s['last']:+.4f} abs_mean={mean:.4f} abs_max={s['abs_max']:.4f} "
                 f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} "
-                f"t={s['t_ns']}" + extra + f" sel_lag={lag:.3f}")
+                f"t={s['t_ns']}" + extra + f" sel_lag={lag:.3f}"
+                f" alt_waiting={len(self._frames_waiting_altitude)} alt_stalled={a['stalled']}"
+                f" alt_stall_wait_max={a['stall_wait_max_s']:.3f}")
 
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
         """Buffers ground truth (world_ned) for the privileged LIGnav anchor."""
@@ -1410,12 +1425,14 @@ class SLAMNode(Node):
         """Sonar frame -> the pairer, after the navigation received so far (default group).
 
         The queued navigation samples go in first, in arrival order; each may complete a
-        waiting frame, which the pairer emits into the SLAM callback. The frame then waits in
-        the pairer until navigation reaches its stamp.
+        waiting frame, which the pairer emits (_paired). The frame then waits in the pairer
+        until navigation reaches its stamp, and paired frames wait for the altimeter
+        (_release_paired_frames) — released here too, as altimeter samples come in between.
         """
         for sample in self._nav_inbox.drain():
             self.nav_pairer.add_nav(*sample)
         self.nav_pairer.add_sonar(_stamp_to_ns(sonar_msg.header.stamp), sonar_msg)
+        self._release_paired_frames()
 
     def _nav_callback(self, msg) -> None:
         """Odometry sample (Odometry | LIGnav), navigation group: the SLAM output, and the pairing's queue."""
@@ -1454,7 +1471,7 @@ class SLAMNode(Node):
             self.publish_pose(msg.header.stamp, out[0], out[1], twist)
 
     def _paired(self, sonar_msg, pose, nav_msg) -> None:
-        """A sonar frame with the odometry pose at its own stamp -> the SLAM callback."""
+        """A sonar frame with the odometry pose at its own stamp -> the altimeter wait -> the SLAM callback."""
         stamp = sonar_msg.header.stamp
         if self.odom_type == 'lignav':
             odom_msg = self._lignav_to_world_odom(pose, stamp, nav_msg)
@@ -1467,7 +1484,59 @@ class SLAMNode(Node):
             odom_msg.pose.covariance = nav_msg.pose.covariance
             odom_msg.twist.twist = nav_msg.twist.twist       # of the nearer sample
         if odom_msg is not None:
+            self._frames_waiting_altitude.append((sonar_msg, odom_msg))
+            self._release_paired_frames()
+
+    def _release_paired_frames(self) -> None:
+        """Paired frames -> the SLAM callback, in order, once their altitude is settled (sonar thread).
+
+        A frame is projected with the altimeter sample at or before its stamp (_altitude_at).
+        Navigation waits for the frame's stamp in the pairer, but the altimeter is a stream of its
+        own and can be behind both: a frame chosen at once could take an older sample than one
+        still on its way, and the choice would depend on thread timing again (a 1-CPU replay took a
+        sample 0.5 s old — tracks/spread.md §4.9). So a frame goes on only when
+        _altitude_settled says no sample at or before its stamp can still arrive.
+        """
+        while self._frames_waiting_altitude:
+            sonar_msg, odom_msg = self._frames_waiting_altitude[0]
+            if not self._altitude_settled(_stamp_to_ns(sonar_msg.header.stamp)):
+                return
+            self._frames_waiting_altitude.popleft()
             self.slam_callback_integrated(sonar_msg, odom_msg)
+
+    def _altitude_settled(self, stamp_ns: int) -> bool:
+        """Can no altimeter sample stamped at or before `stamp_ns` still arrive?
+
+        Settled when
+        - there is no altimeter, or one sample only, or none arrived after navigation's first sample
+          (no interval or lag to judge by — start-up only): nothing to wait for;
+        - the newest sample is at or after the stamp (samples arrive in stamp order);
+        - the newest sample plus the shortest interval seen is after the stamp: the next sample
+          cannot be at or before it;
+        - the altimeter has stalled (a DVL dropout stops it while navigation goes on): navigation's
+          data time is past the newest sample by more than the largest lag any kept sample arrived
+          with plus the altimeter's period (median interval; a past dropout's gap does not inflate
+          it). A frame then goes with the newest sample, as it did before this wait. At a dropout's
+          start a frame waits at most that lag plus that period of navigation data time past the
+          newest sample; frames after that do not wait.
+        All from the samples kept (the navigation history's horizon), no constant of its own. An
+        altimeter falling further behind than any kept sample did is taken for stalled: its frames
+        go with the newest sample, which is where thread timing can still choose.
+        """
+        with self._altitude_lock:
+            h = self._altitude_history
+            newest = h[-1][0] if h else None
+            interval, lag_max = self._altitude_interval_ns, self._altitude_lag_max_ns
+        if newest is None or interval is None or lag_max is None \
+                or newest >= stamp_ns or newest + interval[0] > stamp_ns:
+            return True
+        nav = self._nav_inbox.newest_ns
+        if nav is not None and nav - newest > lag_max + interval[1]:
+            s = self.altitude_wait_stats
+            s['stalled'] += 1
+            s['stall_wait_max_s'] = max(s['stall_wait_max_s'], (nav - stamp_ns) * 1e-9)
+            return True
+        return False
 
     def _lignav_to_world_odom(self, local, stamp, nav_msg):
         """LIGnav pose (dead reckoning) -> Odometry.
@@ -2276,22 +2345,29 @@ class SLAMNode(Node):
 
         유효하지 않은 값(무한 · 0 이하)은 버린다 — 그 사이 프레임은 앞의 유효 표본을 쓴다(전과 같음).
         시각이 앞 표본보다 늦지 않은 표본(중복 · 순서 바뀜)도 버린다. 항법 기록과 같은 30 s 만 둔다.
+        표본마다 도착 때 항법 자료 시각과의 차(lag)를 적고, 둔 표본들의 최단 · 최장 간격과 최대 lag 를
+        갱신한다 — 프레임의 고도가 정해졌는지(_altitude_settled)를 그것으로 판단한다.
         """
         if not np.isfinite(msg.range) or msg.range <= 0.0:
             return
         stamp_ns = _stamp_to_ns(msg.header.stamp)
+        nav_ns = self._nav_inbox.newest_ns
         with self._altitude_lock:
             h = self._altitude_history
             if h and stamp_ns <= h[-1][0]:
                 return
-            h.append((stamp_ns, float(msg.range)))
+            h.append((stamp_ns, float(msg.range), None if nav_ns is None else nav_ns - stamp_ns))
             while h[0][0] < stamp_ns - self.nav_pairer.horizon_ns:
                 h.popleft()
+            gaps = np.diff([t for t, _, _ in h])
+            self._altitude_interval_ns = (int(gaps.min()), int(np.median(gaps))) if len(gaps) else None
+            lags = [lag for _, _, lag in h if lag is not None]
+            self._altitude_lag_max_ns = max(lags) if lags else None
 
     def _altitude_at(self, stamp_ns: int):
         """The newest altimeter value stamped at or before `stamp_ns`, None when there is none."""
         with self._altitude_lock:
-            for t, value in reversed(self._altitude_history):
+            for t, value, _ in reversed(self._altitude_history):
                 if t <= stamp_ns:
                     return value
         return None
