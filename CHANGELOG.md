@@ -85,6 +85,7 @@ All notable changes to this project will be documented in this file.
     에 자기 값(q · ICP 배율 보정). 옛 대체 경로와 고정 잡음은 코드에 남기고 지울 후보로 적음(운영자 승인
     대상). `config/sim_eval_fusion.yaml` 은 이제 기본값과 같다 — 시험이 둘을 묶는다
 
+- **카메라 상대 운동 요인** (`core/visual_odometry.py` · `core/camera_vo_input.py`, `camera_vo.enable` 기본 끔, `feat/camera-vo-factor`, 2026-12-08) — 키프레임 쌍마다 카메라 몸체 Pose2 증분 + 추정 공분산(x `cov_scale`)을 Cauchy(2.3849) BetweenFactorPose2 로 넣는다. 실행 경로에 GT · 장면 모델 없음(영상 · CameraInfo · 장착값 · 추측항법 자세만). 스테레오: ORB 상호 최근접 짝, 옥타브별 잡음(ORB-SLAM 의 층별 정보) · 좌우 행 잔차로 잰 잡음, 역깊이 점, RANSAC EPnP 초기값, 두 시점 스테레오 번들 조정(LM, Schur 소거), 공분산 s^2 sigma^2 S^-1. 좌우 영상 시각이 다르면(보관 시뮬 bag: 우 영상이 32 ms 먼저) 그 사이 몸체 이동을 추측항법으로 넣는다. 영상 시각 ↔ 키프레임 시각은 추측항법으로 옮긴다. 단안: MAGSAC++ 기본행렬 → yaw 만. 보관 스테레오 bag 오프라인(V4, GT 는 평가에만, `tools/camera_vo_offline`): 1.5 s 쌍 290 개 중 192 개 성공, 병진 오차 중앙 6 cm(이동 0.73 m), yaw 0.15°, 축척 1.000, 시차는 메시 광선 대비 편향 0.02 px. NEES 중앙 10(기대 2.4) — 공분산이 아직 약 4 배 낙관적이라 `cov_scale` 을 추측항법 대비 혁신으로 정답 없이 맞춘다. 영상 시각은 GT 대비 약 −75 ms 늦게 찍힌다(`time_offset`)
 - **v2.7 통합 시나리오 이식** (김민종 colcon_ws2, 08-26~27 작업, 2026-12-07 수령 — 2026-08-20
   스냅샷(PR #12) 이후 차분, `feat/v27-scenario-port`). 기본값은 기존 동작이다
   (`odometry` · 유효 거리 끔 · `ema` · `slam`) — **단 하나, 항법 구독 QoS 가 KEEP_ALL 로 바뀐다**
