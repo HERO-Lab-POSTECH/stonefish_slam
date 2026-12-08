@@ -2,15 +2,16 @@
 """ROS wiring of the camera loop source (core/camera_place_recognition.py).
 
 The SLAM node creates one ``CameraLoopInput`` together with the loop module (loop.enable, slam mode,
-odom_type 'odometry'). It subscribes to the left image, its CameraInfo and the dead-reckoning odometry,
-buffering a few seconds; image callbacks only store the message. At each keyframe the image nearest
-the keyframe stamp whose instant the dead-reckoning buffer covers is decoded and handed to
-``CameraPlaceRecognition.add`` with the altitude, the dead-reckoning attitude's roll and pitch at the
-image instant (the IMU's) and D = the keyframe's own dead-reckoning pose (the node's navigation pairing)
-to the dead-reckoning pose at the image instant. The subscriptions share the node's default callback
-group with the keyframe processing, so during a keyframe they lag by up to its duration: in the first
-live replay, which took D from the buffer at both instants, 95 of 110 keyframes found no buffered pose. When no image arrives nothing is added: the camera is never a candidate
-source and the loop module runs on the sonar alone. Runtime inputs only — no ground truth.
+odom_type 'odometry'). It subscribes to the left image and its CameraInfo, buffering a few seconds;
+image callbacks only store the message. Poses come from the node's own navigation pairing
+(``SonarNavPairer.pose_at``: the dead-reckoning samples the keyframes are paired with, 30 s of history).
+At each keyframe the image nearest the keyframe stamp that the history covers is decoded and handed to
+``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the image
+instant (the IMU's) and D = the keyframe's navigation pose to the one at the image instant. (A
+dead-reckoning subscription of this input's own, in the default callback group with the keyframe
+processing, lagged behind it: live replay 12-08, 95 of 110 and then 28 of 73 keyframes without a pose.)
+When no image arrives nothing is added: the camera is never a candidate source and the loop module
+runs on the sonar alone. Runtime inputs only — no ground truth.
 """
 
 import os
@@ -20,11 +21,10 @@ from collections import deque
 import cv2
 import gtsam
 import numpy as np
-from nav_msgs.msg import Odometry
 from sensor_msgs.msg import CameraInfo, Image
 
 from stonefish_slam.core.camera_place_recognition import CameraPlaceRecognition, Vocabulary, level_from_body
-from stonefish_slam.core.camera_vo_input import PoseBuffer, _decode, _stamp_s
+from stonefish_slam.core.camera_vo_input import _decode, _stamp_s
 from stonefish_slam.core.visual_odometry import CameraRig
 
 
@@ -46,9 +46,10 @@ def default_vocabulary() -> str:
 class CameraLoopInput:
     """Subscriptions and the per-keyframe camera entry of the loop module's camera source."""
 
-    BUFFER_SECONDS = 3.0   # images and dead reckoning kept (keyframe callback latency bound)
+    BUFFER_SECONDS = 3.0   # images kept (keyframe callback latency bound)
 
-    def __init__(self, node, odom_topic: str, qos):
+    def __init__(self, node, qos, pose3_at):
+        """pose3_at(stamp_ns) -> gtsam.Pose3 (navigation, world <- body) or None: SonarNavPairer.pose_at."""
         d = node.declare_parameter
         d('loop.camera.image_topic', '/bluerov2/stereo/left/image_color')
         d('loop.camera.camera_info_topic', '/bluerov2/stereo/left/camera_info')
@@ -69,11 +70,10 @@ class CameraLoopInput:
             alpha=g('loop.camera.alpha'), top_k=g('loop.camera.top_k'),
             null_per_attempt=g('loop.null_per_attempt'))
         self.images = deque()
-        self.dr = PoseBuffer(self.BUFFER_SECONDS)
+        self.pose3_at = pose3_at
         self.count = dict(keyframes=0, added=0, no_image=0, no_pose=0, no_floor=0, error=0)
         node.create_subscription(CameraInfo, g('loop.camera.camera_info_topic'), self._on_info, qos)
         node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos)
-        node.create_subscription(Odometry, odom_topic, self._on_odom, qos)
         self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {path}, ground_sigma "
                       f"{self.recognition.ground_sigma} m, covariance_scale {self.recognition.cov_scale}, "
                       f"alpha {self.recognition.alpha}, top_k {self.recognition.top_k}")
@@ -89,9 +89,9 @@ class CameraLoopInput:
         while self.images and self.images[0][0] < t - self.BUFFER_SECONDS:
             self.images.popleft()
 
-    def _on_odom(self, msg: Odometry) -> None:
-        p, q = msg.pose.pose.position, msg.pose.pose.orientation
-        self.dr.add(_stamp_s(msg.header.stamp), (p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+    def _pose(self, t: float):
+        p = self.pose3_at(int(round(t * 1e9)))
+        return None if p is None else np.asarray(p.matrix())
 
     def keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
         """Hand keyframe ``key``'s image to the place recognition (call before the loop attempt).
@@ -113,7 +113,7 @@ class CameraLoopInput:
         if not self.images or self.recognition.ground is None:
             self.count['no_image'] += 1
             return False
-        pick = nearest_covered(self.images, t_kf, self.dr.at)
+        pick = nearest_covered(self.images, t_kf, self._pose)
         if pick is None:
             self.count['no_pose'] += 1
             return False

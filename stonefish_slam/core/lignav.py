@@ -254,6 +254,16 @@ class SonarNavPairer(object):
         if self._poses.add(stamp_ns, pose3, payload):
             self._flush()
 
+    def pose_at(self, stamp_ns: int) -> Optional[gtsam.Pose3]:
+        """Navigation pose interpolated at ``stamp_ns`` within the history, or None outside it —
+        for other readers of the paired navigation (the camera loop source,
+        core/camera_loop_input.py). Same thread as add_nav / add_sonar (the default group)."""
+        span = self._poses.span()
+        if span is None or not span[0] <= stamp_ns <= span[1]:
+            return None
+        found = self._poses.at(stamp_ns)
+        return None if found is None else found[0]
+
     def add_sonar(self, stamp_ns: int, sonar_msg) -> None:
         """One sonar frame; emitted now if navigation already reaches its stamp."""
         self._pending.append((stamp_ns, sonar_msg))
