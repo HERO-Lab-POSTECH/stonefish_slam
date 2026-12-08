@@ -1724,8 +1724,8 @@ class SLAMNode(Node):
                 # Loop closure: every keyframe is observed (eligibility), attempts every
                 # loop.try_interval keyframes; the camera source takes the keyframe's image first
                 if self.camera_loop is not None:
-                    self.camera_loop.keyframe(self.fg.current_key - 1,
-                                              frame.time.sec + frame.time.nanosec * 1e-9, self.altitude_m)
+                    self.camera_loop.keyframe(self.fg.current_key - 1, frame.time.sec + frame.time.nanosec * 1e-9,
+                                              self.altitude_m, frame.dr_pose)
                 if self.loop_closure is not None and self.loop_closure.on_keyframe(
                         self.fg.current_key % self.loop_try_interval == 0, self.altitude_m):
                     self.fg.update_graph()

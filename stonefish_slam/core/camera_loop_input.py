@@ -4,11 +4,13 @@
 The SLAM node creates one ``CameraLoopInput`` together with the loop module (loop.enable, slam mode,
 odom_type 'odometry'). It subscribes to the left image, its CameraInfo and the dead-reckoning odometry,
 buffering a few seconds; image callbacks only store the message. At each keyframe the image nearest
-the keyframe stamp is decoded and handed to ``CameraPlaceRecognition.add`` with the altitude, the
-dead-reckoning attitude's roll and pitch at the image instant (the IMU's) and D, the body at the image
-instant in the body at the keyframe instant. When no image arrives nothing is added: the camera is
-never a candidate source and the loop module runs on the sonar alone. Runtime inputs only — no ground
-truth.
+the keyframe stamp whose instant the dead-reckoning buffer covers is decoded and handed to
+``CameraPlaceRecognition.add`` with the altitude, the dead-reckoning attitude's roll and pitch at the
+image instant (the IMU's) and D = the keyframe's own dead-reckoning pose (the node's navigation pairing)
+to the dead-reckoning pose at the image instant. The subscriptions share the node's default callback
+group with the keyframe processing, so during a keyframe they lag by up to its duration: in the first
+live replay, which took D from the buffer at both instants, 95 of 110 keyframes found no buffered pose. When no image arrives nothing is added: the camera is never a candidate
+source and the loop module runs on the sonar alone. Runtime inputs only — no ground truth.
 """
 
 import os
@@ -24,6 +26,16 @@ from sensor_msgs.msg import CameraInfo, Image
 from stonefish_slam.core.camera_place_recognition import CameraPlaceRecognition, Vocabulary, level_from_body
 from stonefish_slam.core.camera_vo_input import PoseBuffer, _decode, _stamp_s
 from stonefish_slam.core.visual_odometry import CameraRig
+
+
+def nearest_covered(images, t: float, pose_at):
+    """(stamp, message, world <- body at the stamp) of the image nearest t whose instant pose_at
+    covers, or None. images: (stamp, message) pairs; pose_at(stamp) -> 4x4 or None."""
+    for t_img, msg in sorted(images, key=lambda e: abs(e[0] - t)):
+        T = pose_at(t_img)
+        if T is not None:
+            return t_img, msg, T
+    return None
 
 
 def default_vocabulary() -> str:
@@ -81,7 +93,7 @@ class CameraLoopInput:
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         self.dr.add(_stamp_s(msg.header.stamp), (p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
 
-    def keyframe(self, key: int, t_kf: float, altitude) -> bool:
+    def keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
         """Hand keyframe ``key``'s image to the place recognition (call before the loop attempt).
 
         Any failure is counted and logged, never raised: the camera must not take the SLAM callback
@@ -89,7 +101,7 @@ class CameraLoopInput:
         self.count['keyframes'] += 1
         t0 = time.perf_counter()
         try:
-            return self._keyframe(key, t_kf, altitude)
+            return self._keyframe(key, t_kf, altitude, dr_pose)
         except Exception as e:  # noqa: BLE001 — module boundary: count, log, keep the node alive
             self.count['error'] += 1
             self.log.warn(f"[LOOPCAM] keyframe {key} error {type(e).__name__}: {e}")
@@ -97,18 +109,19 @@ class CameraLoopInput:
         finally:
             self.recognition.last_add_s = time.perf_counter() - t0
 
-    def _keyframe(self, key: int, t_kf: float, altitude) -> bool:
+    def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
         if not self.images or self.recognition.ground is None:
             self.count['no_image'] += 1
             return False
-        t_img, msg = min(self.images, key=lambda e: abs(e[0] - t_kf))
-        T_img, M = self.dr.at(t_img), self.dr.motion(t_kf, t_img)
-        if T_img is None or M is None:
+        pick = nearest_covered(self.images, t_kf, self.dr.at)
+        if pick is None:
             self.count['no_pose'] += 1
             return False
+        _, msg, T_img = pick
         img = _decode(msg)
         gray = img[..., 0] if img.shape[2] == 1 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        D = gtsam.Pose2(float(M[0, 3]), float(M[1, 3]), float(np.arctan2(M[1, 0], M[0, 0])))
+        D = dr_pose.between(gtsam.Pose2(float(T_img[0, 3]), float(T_img[1, 3]),
+                                        float(np.arctan2(T_img[1, 0], T_img[0, 0]))))
         ok = self.recognition.add(key, gray, altitude, level_from_body(T_img[:3, :3]), D)
         self.count['added' if ok else 'no_floor'] += 1
         return ok
