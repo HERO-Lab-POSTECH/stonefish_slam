@@ -33,7 +33,14 @@ level shared with PCM:
    its Hessian at the registration (central differences on x, y and theta, steps rho, rho,
    rho / median source range) is the measurement information. A direction with no curvature
    (a floor that slides along-track) carries no information: there the variance is the
-   prior's chi-square box, the region the local search explores.
+   prior's chi-square box, the region the local search explores. -log f is a log-likelihood
+   only up to a scale (how many independent observations the overlap holds), so the
+   covariance is ``cov_scale`` x the inverse Hessian. The scale is fitted without ground
+   truth on short baselines (``fit_cov_scale``): every keyframe registered, exactly as a
+   loop, against the nearest keyframe whose data it does not share, where the navigation's
+   own prediction is accurate and its covariance small — median NIS = median chi2_3. On a
+   long loop the graph's prediction covariance swamps the measurement's and the scale
+   cannot be told apart (fitted there it sticks at 0).
 6. **Verification** — Mahalanobis test against the graph prediction,
    d^2 = e^T (Sigma_prior + Sigma_z)^-1 e <= chi2_3(confidence).
 7. **Consistency** — PCM (Mangelson et al., ICRA 2018) with the paper's error covariance:
@@ -269,6 +276,51 @@ def robust_parts(factor):
     return cov, float(c)
 
 
+def measurement_cov(H: np.ndarray, cov_prior: np.ndarray, scale: float, box_k: float) -> np.ndarray:
+    """scale x H^-1, each eigen-direction of H capped at the prior's chi-square box.
+
+    H is the Laplace information of the overlap at scale 1. Along an eigen-direction with less
+    curvature than the box (a floor sliding along-track, or z not a strict maximum) the local
+    search could find nothing: the variance there is the box's, box_k^2 v' Sigma_prior v.
+    """
+    w, V = np.linalg.eigh(np.asarray(H, float) / float(scale))
+    box = box_k ** 2 * np.asarray(cov_prior, float)
+    floor = np.array([1.0 / max(float(v @ box @ v), 1e-12) for v in V.T])
+    w = np.maximum(w, floor)
+    return V @ np.diag(1.0 / w) @ V.T
+
+
+def fit_cov_scale(records, box_k: float, lo: float = 1e-6, hi: float = 1e6):
+    """Scale s with median(nu' (Sigma_pred + measurement_cov(H, Sigma_prior, s))^-1 nu) = median(chi2_3).
+
+    No reference: each record (nu, H, Sigma_prior, Sigma_pred) is a registration's innovation
+    against a prediction that does not use the registered data, with that prediction's own
+    covariance. Medians, so that the tail (wrong registrations) does not set the scale — the
+    form of eval/noise_calibration.icp_scale_from_innovation. The median NIS falls
+    monotonically in s; returns (s, median NIS at s, median NIS of the prediction alone), with
+    s = lo when the prediction alone already explains the innovations (not identified) and hi
+    when no scale in range does.
+    """
+    target = float(chi2.ppf(0.5, 3))
+    recs = [(np.asarray(nu, float), np.asarray(H, float), np.asarray(cp, float), np.asarray(cq, float))
+            for nu, H, cp, cq in records]
+
+    def nis(s):
+        return float(np.median([mahalanobis2(nu, cq + measurement_cov(H, cp, s, box_k)) for nu, H, cp, cq in recs]))
+
+    pred_only = float(np.median([mahalanobis2(nu, cq) for nu, _, _, cq in recs]))
+    if nis(lo) <= target:
+        return lo, nis(lo), pred_only
+    if nis(hi) > target:
+        return hi, nis(hi), pred_only
+    a, b = np.log(lo), np.log(hi)
+    for _ in range(50):   # log-bisection: 27.6 / 2^50 in log s
+        m = 0.5 * (a + b)
+        a, b = (m, b) if nis(np.exp(m)) > target else (a, m)
+    s = float(np.exp(0.5 * (a + b)))
+    return s, nis(s), pred_only
+
+
 def _stamp(t) -> float:
     """Seconds from a builtin_interfaces Time, an rclpy Time or a number."""
     if hasattr(t, 'sec'):
@@ -318,6 +370,10 @@ class LoopClosure:
         source_frames: keyframes aggregated into each side's cloud.
         null_per_attempt: null draws added per attempt once the pool holds the minimum
             (a compute bound; the first attempt draws the whole minimum).
+        cov_scale: measurement covariance = cov_scale x the overlap's inverse Laplace
+            information. Fitted without ground truth (``fit_cov_scale`` on ``short_baseline``
+            pairs, ``scripts/loop_closure_offline.py --calibrate``); the node's value is
+            ``loop.covariance_scale``.
         log: callable for one-line instrumentation (the node passes get_logger().info).
         camera: optional second registration of the same candidate, ``camera(i, j)`` ->
             (gtsam.Pose2 z of i in j's frame, 3x3 covariance) or None — e.g. the camera lane's
@@ -337,7 +393,8 @@ class LoopClosure:
 
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
                  min_pcm: int = 4, pcm_window: int = 10, source_frames: int = 5,
-                 null_per_attempt: int = 5, log: Optional[Callable[[str], None]] = None,
+                 null_per_attempt: int = 5, cov_scale: float = 1.0,
+                 log: Optional[Callable[[str], None]] = None,
                  dump_path: str = '', camera: Optional[Callable] = None,
                  camera_band: Optional[Callable] = None):
         self.fg = fg
@@ -355,6 +412,7 @@ class LoopClosure:
         self.null = deque(maxlen=10 * self.null_min)   # memory of the pool (x10: a hand bound)
         self._targets = OrderedDict()   # j -> (window poses, target cloud, k-d tree)
         self.null_per_attempt = max(1, int(null_per_attempt))
+        self.cov_scale = float(cov_scale)
         self.min_pcm = int(min_pcm)
         self.source_frames = max(1, int(source_frames))
         self.queue = deque(maxlen=max(int(pcm_window), int(min_pcm) * self.source_frames))
@@ -559,16 +617,19 @@ class LoopClosure:
                 self.null.append(self.local_max(overlap_fn(source, target, self.rho, tree), mu, cov)[1])
 
     def peak_cov(self, f, z: np.ndarray, source: np.ndarray, cov_prior: np.ndarray) -> np.ndarray:
-        """Measurement covariance from the curvature of the overlap at the registration (Laplace).
+        """Measurement covariance from the curvature of the overlap at the registration (Laplace):
+        cov_scale x the inverse of laplace_information, capped at the prior's chi-square box."""
+        return measurement_cov(self.laplace_information(f, z, source), cov_prior, self.cov_scale, self.box_k)
 
-        g = -log f, an unnormalised negative log-likelihood (no per-point independence is
-        assumed, so the information does not grow with the point count). Its Hessian at z in
-        the tangent space (right perturbation, as gtsam's Pose2 factors) by central differences,
-        steps rho, rho, rho / median source range — the resolution f is computed at — is the
-        information. f is floored at one source point (1/N) so a step off the overlap stays
-        finite. Along an eigen-direction with less curvature than the prior's chi-square box
-        (a floor sliding along-track, or z not a strict maximum) the measurement carries no
-        information the local search could find: its variance there is the box's.
+    def laplace_information(self, f, z: np.ndarray, source: np.ndarray) -> np.ndarray:
+        """Hessian of g = -log f at z, the overlap's information at scale 1.
+
+        g is an unnormalised negative log-likelihood (no per-point independence is assumed, so
+        the information does not grow with the point count; cov_scale carries the size). Its
+        Hessian at z in the tangent space (right perturbation, as gtsam's Pose2 factors) by
+        central differences, steps rho, rho, rho / median source range — the resolution f is
+        computed at. f is floored at one source point (1/N) so a step off the overlap stays
+        finite.
         """
         n = max(len(source), 1)
         r_typ = float(np.median(np.hypot(source[:, 0], source[:, 1]))) if len(source) else 1.0
@@ -587,11 +648,37 @@ class LoopClosure:
             for b in range(a + 1, 3):
                 H[a, b] = H[b, a] = (g(E[a] + E[b]) - g(E[a] - E[b]) - g(E[b] - E[a]) + g(-E[a] - E[b])) \
                     / (4.0 * h[a] * h[b])
-        w, V = np.linalg.eigh(H)
-        box = self.box_k ** 2 * np.asarray(cov_prior, float)
-        floor = np.array([1.0 / max(float(v @ box @ v), 1e-12) for v in V.T])
-        w = np.maximum(w, floor)
-        return V @ np.diag(1.0 / w) @ V.T
+        return H
+
+    def short_baseline(self, i: int, rng: Optional[np.random.Generator] = None):
+        """Keyframe i registered against the nearest earlier keyframe it shares no data with — the
+        calibration pair of ``fit_cov_scale``.
+
+        j = i - source_frames - source_frames // 2: its target window ends right before i's source
+        window. Everything else is a loop attempt's: the same clouds, the same local search with
+        the candidate's independent-sum covariance (also the box of measurement_cov). The search
+        starts where a loop's would stand: at the graph's prediction moved by a draw from that
+        covariance (``rng``) — over a short baseline the prediction is far better than a loop's,
+        and a search started on it keeps part of its start (z would agree with the prediction it
+        is checked against and the scale would come out too small). Returns (j, z, ov, H at
+        scale 1, that covariance, start) or None.
+        """
+        j = i - self.source_frames - self.source_frames // 2
+        kfs = self.fg.keyframes
+        if j < 0 or i >= len(kfs):
+            return None
+        rel = kfs[j].pose.between(kfs[i].pose)
+        cov_rel = between_cov(rel, self._cov(j), self._cov(i))
+        source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
+        target, tree = self._target(j)
+        if len(source) < 3 or len(target) < 3:
+            return None
+        if rng is not None:
+            rel = rel.compose(gtsam.Pose2.Expmap(rng.multivariate_normal(np.zeros(3), cov_rel)))
+        start = np.array([rel.x(), rel.y(), rel.theta()])
+        f = overlap_fn(source, target, self.rho, tree)
+        x, ov = self.local_max(f, start, cov_rel)
+        return j, x, ov, self.laplace_information(f, x, source), cov_rel, start
 
     # ----------------------------------------------------------------- PCM
     def _path_cov_fn(self):

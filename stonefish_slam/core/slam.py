@@ -190,6 +190,7 @@ class SLAMNode(Node):
         self.declare_parameter('loop.confidence', 0.99)
         self.declare_parameter('loop.pcm_window', 10)
         self.declare_parameter('loop.null_per_attempt', 5)
+        self.declare_parameter('loop.covariance_scale', 0.041)   # slam.yaml says where it comes from
         self.declare_parameter('loop.dump_path', '')  # '' = off; LoopClosure.dump
 
         # Mapping parameters (slam.yaml: mapping section)
@@ -529,6 +530,7 @@ class SLAMNode(Node):
                 pcm_window=self.get_parameter('loop.pcm_window').value,
                 source_frames=self.localization.nssm_params.source_frames,
                 null_per_attempt=self.get_parameter('loop.null_per_attempt').value,
+                cov_scale=self.get_parameter('loop.covariance_scale').value,
                 dump_path=self.get_parameter('loop.dump_path').value,
                 log=self.get_logger().info)
         self.get_logger().info(f"Loop closure method: "

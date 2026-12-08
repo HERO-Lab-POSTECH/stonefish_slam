@@ -738,6 +738,70 @@ def test_a_failed_isam2_update_inserts_nothing(lc, load_localization):
         [(18, 11), (20, 9), (22, 7), (24, 5)]
 
 
+def test_fit_cov_scale_recovers_the_scale_and_says_when_it_cannot(lc):
+    """Innovations drawn from Sigma_pred + s0 H^-1 give back s0 (median NIS = median chi2_3);
+    when the prediction's covariance swamps the measurement's — a long loop — the scale is not
+    identified and the fit says so by returning its lower bound."""
+    rng = np.random.default_rng(11)
+    s0, box_k = 0.15, np.sqrt(11.345)
+    recs = []
+    for _ in range(1000):
+        L = rng.normal(size=(3, 3)) * [[3.0], [3.0], [60.0]]
+        H = L @ L.T + np.diag([1.0, 1.0, 400.0])          # information at scale 1
+        prior = np.diag([4.0, 4.0, 0.04])                 # box far wider than s0 H^-1
+        pred = np.diag([0.02, 0.02, 0.002]) ** 2          # short baseline: small
+        nu = rng.multivariate_normal(np.zeros(3), pred + s0 * np.linalg.inv(H))
+        recs.append((nu, H, prior, pred))
+    s, med, pred_only = lc.fit_cov_scale(recs, box_k)
+    assert s == pytest.approx(s0, rel=0.15)
+    assert med == pytest.approx(lc.chi2.ppf(0.5, 3), rel=1e-3) and pred_only > 10 * med
+    swamped = [(nu, H, prior, 100.0 * np.diag([1.0, 1.0, 0.01])) for nu, H, prior, _ in recs]
+    assert lc.fit_cov_scale(swamped, box_k)[0] == 1e-6
+
+
+def test_measurement_cov_is_the_scaled_inverse_information_capped_at_the_box(lc):
+    H = np.diag([100.0, 1e-6, 2500.0])                     # y: no curvature (a sliding floor)
+    prior = np.diag([1.0, 1.0, 0.01])
+    mod = _mod(lc)
+    cov = lc.measurement_cov(H, prior, 0.2, mod.box_k)
+    assert np.allclose(np.diag(cov), [0.2 / 100.0, mod.box_k ** 2 * 1.0, 0.2 / 2500.0])
+    two = lc.LoopClosure(SimpleNamespace(keyframes=[]), SimpleNamespace(point_resolution=0.5),
+                         dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
+                              range_min=0.5, range_max=40.0), cov_scale=0.2)
+    z = np.array([1.0, -0.5, 0.3])
+    zp = gtsam.Pose2(*z)
+    A = np.diag([25.0, 16.0, 900.0])
+
+    def f(v):
+        d = gtsam.Pose2.Logmap(zp.between(gtsam.Pose2(*v)))
+        return float(np.exp(-0.5 * d @ A @ d))
+
+    source = np.random.default_rng(4).uniform(-15.0, 15.0, (500, 2))
+    assert np.allclose(two.peak_cov(f, z, source, prior), 0.2 * np.linalg.inv(A), rtol=1e-6)
+
+
+def test_short_baseline_pairs_the_nearest_keyframe_sharing_no_data(lc):
+    """source_frames 5: source window i-4..i, target window j-2..j+2, so j = i - 7; the pair is
+    registered like a loop and lands on the true relative pose."""
+    mod = _mod(lc)
+    rng = np.random.default_rng(5)
+    world = _blobs(rng, n=120, lo=(0, -12), hi=(60, 12))
+    truth = [gtsam.Pose2(2.0 * k, 0.0, 0.0) for k in range(12)]
+    drift = gtsam.Pose2(0.4, -0.3, 0.01)    # the graph has drifted between keyframes 5 and 6
+    est = [p if k <= 5 else drift.compose(p) for k, p in enumerate(truth)]
+    mod.fg.keyframes = [SimpleNamespace(pose=e, cov=np.diag([0.2, 0.2, 0.004]) ** 2,
+                                        points=_in_frame(world, p) + rng.normal(scale=0.03, size=world.shape))
+                        for e, p in zip(est, truth)]
+    assert mod.short_baseline(6) is None
+    true_rel = truth[3].between(truth[10])
+    for rng_ in (None, np.random.default_rng(10)):     # from the prediction, from a loop-like start
+        j, z, ov, H, cov, start = mod.short_baseline(10, rng=rng_)
+        assert j == 3
+        assert np.hypot(z[0] - true_rel.x(), z[1] - true_rel.y()) < mod.rho and abs(z[2] - true_rel.theta()) < 0.02
+        assert ov > 0.5 and np.all(np.linalg.eigvalsh(H) > 0)
+    assert np.hypot(*(start[:2] - np.array([est[3].between(est[10]).x(), est[3].between(est[10]).y()]))) > 0.0
+
+
 def test_warm_up_candidates_wait_and_are_tested_against_the_ready_pool(lc, load_localization):
     """Review 12-08 #1, lead 07:0x: a sonar candidate met before the pool holds null_min distinct
     values is not dropped (B-r1 lost 7 of its 18 loops that way). It waits untested and out of

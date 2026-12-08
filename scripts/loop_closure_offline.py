@@ -10,10 +10,20 @@ usage:
   loop_closure_offline.py DUMP OUT.npz [--method off|probabilistic] [--try-interval N]
       [--confidence 0.99] [--min-pcm 4] [--pcm-window 10] [--source-frames 5] [--null-per-attempt 5]
       [--icp-config FILE] [--sonar TILT_DEG,VFOV_DEG,HFOV_DEG,RMIN,RMAX] [--prior|--odom|--icp sigmas]
-      [--base dump|odometry] [--nav-bias MODE:K --nav-dr TRAJ.npz] [--log OUT.log]
+      [--base dump|odometry] [--nav-bias MODE:K --nav-dr TRAJ.npz] [--cov-scale S] [--log OUT.log]
+      [--calibrate CAL.json]
 
 OUT.npz: t (keyframe stamps), pose (final x, y, theta per keyframe), online_pose (pose the run
 had when the keyframe was dumped). No ground truth is read; score OUT.npz separately.
+
+--calibrate fits the loop covariance scale (loop.covariance_scale) without ground truth: the
+module attempts as usual — its null pool decides which registrations count — but inserts nothing,
+so the graph stays the loop-free one and nothing depends on the scale being fitted. Every
+keyframe is also registered against the nearest keyframe whose data it does not share
+(LoopClosure.short_baseline). The innovation of that registration against the navigation alone
+(the dump's non-robust factors: increments, heading and start priors — no sonar data) with that
+graph's joint-marginal covariance gives the records; fit_cov_scale solves median NIS = median
+chi2_3 over the pairs that pass the null test. CAL.json holds the records and the fit.
 Loop factors of the dumped run (robust, keys not consecutive) are dropped — the point is to rerun
 loop closure. A robust sequential factor (ssm.icp_robust_c) is rebuilt with its Cauchy kernel; dumps
 written before the kernel was recorded kept no covariance for robust factors, so there every robust
@@ -34,7 +44,7 @@ import numpy as np
 
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.localization import Localization
-from stonefish_slam.core.loop_closure import LoopClosure
+from stonefish_slam.core.loop_closure import LoopClosure, between_cov, fit_cov_scale
 from stonefish_slam.utils.conversions import X
 
 
@@ -85,6 +95,8 @@ def main():
     ap.add_argument('--pcm-window', type=int, default=10)
     ap.add_argument('--source-frames', type=int, default=5)   # the node's nssm.source_frames
     ap.add_argument('--null-per-attempt', type=int, default=5)
+    ap.add_argument('--cov-scale', type=float, default=0.041)   # the node's loop.covariance_scale
+    ap.add_argument('--calibrate', default='', help='CAL.json: fit the covariance scale (see the module doc)')
     ap.add_argument('--icp-config', default='')
     ap.add_argument('--sonar', default='30,20,130,0.5,40')
     ap.add_argument('--prior', default='0.1,0.1,0.01')
@@ -114,6 +126,8 @@ def main():
                     help='dump = the run\'s own sequential factors; odometry = replace them by the '
                          'odometry increments with --odom sigmas (a graph without scan matching)')
     a = ap.parse_args()
+    assert not a.calibrate or (a.method == 'probabilistic' and not a.nav_bias and a.base == 'dump'), \
+        '--calibrate fits on the recorded navigation and the dumped graph'
 
     kfs, factors = load(a.dump)
     by_key, dropped = {}, 0
@@ -184,12 +198,22 @@ def main():
     if a.method == 'probabilistic':
         lc = LoopClosure(fg, loc, dict(horizontal_fov=np.radians(hfov), vertical_fov=np.radians(vfov),
                                        tilt=np.radians(tilt), range_min=rmin, range_max=rmax),
-                         confidence=a.confidence, min_pcm=a.min_pcm, pcm_window=a.pcm_window,
-                         source_frames=a.source_frames, null_per_attempt=a.null_per_attempt, camera=camera,
-                         camera_band=camera_band,
+                         confidence=a.confidence,
+                         min_pcm=10 ** 9 if a.calibrate else a.min_pcm,   # calibration: nothing goes in
+                         pcm_window=a.pcm_window,
+                         source_frames=a.source_frames, null_per_attempt=a.null_per_attempt,
+                         cov_scale=a.cov_scale, camera=camera, camera_band=camera_band,
                          log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
 
-    online, causal = [], []  # causal = each keyframe's estimate right after its own update (real time)
+    def model_of(cov, robust):
+        # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma)
+        model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov)) if np.ndim(cov) == 1 else \
+            gtsam.noiseModel.Gaussian.Covariance(cov)
+        if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
+            model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
+        return model
+
+    online, causal, pairs = [], [], []  # causal = each keyframe's estimate right after its own update (real time)
     for k in sorted(kfs):
         key, t, dr, pose, points, alt = kfs[k][1:7]  # [7] = sonar image (newer dumps)
         assert key == len(fg.keyframes), f'keyframe {key} out of order'
@@ -198,11 +222,7 @@ def main():
             fg.keyframes[-1].pose.compose(gtsam.Pose2(*nav[k - 1]).between(gtsam.Pose2(*dr)))
         kf = _Keyframe(t, gtsam.Pose2(*dr), init, points)
         for _, kind, keys, meas, cov, robust in by_key.get(key, []):
-            # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma)
-            model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov)) if np.ndim(cov) == 1 else \
-                gtsam.noiseModel.Gaussian.Covariance(cov)
-            if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
-                model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
+            model = model_of(cov, robust)
             if bias_inc is not None and kind == 'PriorFactorPose2':
                 # start prior -> the biased start; heading-only priors -> the biased heading
                 meas = nav[keys[0]] if keys[0] == 0 else (meas[0], meas[1], meas[2] + bias_yaw(tk[keys[0]]))
@@ -221,6 +241,10 @@ def main():
         if lc is not None:
             if lc.on_keyframe(attempt=(fg.current_key % a.try_interval == 0), altitude=alt):
                 fg.update_graph()   # as slam.py does after loop factors went in
+            if a.calibrate:
+                pr = lc.short_baseline(key, rng=np.random.default_rng(key))   # seeded: a rerun is identical
+                if pr is not None:
+                    pairs.append((key,) + pr)
         p = fg.keyframes[-1].pose
         causal.append((p.x(), p.y(), p.theta()))
 
@@ -231,8 +255,51 @@ def main():
              nav_pose=np.array([nav[k] for k in sorted(kfs)]), causal_pose=np.array(causal), nav_bias=a.nav_bias,
              counters=str(lc.counters if lc else {}))
     print('keyframes', len(P), 'dropped_robust_factors', dropped, 'counters', lc.counters if lc else {})
+    if a.calibrate:
+        calibrate(a.calibrate, lc, pairs, by_key, nav, tk, model_of)
     if a.camera_log_pairs:
         json.dump({'pairs': asked}, open(a.camera_log_pairs, 'w'), indent=1)
+
+
+def calibrate(path, lc, pairs, by_key, nav, tk, model_of):
+    """Records of the short-baseline pairs against the navigation alone, and the fitted scale."""
+    g, v = gtsam.NonlinearFactorGraph(), gtsam.Values()
+    for k, p in nav.items():
+        v.insert(X(k), gtsam.Pose2(*p))
+    for fs in by_key.values():
+        for _, kind, keys, meas, cov, robust in fs:
+            if robust:
+                continue   # sonar (sequential matching): not navigation
+            model = model_of(cov, robust)
+            if kind == 'PriorFactorPose2':
+                g.add(gtsam.PriorFactorPose2(X(keys[0]), gtsam.Pose2(*meas), model))
+            else:
+                g.add(gtsam.BetweenFactorPose2(X(keys[0]), X(keys[1]), gtsam.Pose2(*meas), model))
+    marg = gtsam.Marginals(g, v)
+    recs = []
+    for i, j, z, ov, H, cov_rel, start in pairs:
+        kv = gtsam.KeyVector()
+        kv.append(X(j))
+        kv.append(X(i))
+        jm = marg.jointMarginalCovariance(kv)
+        pred = gtsam.Pose2(*nav[j]).between(gtsam.Pose2(*nav[i]))
+        cov_pred = between_cov(pred, jm.at(X(j), X(j)), jm.at(X(i), X(i)), jm.at(X(j), X(i)))
+        nu = gtsam.Pose2.Logmap(pred.between(gtsam.Pose2(*z)))
+        recs.append(dict(key=int(i), tgt=int(j), src_t=float(tk[i]), tgt_t=float(tk[j]), ov=float(ov),
+                         significant=bool(lc.significant(ov)), z=[float(x) for x in z],
+                         start=[float(x) for x in start],
+                         pred=[pred.x(), pred.y(), pred.theta()], nu=[float(x) for x in nu],
+                         H=np.asarray(H).tolist(), cov_prior=np.asarray(cov_rel).tolist(),
+                         cov_pred=np.asarray(cov_pred).tolist()))
+    use = [(r['nu'], r['H'], r['cov_prior'], r['cov_pred']) for r in recs if r['significant']]
+    res = dict(pairs=len(recs), significant=len(use), null_distinct=lc.null_distinct(), null_min=lc.null_min)
+    if use:
+        s, med, pred_only = fit_cov_scale(use, lc.box_k)
+        res.update(scale=s, median_nis_at_scale=med, median_nis_prediction_only=pred_only)
+    print('CALIBRATE', json.dumps(res), flush=True)
+    res['records'] = recs
+    with open(path, 'w') as fh:
+        json.dump(res, fh, indent=1)
 
 
 if __name__ == '__main__':

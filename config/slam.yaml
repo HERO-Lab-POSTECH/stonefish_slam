@@ -130,6 +130,11 @@
       pcm_window: 10         # verified candidates kept for PCM; the window used is max(this, min_pcm x
                              # nssm.source_frames) = 20 by default, so 10 has no effect unless raised
       null_per_attempt: 5    # null draws added per attempt once the first 1/(1-confidence)-1 exist — compute bound
+      covariance_scale: 0.041  # loop measurement covariance = this x the overlap's inverse Laplace information.
+                             # Fitted without ground truth: scripts/loop_closure_offline.py --calibrate (every
+                             # keyframe registered against the nearest keyframe it shares no data with, innovation
+                             # against the navigation alone, median NIS = median chi2_3). eval-a-r1 0.038,
+                             # eval-a-r2 0.038, eval-b-r1 0.059, pooled 0.041
       dump_path: ''          # file to append keyframes + factors to, for scripts/loop_closure_offline.py
     pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
 
