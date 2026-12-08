@@ -11,7 +11,8 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
    roll and pitch (a bird's-eye image, ``GroundImage``); ORB on it gives floor points in metres, body
    frame. The level floor at the DVL altitude is right below the vehicle only: where the floor in view
    (2-14 m ahead) lies higher or lower — a structure, a slope — the image's points are scaled about the
-   camera's nadir c by k = h_view / h_DVL, a different k per image (tracks/camera-loop.md §10.3: the
+   camera's nadir c by k = h_DVL / h_view (a point h_view below the camera, drawn on the plane h_DVL below
+   it, lands h_DVL / h_view as far from the nadir), a different k per image (tracks/camera-loop.md §10.3: the
    error of a rigid fit followed that scale, Spearman 0.85, not the inliers' spread). So the fit is a
    similarity about c, b - c = s R (a - c) + tau, and the scale is a nuisance: RANSAC (similarity
    model) on cross-checked matches, whose inlier count is the significance statistic (3), then a
@@ -35,7 +36,9 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
    calibration recordings (``null_prior``: the same draws of the calibration runs, pooled), so the camera
    does not idle through its first ~100 keyframes; then the run's own pool. Checked on the calibration
    recordings: one recording's draws against the other two's pool, 2 of 1,292 significant (0.0015 at
-   alpha 0.002) — tracks/camera-loop.md §10.4. Known limit: exchangeability with an unseen scene.
+   alpha 0.002) — tracks/camera-loop.md §10.4. Known limit: exchangeability with an unseen scene. The pool
+   is stored with the conditions it was drawn under (``null_conditions``: inlier gate, top_k, vocabulary,
+   ORB feature count, bird's-eye grid) and refused when they differ from the run's (``load_null_prior``).
 4. **Covariance** — ``cov_scale`` x ground_sigma^2 x (J^T J / n)^-1 of the 4-parameter similarity fit
    (tau, theta, log s) at its inliers, mapped to the pose (t, theta) with the scale marginalised, plus
    the even split's own uncertainty: Var(log k_j | s) = ``scale_sigma``^2 / 2 along dt / dlog k_j =
@@ -47,7 +50,9 @@ the altitude and the vehicle's roll and pitch (no ground truth, no scene model):
    candidates that pass the null in calibration runs (log s = log k_j - log k_i: variance 2
    scale_sigma^2) and from consecutive keyframes, where the navigation's prediction is accurate; their
    common size on the camera's own loop candidates against the navigation alone (``fit_scale``: median
-   NIS = median chi2_3) — the population the covariance serves.
+   NIS = median chi2_3) — the population the covariance serves. Each step is a median and needs
+   ``min_median_count(confidence)`` values (8 at 0.99); fewer, or a fit with no solution in its bracket,
+   gives no numbers.
 5. **Precision** — a registration is a loop only if it can meet the loop tolerance: P(|e_xy| > tolerance)
    <= 1 - confidence under its own covariance (``precise``). tolerance = 1 m is the project's correct-loop
    bound (the localisation-rate tau, PLAN §2.1; eval_loops.py). Without it an honest covariance only
@@ -60,6 +65,8 @@ instant, from dead reckoning) carries a registration and the footprint to the ke
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import deque
 
 import cv2
@@ -100,6 +107,10 @@ class Vocabulary:
 
     def save(self, path: str) -> None:
         np.savez(path, words=self.words, idf=self.idf)
+
+    def digest(self) -> str:
+        """Content hash of the words and their idf: which vocabulary a null pool was drawn with."""
+        return hashlib.sha256(self.words.tobytes() + self.idf.tobytes()).hexdigest()[:16]
 
     def quantise(self, des: np.ndarray) -> np.ndarray:
         return np.array([m.trainIdx for m in self.matcher.match(des, self.words)], int)
@@ -336,7 +347,8 @@ def fit_scale(records, lo: float = 1e-6, hi: float = 1e6):
     """s with median(nu' (Sigma_pred + s C)^-1 nu) = median(chi2_3) over records (nu, Sigma_pred, C).
 
     Medians, so that the tail (a wrong registration) does not set the scale; the median NIS falls
-    monotonically in s. Returns (s, median NIS at s, median NIS of the prediction alone).
+    monotonically in s. Returns (s, median NIS at s, median NIS of the prediction alone); s is nan when the
+    median NIS does not cross the target inside the bracket [lo, hi] (no scale fits: a degenerate set).
     """
     target = float(chi2.ppf(0.5, 3))
     recs = [(np.asarray(nu, float), np.asarray(cp, float), np.asarray(cu, float)) for nu, cp, cu in records]
@@ -346,9 +358,9 @@ def fit_scale(records, lo: float = 1e-6, hi: float = 1e6):
 
     pred_only = float(np.median([nu @ np.linalg.solve(cp, nu) for nu, cp, _ in recs]))
     if nis(lo) <= target:
-        return lo, nis(lo), pred_only
+        return float('nan'), nis(lo), pred_only
     if nis(hi) > target:
-        return hi, nis(hi), pred_only
+        return float('nan'), nis(hi), pred_only
     a, b = np.log(lo), np.log(hi)
     for _ in range(50):
         m = 0.5 * (a + b)
@@ -366,7 +378,14 @@ def critical_count(null, alpha: float) -> int:
     return int(null[len(null) - 1 - k] + 1) if k < len(null) else 0
 
 
-def fit_camera_covariance(consecutive, candidates, null, alpha: float):
+def min_median_count(confidence: float) -> int:
+    """Fewest values whose median has any distribution-free interval at ``confidence``: the widest one, from
+    the smallest to the largest value, misses the median with probability 2 x 0.5^n — 8 values at 0.99. The
+    calibration's three steps are medians (a MAD, two median NIS fits)."""
+    return int(np.ceil(np.log2(2.0 / (1.0 - confidence))))
+
+
+def fit_camera_covariance(consecutive, candidates, null, alpha: float, confidence: float = 0.99):
     """(scale_sigma, cov_scale, critical count, steps) without ground truth, from calibration runs.
 
     Records are dicts (nu: innovation against the navigation alone, cov_pred, cov_fit = ground_sigma^2 U,
@@ -379,26 +398,63 @@ def fit_camera_covariance(consecutive, candidates, null, alpha: float):
     3. the size, on the population the covariance serves: one factor m on both terms, fit_scale over the
        candidates — the module's own loop registrations (tracks/camera-loop.md §10.7: fitted on consecutive
        keyframes alone, the loop registrations' NIS median was 5.9, not 2.37).
-    Returns (sqrt(m) x step 1, m x step 2, critical count, dict of the three steps)."""
+    Returns (sqrt(m) x step 1, m x step 2, critical count, dict of the three steps). Each step needs
+    min_median_count(confidence) values, and a fit_scale that finds no scale in its bracket is no fit: then
+    both numbers are nan and steps['failed'] says why (scripts/camera_calibration_pool.py stops on it)."""
     nan = float('nan')
+    n_min = min_median_count(confidence)
     crit = critical_count(null, alpha)
     if crit < 0:
-        return nan, nan, crit, {}
+        return nan, nan, crit, dict(failed=f'{len(null)} null draws: too few for alpha {alpha:g}')
     cand = [r for r in candidates if r['inliers'] >= crit and r['scale'] > 0]
-    if len(cand) < 2:
-        return nan, nan, crit, {}
+    if len(cand) < n_min:
+        return nan, nan, crit, dict(failed=f'{len(cand)} camera candidates at or above the critical count {crit}: '
+                                           f'a median needs {n_min} at confidence {confidence:g}')
     ls = np.log([r['scale'] for r in cand])
     sk = float(1.4826 * np.median(np.abs(ls - np.median(ls))) / np.sqrt(2.0))
     use = [(r['nu'], np.asarray(r['cov_pred']) + 0.5 * sk ** 2 * np.asarray(r['cov_split']), r['cov_fit'])
            for r in consecutive if r['inliers'] >= crit]
-    if not use:
-        return nan, nan, crit, dict(scale_sigma_mad=sk)
+    steps = dict(scale_sigma_mad=sk, candidates=len(cand), consecutive=len(use))
+    if len(use) < n_min:
+        return nan, nan, crit, dict(steps, failed=f'{len(use)} consecutive records at or above the critical count '
+                                                  f'{crit}: a median needs {n_min} at confidence {confidence:g}')
     k = fit_scale(use)[0]
+    steps['cov_scale_consecutive'] = k
+    if not np.isfinite(k):
+        return nan, nan, crit, dict(steps, failed='the consecutive records fit no covariance scale in its bracket')
     m = fit_scale([(r['nu'], r['cov_pred'], k * np.asarray(r['cov_fit']) + 0.5 * sk ** 2 * np.asarray(r['cov_split']))
                    for r in cand])[0]
-    steps = dict(scale_sigma_mad=sk, cov_scale_consecutive=k, size_on_candidates=m, candidates=len(cand),
-                 consecutive=len(use))
+    steps['size_on_candidates'] = m
+    if not np.isfinite(m):
+        return nan, nan, crit, dict(steps, failed='the camera candidates fit no common size in its bracket')
     return float(np.sqrt(m) * sk), float(m * k), crit, steps
+
+
+def save_null_prior(path: str, null, conditions: dict) -> None:
+    """A null pool (inlier counts) with the conditions it was drawn under (CameraPlaceRecognition.null_conditions)."""
+    np.savez(path, null=np.asarray(null, np.int32), conditions=json.dumps(conditions))
+
+
+def load_null_prior(path: str, rec: 'CameraPlaceRecognition'):
+    """(draws, '') when the file's pool was drawn under ``rec``'s null_conditions, else (None, why): a pool drawn
+    with another gate, vocabulary, top_k, ORB feature count or bird's-eye grid is the null of another test."""
+    with np.load(path) as z:
+        null = np.asarray(z['null'], np.float64)
+        stored = json.loads(str(z['conditions'])) if 'conditions' in z.files else None
+    if stored is None:
+        return None, f'{path} stores no conditions with its draws'
+    now = rec.null_conditions()
+    differ = {k: (stored.get(k), v) for k, v in now.items() if not _same_condition(stored.get(k), v)}
+    if differ:
+        return None, f'{path} was drawn under other conditions (file, now): {differ}'
+    return null, ''
+
+
+def _same_condition(a, b) -> bool:
+    if a is None or isinstance(b, str):
+        return a == b
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    return a.shape == b.shape and bool(np.allclose(a, b, rtol=1e-9, atol=0.0))
 
 
 class CameraPlaceRecognition:
@@ -419,6 +475,8 @@ class CameraPlaceRecognition:
             the pool tested against until the run's own holds null_min; None or empty = none.
     """
 
+    GROUND_GRID = dict(res=0.04, fwd=(2.0, 14.0), lat=(-9.0, 9.0))   # GroundImage's grid (computation settings)
+
     def __init__(self, vocabulary: Vocabulary, ground_sigma: float, cov_scale: float,
                  confidence: float = 0.99, top_k: int = 5, n_features: int = 2000, scale_sigma: float = 0.0,
                  tolerance: float = 1.0, null_prior=None):
@@ -430,7 +488,7 @@ class CameraPlaceRecognition:
         self.chi2_2 = float(chi2.ppf(self.confidence, 2))
         # ponytail: memory of the pool, x10 the minimum like the sonar's (a hand bound)
         self.null = deque(maxlen=10 * self.null_min)
-        self.null_prior = np.asarray([] if null_prior is None else null_prior, np.float64).ravel()
+        self.use_null_prior(null_prior)
         self.drawn = set()
         self.cov_scale = float(cov_scale)
         self.scale_sigma = float(scale_sigma)
@@ -451,10 +509,22 @@ class CameraPlaceRecognition:
         self.ground_sigma = float(sigma)
         self.gate = float(np.sqrt(self.chi2_2) * self.ground_sigma)
 
+    def use_null_prior(self, null) -> None:
+        """The pool tested against until the run's own holds null_min (None or empty = none)."""
+        self.null_prior = np.asarray([] if null is None else null, np.float64).ravel()
+
+    def null_conditions(self) -> dict:
+        """What the inlier-count null depends on, stored with a prior pool (save_null_prior) and checked when one
+        is read (load_null_prior): the inlier gate, top_k (which pairs are drawn), the vocabulary, ORB's feature
+        count and the bird's-eye grid."""
+        g = self.GROUND_GRID
+        return dict(gate=self.gate, top_k=self.top_k, vocabulary=self.vocabulary.digest(), n_features=self.n_features,
+                    ground_grid=[g['res'], *g['fwd'], *g['lat']])
+
     def set_camera(self, K, T_bc: np.ndarray) -> None:
         """Intrinsics (CameraInfo.k) and the left camera's mount (4x4 body <- camera); the camera's nadir
         on the floor (body frame x, y of its centre) is the similarity's centre."""
-        self.ground = GroundImage(K, T_bc, n_features=self.n_features)
+        self.ground = GroundImage(K, T_bc, n_features=self.n_features, **self.GROUND_GRID)
         self.nadir = np.asarray(T_bc, np.float64)[:2, 3].copy()
 
     # ------------------------------------------------------------------ keyframes

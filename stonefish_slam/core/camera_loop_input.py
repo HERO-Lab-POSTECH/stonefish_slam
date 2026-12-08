@@ -17,8 +17,10 @@ Both subscriptions are in a callback group of their own, which the node spins on
 27-48 of 266-311 keyframes, with fewer than two buffered at about two thirds of them (live replays
 12-09, lawnmower r3/r4, server load 37-49). The buffer is shared with the keyframe thread under a
 lock. The calibration recordings' null pool (``loop.camera.null_prior``, '' = the package's
-config/camera_null_prior.npz) tests candidates until the run's own pool is ready; unreadable, it is an
-error in the log and the run waits for its own pool as before. Poses come from the node's own navigation pairing (``SonarNavPairer.pose_at``: the
+config/camera_null_prior.npz, 'none' = no prior) tests candidates until the run's own pool is ready;
+unreadable, or drawn under other conditions than this run's (``load_null_prior``: gate, top_k,
+vocabulary, ORB feature count, bird's-eye grid), it is an error in the log and the run waits for its own
+pool as before. Poses come from the node's own navigation pairing (``SonarNavPairer.pose_at``: the
 dead-reckoning samples the keyframes are paired with, 30 s of history). At each keyframe the image
 nearest the keyframe stamp that the history covers is decoded and handed to
 ``CameraPlaceRecognition.add`` with the altitude, the navigation attitude's roll and pitch at the
@@ -43,7 +45,8 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos_event import SubscriptionEventCallbacks
 from sensor_msgs.msg import CameraInfo, Image
 
-from stonefish_slam.core.camera_place_recognition import CameraPlaceRecognition, Vocabulary, level_from_body
+from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, level_from_body,
+                                                           load_null_prior)
 from stonefish_slam.core.camera_vo_input import _decode, _stamp_s
 from stonefish_slam.core.visual_odometry import CameraRig
 
@@ -99,7 +102,7 @@ class CameraLoopInput:
         d('loop.camera.covariance_scale', 0.0369)
         d('loop.camera.scale_sigma', 0.129)
         d('loop.camera.tolerance', 1.0)                         # m: the project's correct-loop bound (PLAN §2.1)
-        d('loop.camera.null_prior', '')                         # '' = share/stonefish_slam/config/camera_null_prior.npz
+        d('loop.camera.null_prior', '')    # '' = share/stonefish_slam/config/camera_null_prior.npz, 'none' = no prior
         d('loop.camera.top_k', 5)
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         log = node.get_logger()
@@ -112,19 +115,23 @@ class CameraLoopInput:
         except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
             log.error(f'loop camera: off — vocabulary {path} unreadable ({type(e).__name__}: {e}); sonar loops only')
             return None
-        prior_path = g('loop.camera.null_prior') or 'camera_null_prior.npz'
-        try:
-            prior_path = g('loop.camera.null_prior') or default_config('camera_null_prior.npz')
-            with np.load(prior_path) as z:
-                prior = np.asarray(z['null'], np.float64)
-        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
-            log.error(f'loop camera: null prior {prior_path} unreadable ({type(e).__name__}: {e}); '
-                      'candidates wait for the run\'s own null pool')
-            prior = None
         rec = CameraPlaceRecognition(voc, g('loop.camera.ground_sigma'), g('loop.camera.covariance_scale'),
                                      confidence=g('loop.confidence'), top_k=g('loop.camera.top_k'),
-                                     scale_sigma=g('loop.camera.scale_sigma'), tolerance=g('loop.camera.tolerance'),
-                                     null_prior=prior)
+                                     scale_sigma=g('loop.camera.scale_sigma'), tolerance=g('loop.camera.tolerance'))
+        prior_path = g('loop.camera.null_prior')
+        if prior_path == 'none':
+            log.info("loop camera: no null prior (loop.camera.null_prior 'none'); candidates wait for the run's own "
+                     "null pool")
+        else:
+            prior_path = prior_path or 'camera_null_prior.npz'
+            try:
+                prior_path = g('loop.camera.null_prior') or default_config('camera_null_prior.npz')
+                prior, why = load_null_prior(prior_path, rec)
+            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
+                prior, why = None, f'{prior_path} unreadable ({type(e).__name__}: {e})'
+            if prior is None:
+                log.error(f"loop camera: null prior not used — {why}; candidates wait for the run's own null pool")
+            rec.use_null_prior(prior)
         return cls(node, qos, pose3_at, rec, path)
 
     def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = ''):

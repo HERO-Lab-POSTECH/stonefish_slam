@@ -55,7 +55,7 @@ import numpy as np
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, em_sigma,
-                                                           fit_camera_covariance, ground_residuals)
+                                                           fit_camera_covariance, ground_residuals, load_null_prior)
 from stonefish_slam.core.loop_closure import LoopClosure, between_cov, fit_cov_scale
 from stonefish_slam.core.visual_odometry import CameraRig
 from stonefish_slam.utils.conversions import X
@@ -275,16 +275,17 @@ def camera_source(a, kfs, nav, sig):
     C = pickle.load(open(a.camera, 'rb'))
     path = a.camera_vocabulary or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config',
                                                'camera_vocabulary.npz')
-    prior = None
-    if not a.camera_calibrate and a.camera_null_prior != 'none':   # calibration: the run's own draws only
-        with np.load(a.camera_null_prior or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config',
-                                                         'camera_null_prior.npz')) as z:
-            prior = np.asarray(z['null'], np.float64)
     cam = CameraPlaceRecognition(Vocabulary.load(path), a.camera_ground_sigma,
                                  1.0 if a.camera_calibrate else a.camera_cov_scale,
                                  confidence=a.confidence, top_k=a.camera_top_k,
                                  scale_sigma=0.0 if a.camera_calibrate else a.camera_scale_sigma,
-                                 tolerance=a.camera_tolerance, null_prior=prior)
+                                 tolerance=a.camera_tolerance)
+    if not a.camera_calibrate and a.camera_null_prior != 'none':   # calibration: the run's own draws only
+        prior, why = load_null_prior(a.camera_null_prior or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'camera_null_prior.npz'), cam)
+        if prior is None:
+            print('camera null prior not used:', why, flush=True)
+        cam.use_null_prior(prior)
     cam.set_camera(C['K'], CameraRig(C['K'], C['width'], C['height'], [sig(a.camera_xyz)],
                                      [sig(a.camera_rpy)]).T_bc[0])
     by_t = {round(t, 3): n for n, t in enumerate(C['t'])}
@@ -387,9 +388,9 @@ def calibrate_camera(path, cam, cal, by_key, nav, tk, model_of):
     recs = [r for r in (record(i, i - 1) for i in sorted(cam.entries) if i - 1 in cam.entries) if r is not None]
     candidates = [r for r in (record(i, j) for i, j in traced) if r is not None]   # the run's loop registrations
     res = dict(cal or {}, pairs=len(recs), null=len(cam.null), null_min=cam.null_min, alpha=cam.alpha,
-               candidates_measured=len(candidates))
+               confidence=cam.confidence, conditions=cam.null_conditions(), candidates_measured=len(candidates))
     if len(cam.null) >= cam.null_min:
-        sk, k, crit, steps = fit_camera_covariance(recs, candidates, list(cam.null), cam.alpha)
+        sk, k, crit, steps = fit_camera_covariance(recs, candidates, list(cam.null), cam.alpha, cam.confidence)
         res.update(scale_sigma=sk, covariance_scale=k, critical=crit, steps=steps)
     print('CALIBRATE_CAMERA', json.dumps(res), flush=True)
     res.update(null_draws=[int(v) for v in cam.null], candidates=candidates, records=recs)

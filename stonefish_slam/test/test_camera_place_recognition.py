@@ -4,6 +4,8 @@ the covariance and the ground-truth-free calibration pieces.
 Images are rendered: a textured level floor seen by the left camera of the BlueROV2 mount, so the
 expected relative poses are exact.
 """
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -521,3 +523,148 @@ def test_images_the_middleware_reports_lost_are_counted(load_module, tmp_path):
                                    lambda ns: gtsam.Pose3())
     inp._on_lost(SimpleNamespace(total_count=7, total_count_change=3))
     assert inp.count['lost'] == 7 and inp.count['received'] == 0
+
+
+def _whitened(err, covs):
+    """Eigenvalues of C^-1/2 E C^-1/2 (C the mean predicted covariance, E the errors' empirical one): all 1 when
+    the prediction is the spread, correlations included."""
+    Li = np.linalg.inv(np.linalg.cholesky(np.mean(covs, axis=0)))
+    return np.linalg.eigvalsh(Li @ np.cov(np.array(err).T) @ Li.T)
+
+
+# Review 12-09 (fixed SHA 630f7eb): with the camera nadir near the origin and small turn and scale, the tests above
+# passed mutants that leave U in image j's frame (no H), drop the scale's marginalisation or the -R J c term, or
+# double the split's variance. Far nadir c = (3, 2), turn 0.4, scale 1.2, 1,000 draws through measure(): every
+# whitened eigenvalue within [0.8, 1.25]. Measured 12-09 on this code 0.96-1.15; the six review mutants
+# (scratchpad probes/mutate.py) each leave one outside — M1 0.71 / 2.09, M2 1.81, M3 0.49, M4 0.35, M5 4e5, M6 0.56.
+_FAR = dict(c=np.array([3.0, 2.0]), n=200, draws=1000)
+
+
+def test_the_measured_covariance_holds_far_from_the_nadir_with_turn_and_scale(cpr):
+    """The fit term alone (scale_sigma 0): target noise sigma on n points, measure()'s covariance against the
+    spread of its pose about the similarity's own pose."""
+    rng = np.random.default_rng(21)
+    c, n, sigma = _FAR['c'], _FAR['n'], 0.05
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), ground_sigma=sigma,
+                                     cov_scale=1.0 / n, scale_sigma=0.0)
+    rec.nadir = c
+    A = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
+    des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+    s0, th0, tau0 = 1.2, 0.4, np.array([4.0, -2.5])
+    B0 = c + s0 * (A - c) @ cpr._rot(th0).T + tau0
+    truth = gtsam.Pose2(*cpr.similarity_pose(s0, th0, tau0, c))
+    err, covs = [], []
+    for _ in range(_FAR['draws']):
+        rec.entries = {0: dict(floor=(B0 + rng.normal(scale=sigma, size=B0.shape), des), D=gtsam.Pose2()),
+                       1: dict(floor=(A, des), D=gtsam.Pose2())}
+        z, cov, k = rec.measure(1, 0)
+        err.append(gtsam.Pose2.Logmap(truth.between(z)))
+        covs.append(cov)
+    ev = _whitened(err, covs)
+    assert np.all((ev > 0.8) & (ev < 1.25)), ev
+
+
+def test_the_split_term_holds_far_from_the_nadir_with_turn(cpr):
+    """The split's term: independent floor scales log k ~ N(0, 0.1^2) per image, little target noise — the pose's
+    spread about the rigid truth is the even split's, scale_sigma^2 / 2 along f, through measure()."""
+    rng = np.random.default_rng(22)
+    c, n, sigma, sk = _FAR['c'], _FAR['n'], 0.002, 0.1
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), ground_sigma=sigma,
+                                     cov_scale=1.0 / n, scale_sigma=sk)
+    rec.nadir = c
+    truth = np.array([4.0, -2.5, 0.4])
+    R = cpr._rot(truth[2])
+    err, covs = [], []
+    for _ in range(_FAR['draws']):
+        P = np.c_[rng.uniform(4, 13, n), rng.uniform(-4, 4, n)]
+        ki, kj = np.exp(rng.normal(0, sk, 2))
+        a = c + ki * (P - c)
+        b = c + kj * (P @ R.T + truth[:2] - c) + rng.normal(scale=sigma, size=P.shape)
+        des = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+        rec.entries = {0: dict(floor=(b, des), D=gtsam.Pose2()), 1: dict(floor=(a, des), D=gtsam.Pose2())}
+        z, cov, k = rec.measure(1, 0)
+        err.append(gtsam.Pose2.Logmap(gtsam.Pose2(*truth).between(z)))
+        covs.append(cov)
+    ev = _whitened(err, covs)
+    assert np.all((ev > 0.8) & (ev < 1.25)), ev
+
+
+def test_the_covariance_fit_gives_no_numbers_from_too_few_values_or_no_solution(cpr):
+    """Review 12-09: a degenerate calibration returned the fit's bracket (1e-6 or 1e6) as a number. Each step is a
+    median: min_median_count(0.99) = 8 (the widest order-statistic interval misses a median with 2 x 0.5^n); a set
+    whose median NIS cannot reach chi2_3's inside the bracket has no fit."""
+    assert cpr.min_median_count(0.99) == 8
+    rng = np.random.default_rng(5)
+
+    def rec(nu, s):
+        return dict(nu=list(nu), cov_pred=np.eye(3).tolist(), cov_fit=(0.01 * np.eye(3)).tolist(),
+                    cov_split=np.zeros((3, 3)).tolist(), inliers=500, scale=float(s))
+    null = list(rng.integers(0, 50, 2000))
+    good = [rec(rng.normal(0, 1.2, 3), np.exp(rng.normal(0, 0.1))) for _ in range(40)]
+    sk, k, crit, steps = cpr.fit_camera_covariance(good, good, null, 0.002)
+    assert np.isfinite(sk) and np.isfinite(k) and 'failed' not in steps
+    sk, k, crit, steps = cpr.fit_camera_covariance(good, good[:7], null, 0.002)
+    assert np.isnan(sk) and np.isnan(k) and 'needs 8' in steps['failed'], steps
+    zero = [rec(np.zeros(3), 1.0) for _ in range(40)]      # median NIS 0: no scale reaches chi2_3's median
+    sk, k, crit, steps = cpr.fit_camera_covariance(zero, good, null, 0.002)
+    assert np.isnan(sk) and np.isnan(k) and 'bracket' in steps['failed'], steps
+    assert np.isnan(cpr.fit_scale([(np.zeros(3), np.eye(3), np.eye(3))] * 9)[0])
+
+
+def test_a_null_prior_is_used_only_under_the_conditions_it_was_drawn_under(cpr, tmp_path):
+    """Review 12-09: the prior file held the draws only. It stores the inlier gate, top_k, the vocabulary's digest,
+    ORB's feature count and the bird's-eye grid; another value of any of them refuses it, as does a file without."""
+    rng = np.random.default_rng(6)
+    voc = cpr.Vocabulary(rng.integers(0, 256, (4, 32), dtype=np.uint8), np.ones(4))
+    rec = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0)
+    path = str(tmp_path / 'prior.npz')
+    cpr.save_null_prior(path, np.arange(600), rec.null_conditions())
+    null, why = cpr.load_null_prior(path, rec)
+    assert why == '' and len(null) == 600
+    grid = cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0)
+    grid.GROUND_GRID = dict(res=0.05, fwd=(2.0, 14.0), lat=(-9.0, 9.0))
+    for other, key in ((cpr.CameraPlaceRecognition(voc, ground_sigma=0.6, cov_scale=1.0), 'gate'),
+                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, top_k=4), 'top_k'),
+                       (cpr.CameraPlaceRecognition(voc, ground_sigma=0.5, cov_scale=1.0, n_features=1000), 'n_features'),
+                       (cpr.CameraPlaceRecognition(cpr.Vocabulary(voc.words[::-1], voc.idf), ground_sigma=0.5,
+                                                   cov_scale=1.0), 'vocabulary'),
+                       (grid, 'ground_grid')):
+        null, why = cpr.load_null_prior(path, other)
+        assert null is None and 'other conditions' in why and key in why, (key, why)
+    np.savez(str(tmp_path / 'bare.npz'), null=np.arange(600))     # the file as shipped before: draws only
+    null, why = cpr.load_null_prior(str(tmp_path / 'bare.npz'), rec)
+    assert null is None and 'no conditions' in why
+
+
+def test_the_shipped_null_prior_matches_the_shipped_configuration(cpr):
+    """config/camera_null_prior.npz was drawn under config/slam.yaml's camera settings and the shipped vocabulary
+    (tracks/camera-loop.md §10.8: 1,292 draws of eval-a-r1, eval-a-r2, eval-b-r1)."""
+    import yaml
+    config = Path(__file__).resolve().parents[2] / 'config'
+    loop = yaml.safe_load((config / 'slam.yaml').read_text(encoding='utf-8'))['/**']['ros__parameters']['loop']
+    cam = loop['camera']
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary.load(str(config / 'camera_vocabulary.npz')), cam['ground_sigma'],
+                                     cam['covariance_scale'], confidence=loop['confidence'], top_k=cam['top_k'])
+    null, why = cpr.load_null_prior(str(config / 'camera_null_prior.npz'), rec)
+    assert why == '' and len(null) == 1292, why
+
+
+def test_the_node_null_prior_is_off_refused_or_unreadable_with_the_reason(load_module, tmp_path):
+    """Review 12-09: 'none' turns the prior off in the node as offline; a file drawn under other conditions or one
+    that cannot be read is an error in the log and the run waits for its own pool."""
+    m = _input_module(load_module)
+    cprm = __import__('stonefish_slam.core.camera_place_recognition', fromlist=['x'])
+    voc = _voc_file(tmp_path)
+    node = _FakeNode({'loop.camera.vocabulary': voc, 'loop.camera.null_prior': 'none'})
+    inp = m.CameraLoopInput.create(node, None, lambda ns: None)
+    assert len(inp.recognition.null_prior) == 0 and not [line for kind, line in node.lines if kind == 'error']
+    good, bad = str(tmp_path / 'prior.npz'), str(tmp_path / 'other.npz')
+    cprm.save_null_prior(good, np.arange(600), inp.recognition.null_conditions())
+    cprm.save_null_prior(bad, np.arange(600), dict(inp.recognition.null_conditions(), gate=2 * inp.recognition.gate))
+    for path, used, says in ((good, 600, None), (bad, 0, 'other conditions'),
+                             (str(tmp_path / 'missing.npz'), 0, 'unreadable')):
+        node = _FakeNode({'loop.camera.vocabulary': voc, 'loop.camera.null_prior': path})
+        inp = m.CameraLoopInput.create(node, None, lambda ns: None)
+        errors = [line for kind, line in node.lines if kind == 'error']
+        assert len(inp.recognition.null_prior) == used, path
+        assert (not errors) if says is None else (len(errors) == 1 and says in errors[0]), errors

@@ -210,7 +210,8 @@ All notable changes to this project will be documented in this file.
     - 얼리기 전 관문(krit tracks/camera-loop.md §10.5 에 구현 전 적음): 걸음 (1) · (2) 만의 첫 눈금(0.078 · 0.0135)으로
       눈금 덤프 셋을 끝-끝(오프라인 소나 + 카메라, 무편향 · deviation 0)으로 돌리자 eval-a-r2 카메라 루프 64 → 16 이
       1.05 m(정답 시각 ±0.1 s 로도 1.02 m) — 적은 대로 판정 녹화는 보지 않고 멈췄다. 두 영상이 같은 조각을 보고 둘 다
-      약 −16 % 축척(상대 축척 0.975)이라 그 공통 축척이 옆 패스 거리 약 6 m 에 곱해진 오차였고, 연속 쌍에서 맞춘 크기는
+      같은 쪽으로 약 16–18 % 어긋난 축척(상대 축척 0.975; 부호는 12-09 검토에서 정의가 거꾸로였음이 드러나 다시 재지
+      않음 — krit tracks/camera-loop.md §10.7)이라 그 공통 축척이 옆 패스 거리 약 6 m 에 곱해진 오차였고, 연속 쌍에서 맞춘 크기는
       재방문 후보에 작았다(재방문 NIS3 중앙 5.86). 고침은 걸음 (3) 하나. 다시 돌린 관문: eval-a-r1 · a-r2 · b-r1 카메라
       루프 7 · 3 · 6(deviation 0 도 같음), 1 m 넘게 틀린 루프 0(소나 포함), 카메라 최대 0.62 m · 2.1°.
     - 판정(얼린 bb9caa8, 새 떼어 둔 녹화 잔디깎기 r3 · r4 한 번, krit tracks/camera-loop.md §10.9–10.11): 오프라인
@@ -246,6 +247,23 @@ All notable changes to this project will be documented in this file.
       키프레임보다 4.5 s 앞선 채 처리; 고치기 전 `no_pose` 로 실패), `test_the_image_buffer_reaches_back_no_further_than_the_navigation_history`,
       `test_images_the_middleware_reports_lost_are_counted`(둘 다 고치기 전 실패), 가짜 노드가 `event_callbacks` 를 받음.
       전체 pytest 517 통과 · 4 건너뜀.
+  - **독립 검토(12-09, 고정 630f7eb, 병합을 막는 결함 없음) 반영 — 귀무 사전 풀의 조건 대조 · 퇴화 맞춤 거절 · 좌표틀을
+    가리는 공분산 시험 · k 정의 · 'none'**. 기본 설정 동작은 그대로(눈금 덤프 셋 오프라인 결정 여섯 판이 얼린 판과 한 줄도
+    다르지 않음). 근거 krit tracks/camera-loop.md §12.3.
+    - 귀무 사전 풀: 뽑기와 함께 조건(인라이어 관문, top_k, 낱말장 sha256, ORB 특징 수, 조감도 격자)을 저장
+      (`save_null_prior`), 읽을 때 다르면 쓰지 않고 까닭을 남김(`load_null_prior` — 노드는 오류 로그, 오프라인은 출력).
+      `config/camera_null_prior.npz` 는 같은 1,292 뽑기에 눈금 때의 조건(패키지 낱말장, σ_g 0.503, 0.99, top_k 5, ORB
+      2000, 기본 격자 → 관문 1.5265 m)만 더해 다시 씀 — 다시 맞추지 않음. 풀 스크립트는 녹화마다 alpha · confidence ·
+      조건이 같아야 하고, `--camera-calibrate` JSON 에 confidence · conditions 를 씀. 노드에서도 `loop.camera.null_prior:
+      'none'` 으로 끔.
+    - `fit_camera_covariance`: 세 걸음 모두 중앙값이라 값이 `min_median_count(confidence)` = ⌈log₂(2/(1−conf))⌉(0.99 에서
+      8 — 가장 넓은 순서통계 구간도 중앙값을 2·0.5ⁿ 로 놓침)보다 적거나, `fit_scale` 이 구간 [1e-6, 1e6] 에서 해를 못
+      찾으면(이제 경계값 대신 nan) 숫자를 내지 않고 `steps['failed']` 에 까닭; 풀 스크립트는 그 까닭으로 멈춤.
+    - 모듈 설명의 k 정의 정정: k = h_DVL / h_view(전엔 거꾸로; 식 · 수치 영향 없음).
+    - 시험: 수직 아래점이 먼(c = (3, 2)) 회전 0.4 · 축척 1.2 몬테카를로 둘(맞춤 항 · 나눔 항, `measure()` 를 거쳐
+      1,000 회, 상관 포함 백색화 고윳값 [0.8, 1.25]) — 검토자 변이 여섯(축척 전부 j 로, 주변화 없음, 나눔 분산 σ²,
+      H 없음, f 틀, −RJc 없음)이 모두 실패로 잡힘(전엔 넷이 통과). 조건 대조 · 배포 풀 = 배포 설정 · 노드 'none' /
+      다른 조건 / 못 읽음 · 퇴화 맞춤(넷은 고치기 전 실패). 전체 pytest 523 통과 · 4 건너뜀.
     - 눈금 녹화 모의(정답 라벨 재방문, 검색 top-5, 유의, 항법 예측 대비 χ² 관문; 설계 단계 값 σ_κ 0.098 · 배율 0.0128):
       45ff41a 관문 통과 57 중 > 1 m 4 → 이 판 관문 통과 82 중 10, 정밀도 요구 통과 28 중 0(최대 0.58 m). 연속 쌍 위치
       오차 중앙 0.47 → 0.19 m, > 1 m 0.23 → 0.04. 재방문 NIS3 중앙(관문 통과) 4.68 — 재방문 공분산은 분산으로 약 2 배
