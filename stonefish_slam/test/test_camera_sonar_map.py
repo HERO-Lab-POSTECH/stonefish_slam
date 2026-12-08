@@ -71,13 +71,13 @@ def test_prior_from_ranges(mods):
 
 def test_camera_ray_evidence_sign_follows_the_surface(mods):
     G, cam = mods["grid"], mods["cam"]
-    pts, ev, band, dist, weight = cam.ray_evidence(np.zeros(3), np.array([[0.0, 0.0, 1.0]]), [5.0], [0.05],
+    pts, ev, band, dist, weight, eps = cam.ray_evidence(np.zeros(3), np.array([[0.0, 0.0, 1.0]]), [5.0], [0.05],
                                                    [0.05], 50.0, 0.02, 0.2)
     assert np.all(ev < 0) and np.all(pts[:, 2] < 5.0 - 3 * 0.05)    # in front of the band: free
     assert np.allclose(dist, 5.0 - band[:, 2]) and np.allclose(weight, 0.95 / 0.05 ** 2 / 2)
     g = G.EvidenceGrid((-1, -1, 0), (1, 1, 6), 0.2, 0.02)
     g.add_frame(pts, ev)
-    g.add_surface(band, dist, weight)
+    g.add_surface(band, dist, weight, eps)
     col = g.log_odds()[5, 5] - np.log(0.02 / 0.98)
     z = (np.arange(len(col)) + 0.5) * 0.2
     assert col[np.argmin(np.abs(z - 5.0))] > 0                # at the surface: occupied evidence
@@ -96,10 +96,10 @@ def test_camera_frames_map_a_plane(mods):
         dirs /= np.linalg.norm(dirs, axis=1)[:, None]
         ranges = 5.0 / dirs[:, 2] + rng.normal(scale=0.05, size=400)     # plane z = 5 (NED, down)
         keep = cam.one_ray_per_voxel(origin + dirs * ranges[:, None], np.full(400, 0.05), 0.25)
-        pts, ev, band, dist, weight = cam.ray_evidence(origin, dirs[keep], ranges[keep], np.full(len(keep), 0.05),
+        pts, ev, band, dist, weight, eps = cam.ray_evidence(origin, dirs[keep], ranges[keep], np.full(len(keep), 0.05),
                                                        np.full(len(keep), 0.05), 50.0, g.prior, g.resolution)
         g.add_frame(pts, ev)
-        g.add_surface(band, dist, weight)
+        g.add_surface(band, dist, weight, eps)
     z = g.occupied_points()[:, 2]
     assert len(z) > 50
     assert np.mean(np.abs(z - 5.0) <= 0.25) > 0.9
@@ -120,11 +120,11 @@ def test_noisy_depth_puts_the_top_on_the_surface_voxel(mods):
         target = np.c_[rng.uniform(-3, 3, rays), rng.uniform(-3, 3, rays), np.full(rays, 10.05)]
         r = np.linalg.norm(target - origin, axis=1)
         dirs = (target - origin) / r[:, None]
-        pts, ev, band, dist, weight = cam.ray_evidence(origin, dirs, r + rng.normal(scale=sigma, size=rays),
+        pts, ev, band, dist, weight, eps = cam.ray_evidence(origin, dirs, r + rng.normal(scale=sigma, size=rays),
                                                        np.full(rays, sigma), np.full(rays, 0.05), 200.0,
                                                        g.prior, g.resolution)
         g.add_frame(pts, ev)
-        g.add_surface(band, dist, weight)
+        g.add_surface(band, dist, weight, eps)
     occ = g.occupied()[12:28, 12:28]                          # the central 4.8 m x 4.8 m
     top = g.top_surface()[12:28, 12:28]
     plane = int(np.floor(10.05 / 0.3)) - g.key_min[2]
@@ -388,6 +388,23 @@ def test_perfect_map_on_undulating_seabed_scores_the_column_fill_ceiling(mods):
     # 2.5D caveat: the sphere and the lying pipe are overstated even with the exact seabed
     est = ref.height_volumes(top, exact_bed, labels, len(objects), res)
     assert est[2] > 1.05 * truths[2] and est[3] > 1.05 * truths[3]
+
+
+def test_surface_evidence_is_bounded_by_the_mismatch_probability(mods):
+    """However precise the averaged observations, a surface that may rest on wrong matches (eps)
+    is not certain: its evidence stays within the mixture's bounds instead of the numerical clip
+    (precise close-range mismatches made false surfaces in the evening's first attempt)."""
+    G = mods["grid"]
+    p0, eps = 0.025, 0.1
+    g = G.EvidenceGrid((0, 0, 0), (1, 1, 1), 0.3, p0)
+    centre = np.array([[0.15, 0.15, 0.15]])
+    g.add_surface(centre, [0.0], [1e6], [eps])                  # a 1 mm surface right in the voxel
+    lo = np.log(eps * p0 / (1 - eps * p0)) - np.log(p0 / (1 - p0))
+    hi = np.log((1 - eps + eps * p0) / (eps - eps * p0)) - np.log(p0 / (1 - p0))
+    assert g.surface_evidence()[0, 0, 0] == pytest.approx(hi, rel=1e-6)
+    g = G.EvidenceGrid((0, 0, 0), (1, 1, 1), 0.3, p0)
+    g.add_surface(centre, [5.0], [1e6], [eps])                  # the surface 5 m behind: free water
+    assert g.surface_evidence()[0, 0, 0] == pytest.approx(lo, rel=1e-6)
 
 
 def test_m1b_terms_split_coverage_height_and_seabed(mods):

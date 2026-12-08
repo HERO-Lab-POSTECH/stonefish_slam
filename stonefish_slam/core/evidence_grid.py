@@ -63,8 +63,9 @@ class EvidenceGrid:
         evidence: float32 array, summed evidence per voxel (log-odds minus
             logit(prior)).
         updates: uint16 array, number of frames that touched each voxel.
-        surface_w, surface_wd: float32 arrays, summed weights and weighted
-            signed distances of the surface observations (`add_surface`).
+        surface_w, surface_wd, surface_we: float32 arrays, summed weights,
+            weighted signed distances and weighted mismatch probabilities of the
+            surface observations (`add_surface`).
     """
 
     def __init__(self, lower, upper, resolution, prior):
@@ -81,6 +82,7 @@ class EvidenceGrid:
         self.updates = np.zeros(self.shape, np.uint16)
         self.surface_w = np.zeros(self.shape, np.float32)
         self.surface_wd = np.zeros(self.shape, np.float32)
+        self.surface_we = np.zeros(self.shape, np.float32)
 
     @classmethod
     def like(cls, other):
@@ -92,6 +94,7 @@ class EvidenceGrid:
         grid.updates = np.zeros(other.shape, np.uint16)
         grid.surface_w = np.zeros(other.shape, np.float32)
         grid.surface_wd = np.zeros(other.shape, np.float32)
+        grid.surface_we = np.zeros(other.shape, np.float32)
         return grid
 
     def same_geometry(self, other) -> bool:
@@ -137,7 +140,7 @@ class EvidenceGrid:
         up[cells] = np.minimum(up[cells].astype(np.int64) + 1, np.iinfo(np.uint16).max)
         return len(cells)
 
-    def add_surface(self, points, distance, weight) -> int:
+    def add_surface(self, points, distance, weight, eps) -> int:
         """Add surface observations: samples near the range their ray measured.
 
         A sample at signed distance d = r - s from the measured range r (positive
@@ -146,6 +149,8 @@ class EvidenceGrid:
         up, so a voxel holds the inverse-variance mean of every observation of
         it (`camera_ism.ray_evidence` makes one ray count about once per voxel it
         crosses). Its evidence is read once from that mean (`surface_evidence`).
+        `eps` is each observation's mismatch probability; the voxel keeps their
+        weighted mean, the chance that its average rests on wrong matches.
 
         Returns:
             int: number of voxels updated.
@@ -155,7 +160,9 @@ class EvidenceGrid:
             return 0
         d = np.asarray(distance, dtype=float).ravel()[inside]
         w = np.asarray(weight, dtype=float).ravel()[inside]
+        e = np.asarray(eps, dtype=float).ravel()[inside]
         cells = np.flatnonzero(np.bincount(flat, minlength=self.evidence.size))
+        self.surface_we.reshape(-1)[cells] += np.bincount(flat, weights=w * e, minlength=self.evidence.size)[cells].astype(np.float32)
         self.surface_w.reshape(-1)[cells] += np.bincount(flat, weights=w, minlength=self.evidence.size)[cells].astype(np.float32)
         self.surface_wd.reshape(-1)[cells] += np.bincount(flat, weights=w * d,
                                                           minlength=self.evidence.size)[cells].astype(np.float32)
@@ -166,20 +173,27 @@ class EvidenceGrid:
     def surface_evidence(self, flat=None):
         """Evidence of the averaged surface observations, once per voxel.
 
-        With mean distance m and its deviation 1 / sqrt(W), the same model as one
-        depth ray (`camera_ism`): P(occ) = P(|Z* - s| <= res / 2) + p0 P(Z* - s < -res / 2)
-        (the surface inside the voxel, or the voxel behind it and unknown). Zero
-        where nothing was observed. `flat` limits it to those flat indices.
+        With mean distance m, its deviation 1 / sqrt(W) and the weighted mismatch
+        probability e, the same mixture as one depth ray (`camera_ism`): with
+        probability 1 - e the average locates the surface,
+        P(occ) = P(|Z* - s| <= res / 2) + p0 P(Z* - s < -res / 2), and with
+        probability e it rests on wrong matches and says nothing (p0). The
+        evidence is thereby bounded by e, not by numerics:
+        logit(e p0) - logit(p0) <= evidence <= logit(1 - e + e p0) - logit(p0).
+        Zero where nothing was observed. `flat` limits it to those flat indices.
         """
-        w = self.surface_w.reshape(-1) if flat is None else self.surface_w.reshape(-1)[flat]
-        wd = self.surface_wd.reshape(-1) if flat is None else self.surface_wd.reshape(-1)[flat]
+        pick = (lambda a: a.reshape(-1)) if flat is None else (lambda a: a.reshape(-1)[flat])
+        # float64: in float32 a saturated mixture rounds to 1 and its logit is inf
+        w, wd, we = (pick(a).astype(np.float64) for a in (self.surface_w, self.surface_wd, self.surface_we))
         out = np.zeros(w.shape)
         seen = w > 0
         mean = wd[seen] / w[seen]
         sd = 1.0 / np.sqrt(w[seen])
+        e = np.clip(we[seen] / w[seen], 0.0, 1.0)
         half = 0.5 * self.resolution
         behind = ndtr((-half - mean) / sd)
-        p = np.clip(ndtr((half - mean) / sd) - behind + self.prior * behind, 1e-12, 1.0 - 1e-12)
+        located = ndtr((half - mean) / sd) - behind + self.prior * behind
+        p = np.clip((1.0 - e) * located + e * self.prior, 1e-12, 1.0 - 1e-12)
         out[seen] = logit(p) - logit(self.prior)
         return out.reshape(self.shape) if flat is None else out
 
@@ -228,7 +242,7 @@ class EvidenceGrid:
     def save(self, path):
         np.savez_compressed(path, evidence=self.evidence, updates=self.updates, key_min=self.key_min,
                             resolution=self.resolution, prior=self.prior, surface_w=self.surface_w,
-                            surface_wd=self.surface_wd)
+                            surface_wd=self.surface_wd, surface_we=self.surface_we)
 
     @classmethod
     def load(cls, path):
@@ -242,6 +256,7 @@ class EvidenceGrid:
         empty = lambda: np.zeros(grid.shape, np.float32)
         grid.surface_w = data['surface_w'] if 'surface_w' in data.files else empty()
         grid.surface_wd = data['surface_wd'] if 'surface_wd' in data.files else empty()
+        grid.surface_we = data['surface_we'] if 'surface_we' in data.files else empty()
         return grid
 
 
@@ -264,6 +279,7 @@ def fuse(*grids):
         out.evidence += grid.evidence
         out.surface_w += grid.surface_w
         out.surface_wd += grid.surface_wd
+        out.surface_we += grid.surface_we
         total_updates += grid.updates
     out.updates = np.minimum(total_updates, np.iinfo(np.uint16).max).astype(np.uint16)
     return out

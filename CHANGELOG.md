@@ -361,6 +361,10 @@ All notable changes to this project will be documented in this file.
   무게 (1 − ε)/σ² 의 관측으로 voxel 마다 역분산 가중 평균하고(표면 위치의 가우스 사후 — 잘린 부호 거리장 평균과 같은 꼴,
   Curless & Levoy 1996), 같은 역센서모형 식을 그 평균에 한 번 적용한다. 그보다 앞은 지금처럼 광선마다 빈 곳 증거를 더한다.
   σ · ε 는 데이터로 맞춘 스테레오 잡음 모형, 3σ 는 기존 수치 절단, 표본 무게의 1/2 은 표본 간격(반 voxel)이다. 새 손값 없음.
+  - **둘째 시도(12-08 저녁, lead 지시)**: 한 번 적용하는 사후에 오정합 혼합을 넣었다 — voxel 이 모은 관측의 무게 평균
+    오정합 확률 e 로 P = (1 − e)·[P(표면이 voxel 안) + p0·P(voxel 이 뒤)] + e·p0. 증거가 수치 자르기(±27 nat)가 아니라 e 로
+    묶인다(e 0.1 이면 −2.3 ~ +5.9 nat). e 는 스테레오 잡음 모형의 화소별 오정합 확률(좌우 일관성 혼합 EM). 격자 파일에
+    `surface_we` 가 더해진다. 시험 `test_surface_evidence_is_bounded_by_the_mismatch_probability`.
   - 격자 파일에 `surface_w` · `surface_wd` 가 더해진다(없는 파일 — 소나 채널 — 은 0 으로 읽음). `fuse` 는 이 둘도 더하고,
     소나 순차 갱신은 `log_odds_at` 으로 표면 증거까지 본다. evaluate 의 ML 민감도도 표면 증거를 포함한다.
   - 시험: `test_noisy_depth_puts_the_top_on_the_surface_voxel`(σ 1 m · voxel 0.3 m 평면, 가장 높은 점유 voxel 이 평면 voxel —

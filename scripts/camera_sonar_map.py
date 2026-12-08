@@ -327,14 +327,14 @@ def build(args):
             origin = T_wc[:3, 3]
             keep = camera_ism.one_ray_per_voxel(origin + dirs * m['ranges'][:, None], m['eps'], res)
             limits = box_exit_distance(origin, dirs[keep], lower, upper)
-            pts, ev, band, dist, weight = camera_ism.ray_evidence(
+            pts, ev, *surface = camera_ism.ray_evidence(
                 origin, dirs[keep], m['ranges'][keep], m['sigmas'][keep], m['eps'][keep], stereo.max_range(),
                 prior, res, limits)
             camera.add_frame(pts, ev)
-            camera.add_surface(band, dist, weight)
+            camera.add_surface(*surface)
             if 'fused_seq' in seq:
                 seq['fused_seq'].add_frame(pts, ev)
-                seq['fused_seq'].add_surface(band, dist, weight)
+                seq['fused_seq'].add_surface(*surface)
         else:
             image = cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE)
             T_wb = poses.at(fls_t[i])

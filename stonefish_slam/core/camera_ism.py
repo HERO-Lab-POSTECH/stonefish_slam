@@ -85,7 +85,7 @@ def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, res
 
     Returns:
         (points (M, 3), evidence (M,)) of the free part for `EvidenceGrid.add_frame`, then
-        (points (K, 3), distance (K,), weight (K,)) of the band for `EvidenceGrid.add_surface`.
+        (points (K, 3), distance (K,), weight (K,), eps (K,)) of the band for `EvidenceGrid.add_surface`.
         A sample stands for half a voxel of the ray, so its weight is half the ray's: one ray
         counts about once per voxel it crosses.
     """
@@ -105,4 +105,4 @@ def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, res
     inside = first_surface_cdf(b, r[free], sg[free], e[free], max_range) - before
     p = np.clip(inside + prior * before, 1e-12, 1.0 - 1e-12)
     weight = (1.0 - e[band]) / sg[band] ** 2 * (step / resolution)
-    return points[free], logit(p) - logit(prior), points[band], d[band], weight
+    return points[free], logit(p) - logit(prior), points[band], d[band], weight, e[band]
