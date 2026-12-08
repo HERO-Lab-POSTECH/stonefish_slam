@@ -36,6 +36,7 @@ and then 28 of 73 keyframes without a pose.) When no image arrives nothing is ad
 only — no ground truth.
 """
 
+import bisect
 import os
 import threading
 import time
@@ -175,13 +176,19 @@ class CameraLoopInput:
     def _on_image(self, msg) -> None:
         t = _stamp_s(msg.header.stamp)
         with self._lock:
-            if self.images and t < self.images[-1][0]:
-                # time went back (the same bag played again with the node alive): the buffered images, the last
-                # keyframe processed and the first stamp belong to the old timeline — start them again, or the old
-                # images at the front are never pruned (review 12-09: 7,070 images, 6.5 GB)
+            if (self.images and t < self.images[0][0]) or (self._t_done is not None and t < self._t_done):
+                # time went back past everything buffered or processed (the same bag played again with the node
+                # alive): the buffered images, the last keyframe processed and the first stamp belong to the old
+                # timeline — start them again, or the old images at the front are never pruned (review 12-09:
+                # 7,070 images, 6.5 GB)
                 self.images.clear()
                 self._t_done = self._t_first = None
-            self.images.append((t, msg))
+            if self.images and t < self.images[-1][0]:
+                # a late image (stamps out of order: two neighbours swapped, a second writer): in its place — it may
+                # be a keyframe's own image, and the prunes need the stamps in order (third review 12-09)
+                bisect.insort(self.images, (t, msg), key=lambda e: e[0])
+            else:
+                self.images.append((t, msg))
             self.count['received'] += 1
             if self._t_first is None:
                 self._t_first = t

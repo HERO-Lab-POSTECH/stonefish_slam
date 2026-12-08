@@ -545,6 +545,35 @@ def test_a_bag_played_again_restarts_the_image_buffer(load_module, tmp_path):
     assert inp.count['added'] == 2 * 11 and (inp.count['no_image'], inp.count['no_pose'], inp.count['error']) == (0, 0, 0)
 
 
+def test_a_late_image_does_not_cost_the_keyframes_their_images(load_module, tmp_path):
+    """Third review 12-09: d3174ef started the buffer again on any image older than the newest — one late image (two
+    neighbours swapped, a second writer, a jittering stamp) left only newer images than the navigation drained, and
+    a keyframe processed behind the stream lost its image (`no_pose`; every keyframe with a swap every 2 s). Only an
+    image older than everything buffered or than the last keyframe processed starts it again; another late image
+    goes in its place."""
+    m = _input_module(load_module)
+    from sensor_msgs.msg import Image
+    nav_end = [0.0]           # the navigation the pairing has drained so far (s): its history ends there
+    inp = m.CameraLoopInput.create(_FakeNode({'loop.camera.vocabulary': _voc_file(tmp_path)}), None,
+                                   lambda ns: gtsam.Pose3() if ns * 1e-9 <= nav_end[0] else None)
+    inp.recognition.set_camera(K, np.eye(4))
+    inp.recognition.add = lambda *a: True
+    blank = bytes(3 * WIDTH * HEIGHT)
+    stamps = [round(0.1 * k, 3) for k in range(600)]             # 60 s at 10 Hz
+    for k in range(20, 590, 20):                                  # two neighbours swapped every 2 s
+        stamps[k], stamps[k + 1] = stamps[k + 1], stamps[k]
+    for n, t in enumerate(stamps):
+        inp._on_image(_stamp(Image(height=HEIGHT, width=WIDTH, encoding='bgr8', step=3 * WIDTH, data=blank), t))
+        if n % 20 == 0 and n >= 40:                               # a keyframe every 2 s, processed 3 s behind,
+            nav_end[0] = round(0.1 * n - 2.5, 3)                  # the navigation drained to 0.5 s past it
+            inp.keyframe(n, round(0.1 * n - 3.0, 3), 4.0, gtsam.Pose2())
+    assert (inp.count['keyframes'], inp.count['added']) == (28, 28)
+    assert (inp.count['no_pose'], inp.count['no_image'], inp.count['error']) == (0, 0, 0)
+    assert inp.recognition.last_dt_img == pytest.approx(0.0, abs=1e-6)   # each keyframe its own image
+    ts = [t for t, _ in inp.images]
+    assert ts == sorted(ts)
+
+
 def test_images_the_middleware_reports_lost_are_counted(load_module, tmp_path):
     """The arrival rate fell to 3.8-6.6 Hz at load ~40: images lost in transport (the middleware's
     message_lost event) are counted apart from the ones that reached the callback."""
