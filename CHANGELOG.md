@@ -69,7 +69,9 @@ All notable changes to this project will be documented in this file.
     `--nav-bias` · `--calibrate` · `--cov-scale`).
   - 프로파일: `slam.yaml` 의 `loop:` 블록. **`real_bag_overrides.yaml` — 실데이터 동작 변경**: 옛 탐색(켬, 5 키프레임마다,
     `cov_samples 0` 이라 루프를 받을 수 없던 상태) 대신 새 모듈이 키프레임마다 시도하고 루프를 넣을 수 있다.
-    `loop.source_frames: 3` 은 옛 값 그대로(눈금은 5 로 맞췄다 — 실데이터에서는 확인하지 않음). v2.7 프로파일은
+    `loop.source_frames: 3` 은 옛 값 그대로이고, 눈금은 같은 source_frames 3 에서 같은 방법으로 맞춘
+    `loop.covariance_scale: 0.065`(시뮬 세 녹화 묶음, 녹화별 0.057 · 0.079 · 0.086 — 쌓는 프레임 수가 헤시안을
+    바꾼다). 실소나에서는 맞추지 않았다 — 실 bag 덤프에 `--calibrate` 로 다시 맞출 것. v2.7 프로파일은
     `loop.enable: false`(옛 `nssm.enable: false` 그대로, 판정 대기). 런치 모드 프리셋(localization · mapping)도
     `loop.enable: False`.
   - 판정(오프라인, 같은 덤프 다시 풀기, 세 평가 녹화 × 무편향 + eval-loc 항법 편향 8 실현 = 27 판, P 코어):
