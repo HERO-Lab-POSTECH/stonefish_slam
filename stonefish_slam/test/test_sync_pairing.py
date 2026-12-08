@@ -49,8 +49,9 @@ def test_pairer_is_built_from_the_two_parameters_and_fed_by_both_streams():
     pairer = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
                   and getattr(n.func, "id", None) == "SonarNavPairer")
     args = ast.dump(ast.Module(body=[ast.Expr(a) for a in pairer.args], type_ignores=[]))
-    assert "feature_odom_sync_max_delay" in args and "sync_queue_size" in args, \
-        "the widest sample spacing and the pending-frame bound must come from the parameters"
+    assert "feature_odom_sync_max_delay" in args, "the widest sample spacing must come from the parameter"
+    assert len(pairer.args) == 2 and not pairer.keywords, \
+        "no count bound on waiting frames: which frames it dropped depended on thread timing (tracks/spread.md)"
     registered = {(n.func.value.attr, n.args[0].attr) for n in ast.walk(func)
                   if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "registerCallback"
                   and isinstance(n.func.value, ast.Attribute)}
@@ -144,13 +145,15 @@ def test_every_pair_is_measured_and_logged_on_its_own_line():
 
 
 def test_odometry_history_keeps_every_message():
-    """The navigation subscription is KEEP_ALL, with no depth; sonar stays bounded.
+    """The navigation and sonar subscriptions are KEEP_ALL, with no depth.
 
     A keyframe blocks the single-threaded executor for a while; any bounded depth
     drops navigation meanwhile (depth 20: 8 pairs in 20 s on a fake bag, 40 with
     1000; a v2.7 replay slower than real time still lost 77 % of the sonar frames
     into holes at 1000; evaluation recordings with 5 Hz dead reckoning: 77-207 frames
-    a run dropped for navigation gaps the recorded stream does not have).
+    a run dropped for navigation gaps the recorded stream does not have). Sonar at depth 20
+    lost 270-1040 frames a live replay, a different set each run, and with them the keyframes
+    and the loops changed (tracks/spread.md); keyframe processing no longer runs in its callback.
     """
     tree = _slam_tree()
     assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
@@ -158,19 +161,23 @@ def test_odometry_history_keeps_every_message():
     keywords = {k.arg: k.value for k in assign.value.keywords}
     assert ast.unparse(keywords["history"]) == "HistoryPolicy.KEEP_ALL"
     assert "depth" not in keywords, "a depth is ignored under KEEP_ALL and invites a bound again"
-    sonar = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                 and any(getattr(t, "id", None) == "qos_sub_profile" for t in n.targets))
-    assert "KEEP_LAST" in ast.dump(sonar.value)
     sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     assert "odom_qos_profile" in ast.dump(sub.value)
+    sonar_sub = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                     and any(getattr(t, "attr", None) == "sonar_sub" for t in n.targets))
+    profile = {k.arg: ast.unparse(k.value) for k in sonar_sub.value.keywords}["qos_profile"]
+    sonar = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", None) == profile for t in n.targets))
+    keywords = {k.arg: k.value for k in sonar.value.keywords}
+    assert ast.unparse(keywords["history"]) == "HistoryPolicy.KEEP_ALL" and "depth" not in keywords
 
 
 def test_the_v27_profile_keeps_the_values_the_pairer_needs():
     yaml = pytest.importorskip("yaml")
     with open(REPO / "config" / "v2_7_scenario_overrides.yaml") as fh:
         p = yaml.safe_load(fh)["/**"]["ros__parameters"]
-    assert p["sync_queue_size"] >= 100, "two players: either stream can lead by seconds (9 Hz sonar)"
+    assert "sync_queue_size" not in p, "gone: frames wait by stamp (the pairer's 30 s history), not by count"
     assert p.get("sync_max_delay", 0.5) >= 0.2, \
         "the replayed /lig_nav is lossy (gaps up to 0.21 s in 120 s): a tighter limit drops most frames"
 

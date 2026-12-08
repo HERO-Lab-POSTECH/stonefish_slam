@@ -1,5 +1,8 @@
 # python imports
 import os
+import threading
+import time
+from collections import deque
 import numpy as np
 import yaml
 import rclpy
@@ -104,9 +107,10 @@ class SLAMNode(Node):
         # Sonar + odometry pairing (core/lignav.py SonarNavPairer), for both odom_types:
         # every sonar frame gets the navigation pose interpolated AT ITS OWN STAMP between
         # the two samples around it. `sync_max_delay` (s) is the widest allowed spacing of
-        # those two samples — a dropout is not interpolated across, the frame is dropped —
-        # and `sync_queue_size` the most sonar frames held while the navigation stream is
-        # behind. `[INSTR] sync` logs what the pairing really does; its dt is the age of the
+        # those two samples — a dropout is not interpolated across, the frame is dropped. A
+        # frame waits for navigation while newer frames span less than the navigation history
+        # (a stamp rule; the count bound `sync_queue_size` went on 2026-12-08, tracks/spread.md).
+        # `[INSTR] sync` logs what the pairing really does; its dt is the age of the
         # pose (the distance to the farther sample it was interpolated from). This replaced
         # the greedy ApproximateTimeSynchronizer, which paired with the first message inside
         # its slop (up to `slop` off, so the DR of a keyframe was stale). The v2.7 port had
@@ -115,7 +119,6 @@ class SLAMNode(Node):
         # below removed that loss (evaluation replays: 207 -> 19 frames dropped, 12 of them
         # gaps of the recorded stream itself).
         self.declare_parameter('sync_max_delay', 0.5)
-        self.declare_parameter('sync_queue_size', 20)
         # Altimeter (sensor_msgs/Range), the input of sonar.projection: altitude.
         self.declare_parameter('altitude_topic', '')    # '' = /{vehicle_name}/altitude
         self.declare_parameter('sonar.horizontal_fov', 130.0)
@@ -140,7 +143,6 @@ class SLAMNode(Node):
         self.declare_parameter('filter.resolution', 0.5)
         self.declare_parameter('filter.radius', 1.0)
         self.declare_parameter('filter.min_points', 5)
-        self.declare_parameter('filter.skip', 5)
         self.declare_parameter('visualization.coordinates', 'cartesian')
         self.declare_parameter('visualization.radius', 2.0)
         self.declare_parameter('visualization.color', 'green')
@@ -337,8 +339,20 @@ class SLAMNode(Node):
             'warp_rescued': 0,          # I13 — 그 재시도가 게이트를 통과시켜 DR 폴백을 막은 횟수
         }
 
-        # 고도계 최신값 (sonar.projection == 'altitude' 의 입력). 없으면 None.
+        # Altimeter. Samples are kept with their stamps (_altitude_callback, navigation group) and a
+        # frame is projected with the newest sample stamped at or before its own stamp
+        # (_altitude_at): the value last received when the frame happens to be handled depends on
+        # thread timing (tracks/spread.md). `altitude_m` is that value for the frame the sonar
+        # callback is selecting (feature extraction reads it there); keyframe processing reads the
+        # altitude its keyframe carries (`frame.altitude`), never this.
         self.altitude_m = None
+        self._altitude_history = deque()      # (stamp_ns, metres), increasing stamps
+        self._altitude_lock = threading.Lock()
+        # Keyframes chosen by the sonar callback, waiting for keyframe processing (its own
+        # callback group, _process_next_keyframe), oldest first.
+        self._keyframes_waiting = deque()
+        self._last_chosen = None              # the last keyframe chosen (is_keyframe's reference)
+        self.keyframe_altitude = None         # the altitude of the keyframe being processed
 
         # sonar − odom header-stamp offset of every synchronized pair (s). Its own
         # `[INSTR] sync` line: the counters line format is the A/B baseline.
@@ -685,7 +699,6 @@ class SLAMNode(Node):
         """Sets up QoS profiles, subscribers, the time synchronizer, and all publishers."""
         # max delay between an incoming point cloud and dead reckoning
         self.feature_odom_sync_max_delay = self.get_parameter('sync_max_delay').value
-        self.sync_queue_size = self.get_parameter('sync_queue_size').value
 
         # QoS profile for subscriptions (matching simulator's BEST_EFFORT)
         qos_sub_profile = QoSProfile(
@@ -723,7 +736,17 @@ class SLAMNode(Node):
         odom_topic = self.get_parameter('odom_topic').value or f'/{vehicle_name}/odometry'
         self.sonar_compressed = self.get_parameter('sonar_compressed').value
         sonar_msg_type = CompressedImage if self.sonar_compressed else Image
-        self.sonar_sub = Subscriber(self, sonar_msg_type, sonar_image_topic, qos_profile=qos_sub_profile)
+        # Sonar keeps every frame too (KEEP_ALL). Every frame goes through the keyframe test, and the
+        # frames that reach it must not depend on how long keyframe processing takes: with depth 20
+        # (1.1 s of 18 Hz frames) and processing in the same thread, 270-1040 frames a live replay were
+        # lost, a different set each run, and the keyframes and loops changed with them
+        # (tracks/spread.md). Processing now runs in a group of its own (_process_next_keyframe), and the
+        # sonar callback only pairs and tests frames, so the queue does not grow.
+        sonar_qos_profile = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_ALL,
+        )
+        self.sonar_sub = Subscriber(self, sonar_msg_type, sonar_image_topic, qos_profile=sonar_qos_profile)
         self.odom_type = self.get_parameter('odom_type').value
         if self.odom_type == 'odometry':
             odom_msg_type = Odometry
@@ -755,10 +778,9 @@ class SLAMNode(Node):
         # into holes, eval-loc ana_pairloss.py; evaluation recordings: 77-207 frames a run
         # for gaps the recorded navigation stream does not have). Navigation messages are
         # small, and what the reader queues for the pairing is cut to the pairing's own history
-        # (NavInbox), so nothing the pairing could still use is thrown away at the reader. Sonar keeps depth 20: big images, and a node that falls
-        # behind should drop old frames rather than queue them.
+        # (NavInbox), so nothing the pairing could still use is thrown away at the reader.
         # The reader runs in a callback group of its own (main() spins one thread per group),
-        # so keyframe processing in the default group never holds it up: every sample is
+        # so keyframe processing never holds it up: every sample is
         # published at once as the SLAM output (core/nav_rate_output.py) and queued for the
         # pairing, which the sonar callback feeds first (_nav_callback, _sonar_callback).
         # A second reader of the topic in the default group, feeding the pairing directly, was
@@ -770,15 +792,26 @@ class SLAMNode(Node):
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_ALL,
         )
+        navigation_group = MutuallyExclusiveCallbackGroup()
         self.odom_sub = Subscriber(self, odom_msg_type, odom_topic, qos_profile=odom_qos_profile,
-                                   callback_group=MutuallyExclusiveCallbackGroup())
+                                   callback_group=navigation_group)
 
         # 고도계 — sonar.projection == 'altitude' 의 입력이자, 다른 모드에서도
-        # 계측 줄에 실려 투영 오차를 사후에 해석할 수 있게 한다. 동기화 대상이
-        # 아니라 최신값만 들고 있으면 된다(4 Hz, 소나 프레임보다 느리다).
+        # 계측 줄에 실려 투영 오차를 사후에 해석할 수 있게 한다(4 Hz, 소나 프레임보다 느리다).
+        # 시각과 함께 쌓아 두고 프레임마다 그 stamp 이하 최신 값을 쓴다(_altitude_at). 항법 그룹에서
+        # 받는다: 소나 콜백과 같은 그룹이면 실행기가 먼저 만든 소나 구독을 먼저 돌려, 이미 도착한
+        # 고도 표본이 프레임보다 늦게 쌓일 수 있다.
         altitude_topic = self.get_parameter('altitude_topic').value or f'/{vehicle_name}/altitude'
         self.altitude_sub = self.create_subscription(
-            Range, altitude_topic, self._altitude_callback, qos_sub_profile)
+            Range, altitude_topic, self._altitude_callback, qos_sub_profile, callback_group=navigation_group)
+
+        # Keyframe processing (FFT, scan matching, graph, loop closure, maps, publishing) runs in a
+        # callback group of its own: the sonar callback queues a chosen keyframe and triggers this
+        # guard condition, and _process_next_keyframe takes the keyframes in order. Everything that
+        # reads or writes the factor graph runs in this group (semantic detections, camera_vo).
+        self.keyframe_group = MutuallyExclusiveCallbackGroup()
+        self._keyframe_gc = self.create_guard_condition(self._process_next_keyframe,
+                                                        callback_group=self.keyframe_group)
 
         # Camera relative-motion factor between consecutive keyframes (camera_vo.*,
         # core/camera_vo_input.py). Off by default: nothing is subscribed or added.
@@ -789,7 +822,8 @@ class SLAMNode(Node):
                 self.get_logger().warn("camera_vo.enable needs odom_type 'odometry' (dead-reckoning poses); off")
             else:
                 from stonefish_slam.core.camera_vo_input import CameraVOInput
-                self.camera_vo = CameraVOInput(self, odom_topic, qos_sub_profile)
+                self.camera_vo = CameraVOInput(self, odom_topic, qos_sub_profile,
+                                               callback_group=self.keyframe_group)
 
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")
@@ -802,8 +836,7 @@ class SLAMNode(Node):
         # nearest or the first sample inside a slop, which left the DR of every
         # keyframe tens to hundreds of ms off. Subscriber callbacks run in
         # registration order.
-        self.nav_pairer = SonarNavPairer(
-            self._paired, self.feature_odom_sync_max_delay, self.sync_queue_size)
+        self.nav_pairer = SonarNavPairer(self._paired, self.feature_odom_sync_max_delay)
         # Navigation samples on their way from the navigation group to the pairing, in arrival
         # order: one producer (_nav_callback), one consumer (_sonar_callback); the queue holds
         # the pairer's history at most (NavInbox, locked). The output's reference is locked
@@ -814,8 +847,8 @@ class SLAMNode(Node):
         self.odom_sub.registerCallback(self._nav_callback)
         self.get_logger().info(
             "Pairing sonar + odom by interpolating the odometry at the sonar stamp "
-            f"(max sample spacing {self.feature_odom_sync_max_delay}, "
-            f"max {self.sync_queue_size} frames waiting)")
+            f"(max sample spacing {self.feature_odom_sync_max_delay}, frames wait up to "
+            f"{self.nav_pairer.horizon_ns * 1e-9:.0f} s of stamps)")
 
         # pose publisher
         self.pose_pub = self.create_publisher(
@@ -936,16 +969,18 @@ class SLAMNode(Node):
         # 깊이 10 을 **유지한다** — 얕아서 검출을 놓치는 것처럼 보이지만,
         # 100 으로 늘려 같은 bag 을 재생한 결과 `det_missing` 이 오히려
         # 나빠졌다(`det_matched=37` 시점에서 4 → 71, 2026-09-02 실측).
-        # 검출 콜백이 키프레임 처리와 같은 기본 콜백 그룹(상호 배타)이라 ICP 도는 수백 ms 동안
+        # 검출 콜백이 키프레임 처리와 같은 콜백 그룹(상호 배타, 2026-12-08 부터 키프레임 그룹 —
+        # 그래프 · `PendingSemantic` 을 키프레임 처리와 한 스레드만 만지게)이라 ICP 도는 수백 ms 동안
         # 멈추는데, 큐를 깊게 잡으면 그 정체가 **유실**이 아니라 **지연**으로
         # 바뀐다. 매칭은 `semantic.pending_timeout`(3 s) 안에서만 성립하므로
         # 뒤늦게 꺼낸 검출은 이미 만료된 키프레임을 찾는다. 오래된 것을 버리는
         # KEEP_LAST(10) 이 이 파이프라인에서 옳은 정책이다.
         # ponytail: 진짜 지렛대는 큐 깊이가 아니라 검출 콜백을 별도 콜백 그룹으로 빼는
-        # 것(실행기는 이미 다중 스레드 — main()). `PendingSemantic` 과 `semantic_instr`
-        # 의 동시 접근 설계가 선행돼야 해서 여기서는 하지 않는다.
+        # 것. `PendingSemantic` 과 `semantic_instr` 의 동시 접근 설계가 선행돼야 해서
+        # 여기서는 하지 않는다.
         self.detection_sub = self.create_subscription(
-            Detection2DArray, topic, self.semantic_detection_callback, 10)
+            Detection2DArray, topic, self.semantic_detection_callback, 10,
+            callback_group=self.keyframe_group)
         self.get_logger().info(
             f"Semantic labelling enabled: subscribing to {topic} "
             f"(max_stamp_delta={max_delta_s}s, pending_timeout={timeout_s}s, "
@@ -1338,7 +1373,7 @@ class SLAMNode(Node):
         s['abs_max'] = max(s['abs_max'], abs(dt))
         s['last'] = dt
 
-    def _log_sync_offset(self) -> None:
+    def _sync_line(self) -> str:
         """`[INSTR] sync` — pair offset of this keyframe and the running |offset| stats.
 
         A line of its own, once per keyframe: `grep '\\[INSTR\\] sync'` gives the
@@ -1346,7 +1381,9 @@ class SLAMNode(Node):
         pose: the distance to the farther of the two samples it was interpolated from (the
         held sample's distance when a dropout made it hold one; `held` counts those).
         `nearest_*` and `gap_max` describe the sample spacing. `t` is the sonar stamp
-        (ns) of this keyframe.
+        (ns) of this keyframe. Taken when the sonar callback chooses the keyframe and logged
+        when its processing starts (_process_keyframe adds how long it waited); `sel_lag` is the
+        node clock minus `t` at the choice, how far the choosing is behind the input.
         """
         s = self.sync_stats
         mean = s['abs_sum'] / s['pairs'] if s['pairs'] else float('nan')
@@ -1359,10 +1396,10 @@ class SLAMNode(Node):
                      f"gap_max={st['gap_max_s']:.4f} pending={p.pending} "
                      f"held={st['held']} dropped_old={st['dropped_old']} dropped_gap={st['dropped_gap']} "
                      f"dropped_overflow={st['dropped_overflow']}")
-        self.get_logger().info(
-            f"[INSTR] sync dt={s['last']:+.4f} abs_mean={mean:.4f} abs_max={s['abs_max']:.4f} "
-            f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} queue={self.sync_queue_size} "
-            f"t={s['t_ns']}" + extra)
+        lag = (self.get_clock().now().nanoseconds - s['t_ns']) * 1e-9
+        return (f"[INSTR] sync dt={s['last']:+.4f} abs_mean={mean:.4f} abs_max={s['abs_max']:.4f} "
+                f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} "
+                f"t={s['t_ns']}" + extra + f" sel_lag={lag:.3f}")
 
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
         """Buffers ground truth (world_ned) for the privileged LIGnav anchor."""
@@ -1480,10 +1517,15 @@ class SLAMNode(Node):
         return odom
 
     def slam_callback_integrated(self, sonar_msg, odom_msg: Odometry) -> None:
-        """Integrated SLAM callback with internal feature extraction.
+        """A paired sonar frame -> chosen as a keyframe or not (sonar callback, default group).
 
-        Replaces the old 3-way synchronization (feature + odom + sonar).
-        Now uses 2-way sync (sonar + odom) with internal feature extraction.
+        Every frame the pairer emits comes here, in arrival order. The choice reads only the
+        frame (stamp, dead reckoning, twist, image), the altimeter sample at its stamp and the
+        last keyframe chosen — not the factor graph and not the time processing takes — so the
+        same input gives the same keyframes run after run (tracks/spread.md). Features are
+        extracted only for a frame the motion test picks; one without features is not a
+        keyframe and the next frame is tried. A chosen keyframe is queued for
+        _process_next_keyframe, which runs in the keyframe group.
 
         Args:
             sonar_msg (Image | CompressedImage): Sonar image message (polar
@@ -1493,8 +1535,19 @@ class SLAMNode(Node):
         """
         self._note_sync_offset(sonar_msg.header.stamp, odom_msg.header.stamp)
 
-        # 1. Extract features internally using FeatureExtraction module
-        # (ICP, mapping, keyframe 판단 등에 모두 필요 - 항상 수행)
+        stamp = sonar_msg.header.stamp
+        frame = Keyframe(False, stamp, r2g(odom_msg.pose.pose))
+        # is_keyframe() 의 모션블러 조건이 twist 를 읽으므로 판정 **전에** 채운다.
+        frame.twist = odom_msg.twist.twist
+        # Navigation's own x, y position covariance (core/nav_covariance.py); all zeros = not
+        # reported (e.g. /lig_nav), and the q random walk stands in.
+        nav_cov = np.asarray(odom_msg.pose.covariance, dtype=float).reshape(6, 6)[:2, :2]
+        frame.dr_cov = nav_cov if np.any(nav_cov != 0.0) else None
+        # mapping-only mode has no keyframe test: every frame with features is used.
+        if self.localization is not None and not self.localization.is_keyframe(frame, self._last_chosen):
+            return
+
+        self.altitude_m = self._altitude_at(_stamp_to_ns(stamp))
         try:
             if self.semantic_enable:
                 points, peak_locs = \
@@ -1504,20 +1557,55 @@ class SLAMNode(Node):
                 # so the baseline run executes exactly what it did before.
                 points = self.feature_extractor.extract_features(sonar_msg)
                 peak_locs = None
-            # I8 — 프레임당 피처 수의 평균을 카운터 줄에 싣는다. 위의 info 로그는
-            # 1 Hz throttle 이라 CFAR 설정 비교의 분모로 쓸 수 없다. 두 경로가
-            # 같은 피처 배열을 내므로 분기 밖에서 한 번만 센다.
+            # I8 — 특징을 뽑은 프레임(키프레임 후보) 수와 점 수 합.
             self.instr['feat_frames'] += 1
             self.instr['feat_points_sum'] += len(points)
-            self.get_logger().info(
-                f"Callback: extracted {len(points)} features",
-                throttle_duration_sec=1.0
-            )
         except Exception as e:
             self.get_logger().error(f"Feature extraction failed: {e}")
             return
+        if len(points) == 0 or np.isnan(points[0, 0]):
+            return                     # not a keyframe; the next frame is tested against the same one
 
-        # 2. Convert sonar image for mapping and FFT localization
+        frame.status = True
+        frame.altitude = self.altitude_m
+        frame.sync_line = self._sync_line()
+        self._last_chosen = frame
+        self._keyframes_waiting.append((frame, sonar_msg, points, peak_locs, time.monotonic()))
+        self._keyframe_gc.trigger()
+
+    def _process_next_keyframe(self) -> None:
+        """Guard-condition callback (keyframe group): process the oldest waiting keyframe.
+
+        One per call, then trigger again while keyframes wait: triggers that arrive while it
+        runs fire it once, and one keyframe per call lets shutdown wait for at most one.
+        """
+        if not self._keyframes_waiting:
+            return
+        frame, sonar_msg, points, peak_locs, queued = self._keyframes_waiting.popleft()
+        self._process_keyframe(frame, sonar_msg, points, peak_locs, time.monotonic() - queued)
+        if self._keyframes_waiting:
+            self._keyframe_gc.trigger()
+
+    def _process_keyframe(self, frame: Keyframe, sonar_msg, points, peak_locs, waited: float) -> None:
+        """One chosen keyframe through FFT, scan matching, the graph, loop closure and the maps.
+
+        Runs in the keyframe group, in the order the keyframes were chosen. Reads the altitude the
+        keyframe carries, not the live one.
+
+        Args:
+            frame (Keyframe): the chosen keyframe (status True, stamp, dead reckoning, altitude)
+            sonar_msg (Image | CompressedImage): its sonar image
+            points (np.ndarray): its features (sonar frame, metres)
+            peak_locs (np.ndarray | None): their pixels (semantic labelling only)
+            waited (float): seconds it waited in the queue (logged)
+        """
+        self.get_logger().info(
+            f"{frame.sync_line} kf_wait={waited:.3f} kf_queue={len(self._keyframes_waiting)}")
+        self.keyframe_altitude = frame.altitude
+        if self.localization is not None:
+            self.localization.oculus.altitude_m = frame.altitude    # FFT reads it there
+
+        # Convert sonar image for mapping and FFT localization
         sonar_image = None
         polar_sonar = None
         if self.enable_2d_mapping or self.enable_3d_mapping or self.fft_enable:
@@ -1546,251 +1634,225 @@ class SLAMNode(Node):
             except Exception as e:
                 self.get_logger().error(f"Failed to convert sonar image: {e}")
 
-        # 3. Standard SLAM processing (unified for all modes)
-        time = sonar_msg.header.stamp
-        dr_pose3 = r2g(odom_msg.pose.pose)
-        frame = Keyframe(False, time, dr_pose3)
-        # is_keyframe() 의 모션블러 조건이 twist 를 읽으므로 판정 **전에** 채운다.
-        frame.twist = odom_msg.twist.twist
-        # Navigation's own x, y position covariance (core/nav_covariance.py); all zeros = not
-        # reported (e.g. /lig_nav), and the q random walk stands in.
-        nav_cov = np.asarray(odom_msg.pose.covariance, dtype=float).reshape(6, 6)[:2, :2]
-        frame.dr_cov = nav_cov if np.any(nav_cov != 0.0) else None
-
-        # Check if valid points (feature extraction may return empty on skip frames)
-        if len(points) == 0 or (len(points) > 0 and np.isnan(points[0, 0])):
-            frame.status = False
-        else:
-            if self.localization is not None:
-                frame.status = self.localization.is_keyframe(frame)
-            else:
-                # In mapping-only mode, use simple time-based keyframe decision
-                frame.status = True
-
-        # Update keyframe pose from dead reckoning
+        # The keyframe's pose: the latest processed keyframe moved by dead reckoning since it
         if self.fg.keyframes:
             dr_odom = self.fg.current_keyframe.dr_pose.between(frame.dr_pose)
-            pose = self.fg.current_keyframe.pose.compose(dr_odom)
-            frame.update(pose)
+            frame.update(self.fg.current_keyframe.pose.compose(dr_odom))
 
-        # 4. Process keyframe
-        if frame.status:
-            self._log_sync_offset()
-            # Add points
-            frame.points = points
-            # Keep the label array the same length as the points it indexes;
-            # the Keyframe was constructed before the points were known.
-            frame.labels = np.zeros(len(points), np.uint8)
+        # Add points
+        frame.points = points
+        # Keep the label array the same length as the points it indexes;
+        # the Keyframe was constructed before the points were known.
+        frame.labels = np.zeros(len(points), np.uint8)
 
-            # Add sonar image to frame
-            if sonar_image is not None:
-                frame.image = sonar_image
-                frame.sonar_time = sonar_msg.header.stamp
+        # Add sonar image to frame
+        if sonar_image is not None:
+            frame.image = sonar_image
+            frame.sonar_time = sonar_msg.header.stamp
 
-            # Pair this keyframe with its detection. The detection normally
-            # arrives later (YOLO inference lag), so this only queues it; the
-            # detection callback finishes the job when it lands.
-            if self.semantic_enable:
-                self._offer_keyframe_semantic(
-                    frame, peak_locs, _stamp_to_ns(sonar_msg.header.stamp))
+        # Pair this keyframe with its detection. The detection normally
+        # arrives later (YOLO inference lag), so this only queues it; the
+        # detection callback finishes the job when it lands.
+        if self.semantic_enable:
+            self._offer_keyframe_semantic(
+                frame, peak_locs, _stamp_to_ns(sonar_msg.header.stamp))
 
-            # FFT localization (only for keyframes)
-            if self.fft_enable and self.prev_polar_sonar is not None and polar_sonar is not None:
-                try:
-                    polar_prev = self.prev_polar_sonar.copy()
-                    polar_curr = polar_sonar.copy()
+        # FFT localization (only for keyframes)
+        if self.fft_enable and self.prev_polar_sonar is not None and polar_sonar is not None:
+            try:
+                polar_prev = self.prev_polar_sonar.copy()
+                polar_curr = polar_sonar.copy()
 
-                    # DR 회전 추출 (use_dr_rotation 설정 시)
-                    rotation_override = None
-                    if self.fft_use_dr_rotation and self.fg.keyframes:
-                        dr_transform = self.fg.current_keyframe.dr_pose.between(frame.dr_pose)
-                        rotation_override = np.degrees(dr_transform.theta())
+                # DR 회전 추출 (use_dr_rotation 설정 시)
+                rotation_override = None
+                if self.fft_use_dr_rotation and self.fg.keyframes:
+                    dr_transform = self.fg.current_keyframe.dr_pose.between(frame.dr_pose)
+                    rotation_override = np.degrees(dr_transform.theta())
 
-                    fft_result = self.fft_localizer.estimate_transform(
-                        polar_prev, polar_curr,
-                        rotation_override=rotation_override
-                    )
-
-                    if fft_result['success']:
-                        # Validate with odometry if enabled
-                        fft_valid = True
-                        val_info = None
-
-                        if self.fft_validate and self.fg.keyframes:
-                            # Get DR transform between keyframes
-                            dr_transform = self.fg.current_keyframe.dr_pose.between(frame.dr_pose)
-                            dr_cov = self._navigation_increment_cov(frame)
-                            dr_cov = (np.diag(np.square(self.odom_sigmas[:2])) if dr_cov is None
-                                      else dr_cov[:2, :2])
-                            fft_valid, val_info = self.validate_fft_with_odom(
-                                fft_result, dr_transform, dr_cov)
-
-                            # 게이트가 기각했다. DR 로 버리기 전에 역워프 1 패스를 준다 —
-                            # 1 패스 추정을 되감아 두 영상을 겹친 뒤 남은 회전을 다시 풀고,
-                            # 그 회전으로 원본에서 병진을 재추정한다. 오프라인 188 쌍에서
-                            # 기각쌍의 38% 가 구제됐고 통과쌍은 건드리지 않는다(finding/023).
-                            if not fft_valid and self.fft_warp_retry:
-                                retried = self._fft_warp_retry(
-                                    polar_prev, polar_curr, fft_result)
-                                if retried is not None:
-                                    ok2, info2 = self.validate_fft_with_odom(
-                                        retried, dr_transform, dr_cov, count=False)
-                                    if ok2:
-                                        fft_result, fft_valid, val_info = retried, True, info2
-                                        self.instr['warp_rescued'] += 1
-
-                        if fft_valid:
-                            # FFT valid - use FFT result
-                            frame.fft_transform = n2g(
-                                (fft_result['translation'][0],
-                                 fft_result['translation'][1],
-                                 np.radians(fft_result['rotation'])),
-                                "Pose2"
-                            )
-                            frame.fft_covariance = fft_result.get('covariance', None)
-                            frame.fft_success = True
-                            frame.fft_is_dr_fallback = False
-
-                            # Log: USE FFT [DR_ROT] | FFT(...) DR(...) | Δ(...)
-                            if val_info:
-                                mode_str = "[DR_ROT]" if fft_result.get('rotation_override_used', False) else "[FFT_ROT]"
-                                fft = val_info['fft']
-                                dr = val_info['dr']
-                                self.get_logger().info(
-                                    f"USE FFT {mode_str} | FFT({fft[0]:.2f},{fft[1]:.2f},{fft[2]:.1f}°) "
-                                    f"DR({dr[0]:.2f},{dr[1]:.2f},{dr[2]:.1f}°) | "
-                                    f"Δ({val_info['pos_err']:.2f}m,{val_info['rot_err_deg']:.1f}°)"
-                                )
-                        else:
-                            # Log: USE DR | FFT(...) DR(...) | reason
-                            fft = val_info['fft']
-                            dr = val_info['dr']
-                            reasons = []
-                            if 'pos' in val_info['reasons']:
-                                reasons.append(f"pos {val_info['pos_err']:.2f}m d2 {val_info['pos_d2']:.1f}"
-                                               f">{val_info['pos_threshold']:.1f}")
-                            if 'rot' in val_info['reasons']:
-                                reasons.append(f"rot {val_info['rot_err_deg']:.1f}>{val_info['rot_threshold_deg']:.1f}°")
-                            self.get_logger().warn(
-                                f"USE DR  | FFT({fft[0]:.2f},{fft[1]:.2f},{fft[2]:.1f}°) "
-                                f"DR({dr[0]:.2f},{dr[1]:.2f},{dr[2]:.1f}°) | "
-                                f"{', '.join(reasons)}",
-                                throttle_duration_sec=1.0
-                            )
-                            frame.fft_transform = dr_transform
-                            frame.fft_covariance = None
-                            frame.fft_success = True  # Still mark as success to use DR transform
-                            frame.fft_is_dr_fallback = True  # Flag for DR fallback
-                    else:
-                        self.get_logger().warn("FFT localization failed", throttle_duration_sec=2.0)
-                        frame.fft_success = False
-
-                except Exception as e:
-                    self.get_logger().error(f"FFT localization error: {e}")
-                    frame.fft_success = False
-
-            # Update prev_polar_sonar for next keyframe (FFT only)
-            if self.fft_enable and polar_sonar is not None:
-                self.prev_polar_sonar = polar_sonar.copy()
-
-            # Conditional localization processing
-            if self.mode != 'mapping-only':
-                # Sequential scan matching
-                if not self.fg.keyframes:
-                    self.fg.add_prior_factor(frame)
-                else:
-                    self.add_sequential_scan_matching(frame)
-
-                if self.camera_vo is not None:
-                    key = self.fg.current_key
-                    f, info = self.camera_vo.factor(frame.time.sec + frame.time.nanosec * 1e-9,
-                                                    key - 1 if self.fg.keyframes else None, key)
-                    if f is not None:
-                        self.fg.graph.add(f)
-                    self.get_logger().info(f"[INSTR] camvo key={key} added={f is not None} " +
-                                           ' '.join(f'{k}={v}' for k, v in info.items()))
-
-                # Update factor graph
-                self.fg.update_graph(frame)
-
-                # Loop closure: every keyframe is observed (eligibility), attempts every
-                # loop.try_interval keyframes
-                if self.loop_closure is not None and self.loop_closure.on_keyframe(
-                        self.fg.current_key % self.loop_try_interval == 0, self.altitude_m):
-                    self.fg.update_graph()
-            else:
-                # mapping-only mode: use DR pose directly
-                frame.pose = frame.dr_pose
-                self.fg.keyframes.append(frame)
-                self.get_logger().info(
-                    f"Keyframe added (mapping-only): #{len(self.fg.keyframes)}, "
-                    f"DR pose=({frame.dr_pose.x():.2f}, {frame.dr_pose.y():.2f}, {frame.dr_pose.theta():.3f}), "
-                    f"points={len(points)}, has_image={frame.image is not None}"
+                fft_result = self.fft_localizer.estimate_transform(
+                    polar_prev, polar_curr,
+                    rotation_override=rotation_override
                 )
 
-            # 5. Update 2D/3D maps immediately (synchronous)
-            if (self.enable_2d_mapping or self.enable_3d_mapping) and (len(self.fg.keyframes) - self.last_map_update_kf >= self.map_update_interval):
-                new_keyframes = self.fg.keyframes[self.last_map_update_kf:]
+                if fft_result['success']:
+                    # Validate with odometry if enabled
+                    fft_valid = True
+                    val_info = None
 
-                if new_keyframes:
-                    try:
-                        # Update 2D map if enabled
-                        if self.enable_2d_mapping and self.mapper:
-                            source_frame = 'base_link_frd' if self.rov_id == "" else f"{self.rov_id}/base_link_frd"
+                    if self.fft_validate and self.fg.keyframes:
+                        # Get DR transform between keyframes
+                        dr_transform = self.fg.current_keyframe.dr_pose.between(frame.dr_pose)
+                        dr_cov = self._navigation_increment_cov(frame)
+                        dr_cov = (np.diag(np.square(self.odom_sigmas[:2])) if dr_cov is None
+                                  else dr_cov[:2, :2])
+                        fft_valid, val_info = self.validate_fft_with_odom(
+                            fft_result, dr_transform, dr_cov)
 
-                            self.mapper.update_global_map_from_slam(
-                                new_keyframes,
-                                tf2_buffer=None,
-                                target_frame='world_ned',
-                                source_frame=source_frame
+                        # 게이트가 기각했다. DR 로 버리기 전에 역워프 1 패스를 준다 —
+                        # 1 패스 추정을 되감아 두 영상을 겹친 뒤 남은 회전을 다시 풀고,
+                        # 그 회전으로 원본에서 병진을 재추정한다. 오프라인 188 쌍에서
+                        # 기각쌍의 38% 가 구제됐고 통과쌍은 건드리지 않는다(finding/023).
+                        if not fft_valid and self.fft_warp_retry:
+                            retried = self._fft_warp_retry(
+                                polar_prev, polar_curr, fft_result)
+                            if retried is not None:
+                                ok2, info2 = self.validate_fft_with_odom(
+                                    retried, dr_transform, dr_cov, count=False)
+                                if ok2:
+                                    fft_result, fft_valid, val_info = retried, True, info2
+                                    self.instr['warp_rescued'] += 1
+
+                    if fft_valid:
+                        # FFT valid - use FFT result
+                        frame.fft_transform = n2g(
+                            (fft_result['translation'][0],
+                             fft_result['translation'][1],
+                             np.radians(fft_result['rotation'])),
+                            "Pose2"
+                        )
+                        frame.fft_covariance = fft_result.get('covariance', None)
+                        frame.fft_success = True
+                        frame.fft_is_dr_fallback = False
+
+                        # Log: USE FFT [DR_ROT] | FFT(...) DR(...) | Δ(...)
+                        if val_info:
+                            mode_str = "[DR_ROT]" if fft_result.get('rotation_override_used', False) else "[FFT_ROT]"
+                            fft = val_info['fft']
+                            dr = val_info['dr']
+                            self.get_logger().info(
+                                f"USE FFT {mode_str} | FFT({fft[0]:.2f},{fft[1]:.2f},{fft[2]:.1f}°) "
+                                f"DR({dr[0]:.2f},{dr[1]:.2f},{dr[2]:.1f}°) | "
+                                f"Δ({val_info['pos_err']:.2f}m,{val_info['rot_err_deg']:.1f}°)"
+                            )
+                    else:
+                        # Log: USE DR | FFT(...) DR(...) | reason
+                        fft = val_info['fft']
+                        dr = val_info['dr']
+                        reasons = []
+                        if 'pos' in val_info['reasons']:
+                            reasons.append(f"pos {val_info['pos_err']:.2f}m d2 {val_info['pos_d2']:.1f}"
+                                           f">{val_info['pos_threshold']:.1f}")
+                        if 'rot' in val_info['reasons']:
+                            reasons.append(f"rot {val_info['rot_err_deg']:.1f}>{val_info['rot_threshold_deg']:.1f}°")
+                        self.get_logger().warn(
+                            f"USE DR  | FFT({fft[0]:.2f},{fft[1]:.2f},{fft[2]:.1f}°) "
+                            f"DR({dr[0]:.2f},{dr[1]:.2f},{dr[2]:.1f}°) | "
+                            f"{', '.join(reasons)}",
+                            throttle_duration_sec=1.0
+                        )
+                        frame.fft_transform = dr_transform
+                        frame.fft_covariance = None
+                        frame.fft_success = True  # Still mark as success to use DR transform
+                        frame.fft_is_dr_fallback = True  # Flag for DR fallback
+                else:
+                    self.get_logger().warn("FFT localization failed", throttle_duration_sec=2.0)
+                    frame.fft_success = False
+
+            except Exception as e:
+                self.get_logger().error(f"FFT localization error: {e}")
+                frame.fft_success = False
+
+        # Update prev_polar_sonar for next keyframe (FFT only)
+        if self.fft_enable and polar_sonar is not None:
+            self.prev_polar_sonar = polar_sonar.copy()
+
+        # Conditional localization processing
+        if self.mode != 'mapping-only':
+            # Sequential scan matching
+            if not self.fg.keyframes:
+                self.fg.add_prior_factor(frame)
+            else:
+                self.add_sequential_scan_matching(frame)
+
+            if self.camera_vo is not None:
+                key = self.fg.current_key
+                f, info = self.camera_vo.factor(frame.time.sec + frame.time.nanosec * 1e-9,
+                                                key - 1 if self.fg.keyframes else None, key)
+                if f is not None:
+                    self.fg.graph.add(f)
+                self.get_logger().info(f"[INSTR] camvo key={key} added={f is not None} " +
+                                       ' '.join(f'{k}={v}' for k, v in info.items()))
+
+            # Update factor graph
+            self.fg.update_graph(frame)
+
+            # Loop closure: every keyframe is observed (eligibility), attempts every
+            # loop.try_interval keyframes
+            if self.loop_closure is not None and self.loop_closure.on_keyframe(
+                    self.fg.current_key % self.loop_try_interval == 0, frame.altitude):
+                self.fg.update_graph()
+        else:
+            # mapping-only mode: use DR pose directly
+            frame.pose = frame.dr_pose
+            self.fg.keyframes.append(frame)
+            self.get_logger().info(
+                f"Keyframe added (mapping-only): #{len(self.fg.keyframes)}, "
+                f"DR pose=({frame.dr_pose.x():.2f}, {frame.dr_pose.y():.2f}, {frame.dr_pose.theta():.3f}), "
+                f"points={len(points)}, has_image={frame.image is not None}"
+            )
+
+        # 5. Update 2D/3D maps immediately (synchronous)
+        if (self.enable_2d_mapping or self.enable_3d_mapping) and (len(self.fg.keyframes) - self.last_map_update_kf >= self.map_update_interval):
+            new_keyframes = self.fg.keyframes[self.last_map_update_kf:]
+
+            if new_keyframes:
+                try:
+                    # Update 2D map if enabled
+                    if self.enable_2d_mapping and self.mapper:
+                        source_frame = 'base_link_frd' if self.rov_id == "" else f"{self.rov_id}/base_link_frd"
+
+                        self.mapper.update_global_map_from_slam(
+                            new_keyframes,
+                            tf2_buffer=None,
+                            target_frame='world_ned',
+                            source_frame=source_frame
+                        )
+
+                        map_image = self.mapper.get_map_image()
+                        if map_image is not None and map_image.size > 0:
+                            image_msg = self.bridge.cv2_to_imgmsg(map_image, encoding="mono8")
+                            image_msg.header.stamp = self.get_clock().now().to_msg()
+                            image_msg.header.frame_id = "world_ned"
+                            self.map_2d_pub.publish(image_msg)
+                            self.get_logger().info(
+                                f"Published 2D map: {map_image.shape[1]}x{map_image.shape[0]} pixels, "
+                                f"{len(new_keyframes)} new keyframes"
                             )
 
-                            map_image = self.mapper.get_map_image()
-                            if map_image is not None and map_image.size > 0:
-                                image_msg = self.bridge.cv2_to_imgmsg(map_image, encoding="mono8")
-                                image_msg.header.stamp = self.get_clock().now().to_msg()
-                                image_msg.header.frame_id = "world_ned"
-                                self.map_2d_pub.publish(image_msg)
+                    # Update 3D map if enabled
+                    if self.enable_3d_mapping and self.mapper_3d:
+                        try:
+                            self.mapper_3d.update_map_from_slam(
+                                new_keyframes
+                            )
+
+                            octomap_msg = self.mapper_3d.get_octomap_msg(
+                                frame_id='world_ned',
+                                stamp=self.get_clock().now().to_msg()
+                            )
+
+                            if len(octomap_msg.data) > 0:
+                                self.map_3d_pub.publish(octomap_msg)
                                 self.get_logger().info(
-                                    f"Published 2D map: {map_image.shape[1]}x{map_image.shape[0]} pixels, "
-                                    f"{len(new_keyframes)} new keyframes"
+                                    f"Published 3D octomap: {len(octomap_msg.data)} bytes"
                                 )
 
-                        # Update 3D map if enabled
-                        if self.enable_3d_mapping and self.mapper_3d:
-                            try:
-                                self.mapper_3d.update_map_from_slam(
-                                    new_keyframes
-                                )
+                            if self.semantic_enable and self.label_3d:
+                                self._label_and_publish_cloud_3d()
+                        except Exception as e:
+                            import traceback
+                            self.get_logger().error(f"3D mapping update failed: {e}\n{traceback.format_exc()}")
 
-                                octomap_msg = self.mapper_3d.get_octomap_msg(
-                                    frame_id='world_ned',
-                                    stamp=self.get_clock().now().to_msg()
-                                )
+                    # Update counter AFTER both 2D and 3D mapping
+                    self.last_map_update_kf = len(self.fg.keyframes)
 
-                                if len(octomap_msg.data) > 0:
-                                    self.map_3d_pub.publish(octomap_msg)
-                                    self.get_logger().info(
-                                        f"Published 3D octomap: {len(octomap_msg.data)} bytes"
-                                    )
+                except Exception as e:
+                    import traceback
+                    self.get_logger().error(f"Synchronous mapping failed: {e}\n{traceback.format_exc()}")
 
-                                if self.semantic_enable and self.label_3d:
-                                    self._label_and_publish_cloud_3d()
-                            except Exception as e:
-                                import traceback
-                                self.get_logger().error(f"3D mapping update failed: {e}\n{traceback.format_exc()}")
+        # Track keyframe count
+        self.mapping_stats['keyframes_total'] = len(self.fg.keyframes)
 
-                        # Update counter AFTER both 2D and 3D mapping
-                        self.last_map_update_kf = len(self.fg.keyframes)
-
-                    except Exception as e:
-                        import traceback
-                        self.get_logger().error(f"Synchronous mapping failed: {e}\n{traceback.format_exc()}")
-
-            # Track keyframe count
-            self.mapping_stats['keyframes_total'] = len(self.fg.keyframes)
-
-        # Update current frame and publish
         if self.localization is not None:
             self.localization.current_frame = frame
         self.publish_all()
@@ -1820,7 +1882,7 @@ class SLAMNode(Node):
     def _set_output_reference(self) -> None:
         """The latest keyframe -> the reference the navigation-rate output composes on.
 
-        Called after every processed frame; the reference moves only when a keyframe was
+        Called after every processed keyframe; the reference moves only when a keyframe was
         added or an optimization moved it (core/nav_rate_output.py).
         """
         kf = self.fg.current_keyframe
@@ -2209,12 +2271,29 @@ class SLAMNode(Node):
         self._log_instrumentation()
 
     def _altitude_callback(self, msg: Range) -> None:
-        """고도계 최신값을 보관한다. FFT 는 oculus 를 통해 같은 값을 본다."""
+        """고도계 표본을 시각과 함께 쌓는다(항법 그룹). 프레임은 _altitude_at 으로 자기 stamp 의 값을 읽는다.
+
+        유효하지 않은 값(무한 · 0 이하)은 버린다 — 그 사이 프레임은 앞의 유효 표본을 쓴다(전과 같음).
+        시각이 앞 표본보다 늦지 않은 표본(중복 · 순서 바뀜)도 버린다. 항법 기록과 같은 30 s 만 둔다.
+        """
         if not np.isfinite(msg.range) or msg.range <= 0.0:
             return
-        self.altitude_m = float(msg.range)
-        if self.localization is not None:
-            self.localization.oculus.altitude_m = self.altitude_m
+        stamp_ns = _stamp_to_ns(msg.header.stamp)
+        with self._altitude_lock:
+            h = self._altitude_history
+            if h and stamp_ns <= h[-1][0]:
+                return
+            h.append((stamp_ns, float(msg.range)))
+            while h[0][0] < stamp_ns - self.nav_pairer.horizon_ns:
+                h.popleft()
+
+    def _altitude_at(self, stamp_ns: int):
+        """The newest altimeter value stamped at or before `stamp_ns`, None when there is none."""
+        with self._altitude_lock:
+            for t, value in reversed(self._altitude_history):
+                if t <= stamp_ns:
+                    return value
+        return None
 
     def _navigation_increment_cov(self, keyframe: Keyframe):
         """Covariance (x, y, theta) of the navigation increment previous keyframe -> `keyframe`,
@@ -2325,7 +2404,7 @@ class SLAMNode(Node):
             f"feat_mean={(i['feat_points_sum'] / i['feat_frames']) if i['feat_frames'] else float('nan'):.1f} "
             f"feat_frames={i['feat_frames']} "
             f"proj={getattr(self.feature_extractor, 'projection', '?')} "
-            f"alt={self.altitude_m if self.altitude_m is not None else float('nan'):.2f} "
+            f"alt={self.keyframe_altitude if self.keyframe_altitude is not None else float('nan'):.2f} "
             f"proj_drop={getattr(self.feature_extractor, 'proj_dropped', -1)} "
             f"alt_missing={getattr(self.feature_extractor, 'proj_alt_missing', -1)} "
             f"icp_inert={i['icp_inert']} icp_move_rej={i['icp_move_rejected']}"
@@ -2353,9 +2432,10 @@ def main(args=None):
 
     node = SLAMNode()
     # One thread per callback group: the node's default group (sonar, pairing, keyframe
-    # processing, altitude, ...) and the navigation-rate output, which keeps publishing
-    # while a keyframe is processed (_init_subscribers_and_publishers).
-    executor = MultiThreadedExecutor(num_threads=2)
+    # choice), the navigation group (navigation-rate output, altimeter), which keeps publishing
+    # while a keyframe is processed, and the keyframe group (processing), which never holds up
+    # the choice of the next keyframes (_init_subscribers_and_publishers, tracks/spread.md).
+    executor = MultiThreadedExecutor(num_threads=3)
     executor.add_node(node)
 
     try:
@@ -2363,7 +2443,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        executor.shutdown()          # waits for a callback still running (a keyframe)
+        executor.shutdown()          # waits for callbacks still running (a keyframe; queued ones are dropped)
         node.destroy_node()
         rclpy.shutdown()
 

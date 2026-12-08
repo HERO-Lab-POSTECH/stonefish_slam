@@ -173,8 +173,14 @@ def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
     sub = next(n for n in ast.walk(func) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     keywords = {k.arg: ast.unparse(k.value) for k in sub.value.keywords}
-    assert keywords.get("callback_group") == "MutuallyExclusiveCallbackGroup()"
+    assert keywords.get("callback_group") == "navigation_group"
+    assert "navigation_group = MutuallyExclusiveCallbackGroup()" in ast.unparse(func)
     assert keywords.get("qos_profile") == "odom_qos_profile"
+    # the group's only other member is the altimeter (cheap; test_keyframe_choice.py)
+    members = [n for n in ast.walk(func) if isinstance(n, ast.keyword) and n.arg == "callback_group"
+               and ast.unparse(n.value) == "navigation_group"]
+    assert len(members) == 2 and "self._altitude_callback, qos_sub_profile, callback_group=navigation_group" \
+        in ast.unparse(func)
     readers = [n for n in ast.walk(func) if isinstance(n, ast.Call)
                and (getattr(n.func, "id", None) == "Subscriber" or getattr(n.func, "attr", None) == "create_subscription")
                and "odom_topic" in [ast.unparse(a) for a in n.args]]
@@ -182,11 +188,13 @@ def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
 
 
 def test_main_spins_one_thread_per_callback_group():
+    """The default group (sonar, keyframe choice), navigation (output, altimeter), keyframe processing."""
     tree = _slam_tree()
-    groups = [k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "callback_group"]
-    assert len(groups) == 1, "one group besides the node's default; main() counts on it"
+    groups = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+              and getattr(n.func, "id", None) == "MutuallyExclusiveCallbackGroup"]
+    assert len(groups) == 2, "two groups besides the node's default; main() counts on it"
     calls = [n for n in ast.walk(_func(tree, "main")) if isinstance(n, ast.Call)]
-    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=2)" for c in calls)
+    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=3)" for c in calls)
     assert not any(ast.unparse(c.func) == "rclpy.spin" for c in calls)
     assert any(ast.unparse(c.func) == "executor.shutdown" for c in calls), \
         "shutdown must wait for a keyframe still being processed before the node is destroyed"

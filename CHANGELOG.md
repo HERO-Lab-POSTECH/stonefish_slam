@@ -4,6 +4,38 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **키프레임 선택을 처리 시간에서 뗌 — 같은 입력이면 같은 키프레임 · 같은 루프 (`fix/run-spread`, 12-08 밤,
+  `tracks/spread.md`)**. 통합 판 코드를 같은 편향 bag · 같은 낮은 부하로 두 번씩 돌리니 두 판이 첫 키프레임부터
+  다른 프레임을 골라(키프레임 시각 공통 377 중 39, 382 중 68) 넣은 소나 루프가 18 · 8, 10 · 12 개였다. 같은
+  덤프의 오프라인 재생은 비트 같다 — 루프 모듈의 무작위는 원인이 아니다. 원인 셋:
+  - `filter.skip` 이 **받은 순서 번호** 다섯째 프레임만 특징을 뽑아, 받기 전에 프레임 하나가 사라지면 그 뒤
+    키프레임 후보 전체가 밀렸다. → `filter.skip` 삭제(`slam.yaml` 5 · `real_bag_overrides.yaml` 2, 단독
+    `feature_extraction_node` 선언도). 키프레임 판정(`Localization.is_keyframe(frame, last)`)을 **모든** 짝지은
+    프레임에서 항법 자세로 먼저 하고, 고른 프레임만 특징을 뽑는다(점이 없으면 다음 프레임이 다시 후보). 기준은
+    마지막으로 **고른** 키프레임이고 그래프는 읽지 않는다.
+  - 키프레임 처리(FFT · 순차 정합 · 그래프 · 루프 · 지도 · 발행)가 소나 콜백 안에서 돌아, 그동안 읽기
+    대기열(KEEP_LAST 20 = 1.1 s)이 넘쳐 판마다 270–1040 프레임이 다른 자리에서 사라졌고, 짝짓기 대기열(20 개)도
+    66–74 개를 버렸다. → 처리를 자기 콜백 그룹(`keyframe_group`, 가드 조건 `_process_next_keyframe`)으로 옮겨
+    소나 콜백은 짝짓기 · 판정 · 대기열 넣기만 한다. 실행기 스레드 3. 소나 구독 KEEP_ALL. `SonarNavPairer` 의
+    개수 상한 `max_pending`(과 파라미터 `sync_queue_size`, v2.7 1000)을 항법 기록 지평(30 s, stamp)으로 바꿈 —
+    DR 의 IMU 짝짓기(200)도 같은 규칙.
+  - 고도는 그 순간 마지막에 받은 값을 썼다. → 표본을 stamp 와 함께 쌓고(항법 그룹에서 받음) 프레임마다 그 stamp
+    이하 최신 표본을 쓴다(`_altitude_at`). 키프레임 처리(FFT · 루프 자국 · 계측 줄)는 키프레임이 실어 온 고도만 읽는다.
+  - 함께: 의미 탐지 구독과 `camera_vo` 구독을 키프레임 그룹으로(그래프 · 버퍼를 한 스레드만 만짐, 둘 다 기본 꺼짐).
+    `[INSTR] sync` 는 고른 순간의 값으로 처리 시작에 찍히고 `sel_lag`(고를 때 노드 시계 − stamp) · `kf_wait`(대기열에서
+    기다린 s) · `kf_queue` 를 붙인다(`queue=` 칸은 빠짐). `[INSTR] counters` 의 `feat_frames` 는 이제 특징을 뽑은
+    후보 프레임 수다.
+  - 동작 차이: 키프레임이 5 프레임 격자가 아니라 조건을 처음 만족한 프레임이 된다. `mapping-only` 모드는 판정이
+    없어 이제 모든 프레임을 쓴다(전에는 다섯째마다). 부하가 실시간을 넘으면 프레임을 버리는 대신 키프레임 대기열이
+    길어진다(출력은 항법 속도 그대로, 보정이 늦게 실림). 종료 때 대기열에 남은 키프레임은 처리하지 않는다.
+  - `scripts/fake_detection_publisher.py` 의 설명은 아직 `filter.skip` 을 말한다(고치지 않음).
+  - 시험: 새 `test_keyframe_choice.py`(특징이 앞서 받은 프레임 수와 무관 · 사이 프레임이 빠져도 같은 키프레임 ·
+    소나 경로가 그래프에 닿지 않음 · 처리 그룹 · 가드 조건이 대기열을 순서대로 비움 · 고도 stamp 조회 · 처리 쪽은
+    키프레임 고도만), `test_lignav.py` · `test_dead_reckoning_imu_pairing.py`(개수 → stamp 지평),
+    `test_sync_pairing.py`(소나 KEEP_ALL · 파라미터 없음), `test_nav_rate_output.py`(그룹 둘 · 스레드 셋).
+
 ### Removed
 
 - **옛 루프 탐색(NSSM)과 옛 PCM 큐 삭제 — 새 루프 모듈로 바꿈 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」 ·

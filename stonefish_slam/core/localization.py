@@ -13,7 +13,7 @@ import cv2
 import gtsam
 import numpy as np
 import time as time_pkg
-from typing import Tuple, List, Union as TypingUnion
+from typing import Tuple, List, Optional, Union as TypingUnion
 from scipy.optimize import shgo
 from sklearn.covariance import MinCovDet
 
@@ -108,7 +108,7 @@ class Localization:
             return initial, move, True
         return estimated, move, False
 
-    def is_keyframe(self, frame: Keyframe) -> bool:
+    def is_keyframe(self, frame: Keyframe, last: Optional[Keyframe]) -> bool:
         """Determine if a frame should be a keyframe.
 
         Criteria:
@@ -117,14 +117,19 @@ class Localization:
         - Must exceed minimum duration
         - Must exceed translation OR rotation threshold
 
+        Only the two frames' stamps, dead-reckoning poses and twist are read, never the
+        factor graph: slam.py decides on every frame as it arrives, while the keyframes
+        already chosen may still be waiting to be processed (tracks/spread.md).
+
         Args:
             frame: Candidate keyframe
+            last: the last keyframe chosen, None before the first
 
         Returns:
             True if frame should be added as keyframe
         """
         # First frame is always a keyframe
-        if not self.fg.keyframes:
+        if last is None:
             return True
 
         # Reject if angular velocity too high (motion blur prevention)
@@ -134,7 +139,7 @@ class Localization:
 
         # Check time duration (ROS2: Time has sec and nanosec fields)
         frame_time_ns = frame.time.sec * 1e9 + frame.time.nanosec
-        current_time_ns = self.fg.current_keyframe.time.sec * 1e9 + self.fg.current_keyframe.time.nanosec
+        current_time_ns = last.time.sec * 1e9 + last.time.nanosec
         duration_ns = frame_time_ns - current_time_ns
         keyframe_duration_ns = self.keyframe_duration.nanoseconds
         if duration_ns < keyframe_duration_ns:
@@ -147,7 +152,7 @@ class Localization:
                 return True
 
         # Check translation and rotation
-        dr_odom = self.fg.keyframes[-1].dr_pose.between(frame.dr_pose)
+        dr_odom = last.dr_pose.between(frame.dr_pose)
         translation = np.linalg.norm(dr_odom.translation())
         rotation = abs(dr_odom.theta())
 

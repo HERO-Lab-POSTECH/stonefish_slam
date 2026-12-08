@@ -209,11 +209,12 @@ class SonarNavPairer(object):
     emitted with the pose interpolated at its stamp.  `stats['age_last_s']` is how
     old the pose handed to `emit` is: the distance to the farther of the two
     interpolated samples (the nearer one when a sample is held). Frames are emitted in
-    arrival order, **at most one per `add_nav` / `add_sonar` call**: `emit` runs
-    the SLAM step (about a second), and draining a backlog of waiting frames in one
+    arrival order, **at most one per `add_nav` / `add_sonar` call**: when `emit` ran
+    the SLAM step (about a second), draining a backlog of waiting frames in one
     call kept the executor from reading the 100 Hz navigation meanwhile — its
     queue overflowed and the holes made the next frames fail `max_gap_s` (real
     replay: 482 of ~650 frames dropped). Dropped frames are cheap and do not count.
+    (slam.py's `emit` now only selects keyframes; the order of emission is unchanged.)
 
     When the two samples around a frame are more than `max_gap_s` apart — a
     navigation dropout, interpolating across it would invent a path — the pose of
@@ -222,22 +223,25 @@ class SonarNavPairer(object):
     otherwise (`dropped_gap`). A node that runs slower than real time loses
     navigation messages from its input queue, so this is common there (replays: sim
     1528 of ~2100 frames fell in such holes; v2.7 475 of ~700). Other drops, all counted in `stats`:
-    a stamp older than the oldest buffered sample (`dropped_old`), and more than
-    `max_pending` frames waiting for navigation (`dropped_overflow`, the oldest goes).
+    a stamp older than the oldest buffered sample (`dropped_old`), and a frame that has waited
+    while newer frames span more than the navigation history `buffer_s` (`dropped_overflow`):
+    by then navigation could not be interpolated there any more. Both are decided by the stamps
+    alone. A bound on the NUMBER of waiting frames (the old `max_pending`) was not: how many frames
+    wait depends on when the navigation thread hands its samples over, so which frames it dropped
+    changed from run to run on the same input (tracks/spread.md: 66-74 a live replay).
     """
 
-    def __init__(self, emit: Callable, max_gap_s: float, max_pending: int, buffer_s: float = 30.0):
+    def __init__(self, emit: Callable, max_gap_s: float, buffer_s: float = 30.0):
         """
         Args:
             emit: ``emit(sonar_msg, pose3, nearest_payload)`` — the pose at the
                 sonar stamp and the payload of the nearer navigation sample.
             max_gap_s (float): widest allowed spacing of the two samples around a frame
-            max_pending (int): most frames held while waiting for navigation
-            buffer_s (float): navigation history kept
+            buffer_s (float): navigation history kept; also how long (in stamps) a frame
+                waits for navigation
         """
         self._emit = emit
         self._max_gap_ns = int(max_gap_s * 1e9)
-        self._max_pending = max_pending
         self._poses = PoseBuffer(buffer_s)
         self.horizon_ns = self._poses._buffer_ns
         self._pending = deque()               # (stamp_ns, sonar_msg)
@@ -257,7 +261,7 @@ class SonarNavPairer(object):
     def add_sonar(self, stamp_ns: int, sonar_msg) -> None:
         """One sonar frame; emitted now if navigation already reaches its stamp."""
         self._pending.append((stamp_ns, sonar_msg))
-        while len(self._pending) > self._max_pending:
+        while self._pending[0][0] < stamp_ns - self.horizon_ns:
             self._pending.popleft()
             self.stats['dropped_overflow'] += 1
         self._flush()

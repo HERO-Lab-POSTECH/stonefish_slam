@@ -86,7 +86,7 @@ def make_extractor(load_module):
 
         def make(peaks, projection, altitude, tilt_deg=30.0):
             fe = module.FeatureExtraction.__new__(module.FeatureExtraction)
-            fe.frame_count, fe.skip, fe.threshold, fe.alg = 0, 1, 0, "SOCA"
+            fe.threshold, fe.alg = 0, "SOCA"
             fe.range_min, fe.range_max = 0.5, 40.0
             fe.num_bins, fe.num_beams, fe.horizontal_fov = NUM_BINS, NUM_BEAMS, 130.0
             fe.projection = projection

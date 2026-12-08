@@ -154,15 +154,15 @@ class DeadReckoningNode(Node):
         # heading error against yaw rate fits a 36-50 ms delay on the three 2026-12-08 eval
         # recordings (correlation -0.76 to -0.92).
         #   - a DVL sample older than the oldest buffered IMU sample is dropped (stats dropped_old);
-        #     one newer than the newest waits, at most 200 of them (the old synchronizer's
-        #     queue_size; stats dropped_overflow)
+        #     one newer than the newest waits until newer DVL stamps span the IMU history
+        #     (IMU_BUFFER_S; stats dropped_overflow) — a stamp rule, not a count (tracks/spread.md)
         #   - an IMU gap never drops a DVL sample (max_gap_s = the buffer, which no bracket can
         #     exceed): dropping it would hand its interval to the next step, which rotates all of it
         #     with one attitude; slerp across the gap is the better of the two
         # IMU history is KEEP_ALL: the messages are small and the pairer keeps only its window, so a
         # burst must not throw away samples the interpolation needs (as the SLAM odometry subscription).
         self.imu_pairer = SonarNavPairer(self._dvl_with_attitude, max_gap_s=IMU_BUFFER_S,
-                                         max_pending=200, buffer_s=IMU_BUFFER_S)
+                                         buffer_s=IMU_BUFFER_S)
         imu_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_ALL)
         self.dvl_sub = self.create_subscription(DVL, dvl_topic, self.dvl_callback, qos)
         self.imu_sub = self.create_subscription(Imu, imu_topic, self.imu_callback, imu_qos)

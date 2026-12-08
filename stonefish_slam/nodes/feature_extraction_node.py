@@ -51,7 +51,7 @@ class FeatureExtractionNode(Node):
         self.declare_parameter('filter.resolution', 0.5)
         self.declare_parameter('filter.radius', 1.0)
         self.declare_parameter('filter.min_points', 5)
-        self.declare_parameter('filter.skip', 5)
+        # (filter.skip went on 2026-12-08: this standalone node now extracts every frame)
 
         # Visualization parameters (defaults match config/slam.yaml: visualization.*)
         self.declare_parameter('visualization.coordinates', 'cartesian')
