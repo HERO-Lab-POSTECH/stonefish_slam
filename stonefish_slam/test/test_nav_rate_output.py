@@ -15,6 +15,7 @@ import ast
 import math
 import sys
 import threading
+import time
 import types
 from collections import deque
 from pathlib import Path
@@ -113,25 +114,29 @@ def test_a_reader_racing_the_writer_gets_one_keyframe_whole(mods):
             (gtsam.Pose2(-4.0, 7.0, 2.0), gtsam.Pose2(3.0, -1.0, -1.0), [2.0] * 36)]
     expected = {c[0]: nro.compose_output_pose(p, n, nav3).matrix() for p, n, c in refs}
     out.set_reference(*refs[0])
-    stop = threading.Event()
+    stop, started = threading.Event(), threading.Event()
 
     def writer():
-        i = 0
+        i = 1
         while not stop.is_set():
             out.set_reference(*refs[i % 2])
             i += 1
+            started.set()
 
     old = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     t = threading.Thread(target=writer)
     t.start()
     try:
-        seen = set()
-        for _ in range(5000):
+        assert started.wait(10.0), "the writer thread never ran"
+        seen, reads = set(), 0
+        deadline = time.monotonic() + 10.0          # a guard against a hang, not a pass criterion
+        while (reads < 5000 or len(seen) < 2) and time.monotonic() < deadline:
             pose, cov = out.pose_at(nav3)
             assert len(set(cov)) == 1, "covariance of two keyframes"
             assert np.array_equal(pose.matrix(), expected[cov[0]]), "pose of one keyframe, covariance of another"
             seen.add(cov[0])
+            reads += 1
     finally:
         stop.set()
         t.join()
@@ -282,8 +287,10 @@ def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_or
         odom_type="odometry", _nav_inbox=deque(), _publish_nav_rate_pose=lambda *a: None,
         nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None))
     n = 20000
+    consuming = threading.Event()
 
     def producer():
+        consuming.wait(10.0)
         for i in range(n):
             nav_cb(node, types.SimpleNamespace(header=types.SimpleNamespace(stamp=i), pose=types.SimpleNamespace(pose=i)))
 
@@ -297,6 +304,7 @@ def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_or
         while t.is_alive():
             sonar_cb(node, frame)
             drains += 1
+            consuming.set()
     finally:
         t.join()
         sys.setswitchinterval(old)
