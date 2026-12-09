@@ -2,7 +2,7 @@
 """Camera loop measurements on revisits of a recorded sim bag (evaluation only).
 
 Keyframe-like stereo frames every `every` seconds; pairs (i, j) more than `min_gap`
-seconds apart are measured the way `CameraVOInput.loop_measurement` does (stereo
+seconds apart are measured the way `CameraVOInput._measure` does (stereo
 frame i, the stereo-matched left features of j). The ground truth (PRIVILEGED) only
 chooses which pairs to try and scores them:
   revisit pairs   GT distance < `near` m and |yaw difference| < 45 deg: success

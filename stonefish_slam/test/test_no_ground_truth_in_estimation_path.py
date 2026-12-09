@@ -124,3 +124,16 @@ def test_no_topic_parameter_is_ground_truth_or_gps(stack):
     for key, topic in topics.items():
         assert topic not in GROUND_TRUTH, (key, topic)
         assert 'gps' not in topic.lower(), (key, topic)
+
+
+
+@pytest.mark.parametrize('rel', ['camera_loop_input.py', 'camera_place_recognition.py'])
+def test_camera_loop_source_reads_no_ground_truth(rel):
+    """The camera loop source (review 12-08 #4): no ground-truth or GPS topic, no /tf, anywhere in its
+    code or its declared defaults."""
+    path = ROOT / 'stonefish_slam' / 'core' / rel
+    strings = {n.value for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.Constant)
+               and isinstance(n.value, str)}
+    for s in strings:
+        assert s not in GROUND_TRUTH and s not in ('/tf', 'tf') and 'gps' not in s.lower(), (rel, s)
+        assert not any(t in s for t in GROUND_TRUTH), (rel, s)

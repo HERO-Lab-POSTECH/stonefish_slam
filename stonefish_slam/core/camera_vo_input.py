@@ -154,7 +154,7 @@ class CameraVOInput:
         d('camera_vo.robust_c', 2.3849)
         d('camera_vo.n_features', 2000)
         d('camera_vo.buffer_seconds', 3.0)
-        d('camera_vo.keep_keyframes', 1000)   # stereo features kept for loop measurements (~50 kB each)
+        d('camera_vo.keep_keyframes', 1000)   # stereo features kept (~50 kB each); the factor reads the previous one
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         self.log = node.get_logger()
         topics = list(g('camera_vo.image_topics'))
@@ -303,14 +303,3 @@ class CameraVOInput:
                     cov=tuple(float(cov[i, j]) for i, j in ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))))
         return gtsam.BetweenFactorPose2(X(prev_key), X(key), z, noise), info
 
-    def loop_measurement(self, key_i: int, key_j: int):
-        """Camera relative pose of keyframe j in keyframe i, for a loop candidate (i, j).
-
-        For the loop closure's own chi-square check and PCM — this only measures.
-        Returns:
-            ((gtsam.Pose2 z, 3x3 cov), result dict) or (None, result dict).
-        """
-        ei, ej = self.frames.get(key_i), self.frames.get(key_j)
-        if ei is None or ej is None or self.vo is None:
-            return None, {'ok': False, 'why': 'no_frame'}
-        return self._measure(ei, ej)

@@ -77,6 +77,263 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **카메라를 루프 모듈의 둘째 원천으로 (12-08, 운영자 「카메라도 중요함」)**. 평평한 바닥에서 소나가 점을 다시 보지
+  못해 닫지 못하는 재방문을 카메라가 바닥 무늬로 닫는다(`core/camera_place_recognition.py`, ROS 연결
+  `core/camera_loop_input.py`). 따로 켜는 스위치는 없다 — 루프 모듈이 만들어지고(`loop.enable`, slam 모드) 항법이
+  `odom_type: odometry` 이면 함께 만들어지며, 영상이 오지 않으면 아무것도 하지 않는다(소나만으로 돈다).
+  `loop.camera.image_topic` 이 비었거나 낱말장을 못 읽으면 만들지 않는다(낱말장은 오류 기록).
+  - 키프레임마다: 왼쪽 영상의 ORB 낱말 가방(낱말장 `config/camera_vocabulary.npz` — eval-a-r1 + eval-b-r1 영상으로 학습,
+    `scripts/train_camera_vocabulary.py`) → 카메라 자국을 차량이 떠난 키프레임 가운데 기대 겹침이 0 인 것(귀무 전용)과
+    나머지(후보 전용) 각각에서 점수 상위 `loop.camera.top_k`(5) → 조감도(DVL 고도의 수평 바닥에 항법 자세의 롤 · 피치로
+    펼친 왼쪽 영상) ORB 점의 2-D RANSAC(닮음)과 강체 재맞춤 → 후보의 RANSAC 인라이어 수를 귀무 뽑기(쌍마다 한 번)의 같은
+    수에 견줘 p ≤ α = (1 − `loop.confidence`)/top_k = 0.002 → 소나와 같은 χ² 관문 · 삽입(`add_icp_factor`, robust),
+    PCM 은 카메라 후보 제 창(크기 `loop.pcm_window`)과 소나 창을 함께 본다. 풀이 최소(1/α − 1 = 499)에 닿기 전
+    후보는 소나처럼 PCM 밖에서 기다렸다가 다시 검정한다. PCM 독립 세기에서 카메라 루프와 소나 루프는 자료를 공유하지
+    않고, 두 카메라 루프는 키프레임의 카메라 자국이 겹치면 공유한다.
+  - 공분산 = `loop.camera.covariance_scale` × σ_g² × (JᵀJ/n)⁻¹(강체 재맞춤 인라이어의 배치가 모양, 개수로는 정보가
+    늘지 않음).
+    σ_g(`loop.camera.ground_sigma`, 관문 √χ²₂ × σ_g)와 배율은 정답 없이 eval-a-r1 · a-r2 · b-r1 에서 맞췄다
+    (`scripts/loop_closure_offline.py --camera-calibrate`: 연속 키프레임 · 항법 상대 자세 · 가우스 + 균등 EM, 이어서
+    연속 정합의 항법만 예측 대비 NIS 중앙 = χ²₃ 중앙): σ_g 0.503 m(녹화별 0.450 · 0.488 · 0.680, 잔차 수 × 짝 비율
+    가중), 배율 0.355(검토 고침 뒤, 귀무가 차는 eval-a-r1 의 119 짝 — 아래 검토 반영 참고. 고치기 전 0.353: 녹화별
+    0.30 · 0.41 · 0.82, 188 짝). 관문은 √χ²₂(`loop.confidence`) × σ_g.
+  - 판정(검토 고치기 전 판 e147683, 오프라인, 떼어 둔 잔디깎기 r1 · r2, 규격 편향 deviation 실현 0, 소나만 대 소나 + 카메라, 통합 판 db85d37 위):
+    매끈 평균 위치 오차 r1 0.216 → 0.117 m · r2 0.242 → 0.239 m, 끝 오차 0.580 → 0.292 · 0.553 → 0.430 m(편향 DR
+    0.235 / 0.727 · 0.315 / 0.768 m), 인과 평균 −0.008 · +0.002 m. 넣은 루프 11 → 40(카메라 26) · 11 → 29(카메라 17).
+    명백히 틀린 루프(정답 대비 > 1 m) 0, 라벨 모호 1(r1 키 9 → 1, 0.996 m · 8.4°, GT 시각 ±0.1 s 에서 0.53 m · 0.06°).
+    1 m 또는 5° 로 미리 정한 더 엄격한 규칙은 이 하나 때문에 통과하지 못했고, lead 가 소나 모듈과 같은 채택 기준
+    (명백 틀림 0, 모호는 따로)으로 채택했다. 카메라 루프 오차 중앙 0.40 m(소나 0.09 m). 소나만 판은 통합 판과 `[LOOP]`
+    줄이 같다(krit tracks/camera-loop.md §3.2).
+  - 바뀐 것: 루프 모듈의 옛 `camera(i, j)` · `camera_band(k)` 호출 고리(노드에 연결된 적 없음, 스테레오
+    `loop_measurement` 용 — 실제 재방문에서 1–3.5 m 틀린 자세를 내 쓰지 않기로 한 것)를 이 원천 객체(`camera=`)로
+    바꿈. 오프라인 도구의 `--camera-table` · `--camera-footprint` · `--camera-log-pairs` → `--camera` · `--camera-*` ·
+    `--camera-calibrate`. 새 도구 `scripts/camera_keyframes_offline.py`(덤프 키프레임마다 카메라 입력) ·
+    `scripts/camera_bag.py`. 계수 `cam_null_warmup` · `cam_no_structure` · `cam_input_*`(`[INSTR] loop`), 키프레임마다
+    `[LOOPCAM] key=… stage=time` 한 줄.
+  - 영상의 자세 · 시각: 영상 시각의 롤 · 피치와 D(키프레임 → 영상 시각)는 노드의 항법 짝짓기 기록
+    (`SonarNavPairer.pose_at`, 새)에서 읽는다 — 키프레임이 짝지어진 바로 그 추측항법 표본. 입력이 따로 추측항법을
+    구독하면 키프레임 처리와 같은 기본 콜백 그룹이라 밀려서 라이브 재생 첫 시도에서 키프레임 110 개 중 95 개가 자세를
+    못 찾았다(이 판에서 166 중 0).
+  - 라이브 재생(잔디깎기 r1 · r2 편향 bag, 스테레오 재생, 한 판씩): 정답 대비 평균 위치 오차(앞 30 s 창 SE(2) 맞춤)
+    0.209 · 0.177 m(같은 런의 추측항법 0.280 · 0.240 m), 끝 0.331 · 0.422 m(0.695 · 0.654 m). 넣은 루프 소나 11 · 18,
+    카메라 2 · 1, 정답 대비 틀린 루프 0. 한 판씩이라 효과로 읽지 않는다.
+  - 알려진 한계: 키프레임 콜백 안에서 동기로 돈다 — 키프레임당 카메라(항목 + 시도) 라이브 중앙 0.37 s, p90
+    0.84–1.0 s, 귀무 준비 중(첫 약 50 키프레임) 중앙 0.7–0.8 s(오프라인 1 코어에서는 중앙 0.6 s, 최대 3 s). 라이브
+    재생에서 키프레임이 162 · 160 개로, 같은 bag 의 소나만 라이브(274 · 286)의 0.6 배였다(키프레임 간격 중앙 4.3 s 대
+    2.2 s, 앞단 처리 1.8 s 대 1.2 s, 시작 시 서버 부하 45 대 13 — 카메라 몫과 부하 몫을 가르지 않음). 작업 스레드로
+    옮기는 것은 다음 일.
+    σ_g 가 장면마다 다르다(A/B 0.45–0.68 m, 잔디깎기 0.34–0.40 m). 같은 방향 재방문만 닫는다(교차 · 반대 방향은 조감도
+    정합이 못 맞춘다). 영상 시각 어긋남(`camera_vo.time_offset`)은 쓰지 않는다(약 1–2 cm). 키프레임 항목을 모두
+    기억한다(키프레임당 약 85 kB).
+  - 시험: `test_camera_place_recognition.py` 8(그린 바닥 영상으로 조감도 정합 · D 옮김 · 검색, 귀무 산술 · 뽑기, 공분산
+    몬테카를로, EM · 배율 맞춤, 낱말장), `test_loop_closure.py` 의 카메라 시험 둘을 새 원천으로 바꿈,
+    `test_loop_enable_wiring.py` 하나(만들어지는 자리 · 키프레임 공급 순서 · 파라미터 · 낱말장 파일), 영상 고르기 ·
+    `pose_at` 둘. 전체 497 통과 · 4 건너뜀(light, 통합 판 3844472 위).
+  - **독립 검토(e147683) 반영 (12-08, `fix/camera-loop-review`)** — 항목마다 고치기 전 실패 · 고친 뒤 통과하는 시험.
+    1. **PCM 창 굶김**: 카메라 후보가 소나 후보와 한 큐(소나 크기)를 나눠 써, 귀무를 기다리는 카메라 후보(키프레임당
+       최대 top_k)가 소나 후보를 창 밖으로 밀어냈다. 이제 카메라 후보는 `cam_queue`(크기 `loop.pcm_window`)에 따로
+       들고, PCM 은 두 창을 함께 본다. 최소 독립 수는 PCM 이 볼 수 있는 후보 수(카메라가 있으면 창 둘)로 유도한다 —
+       기본(창 20, 신뢰 0.99)에서 20 · 40 모두 k = 3 그대로. 시험 `test_waiting_camera_candidates_cannot_push_sonar_ones_out_of_pcm`.
+    2. **이웃 키프레임의 카메라 루프를 독립으로 셈**: 두 카메라 루프는 한쪽 키프레임의 카메라 자국 표본이 다른 쪽 자국
+       부채꼴에 (지금 추정에서) 들면 자료를 공유한다. 자국을 모르면 공유로 본다. 시험
+       `test_camera_loops_from_neighbouring_keyframes_are_one_measurement`(연속 셋 → 1, 35 m 떨어진 둘 → 2).
+    3. **빈 영상 토픽 · 못 읽는 낱말장**: `CameraLoopInput.create` 가 `loop.camera.image_topic: ''` 이면 None(소나만),
+       낱말장이 없거나 깨졌으면 오류를 기록하고 None(전에는 노드가 예외로 멈춤). `Vocabulary` 는 모양을 검사한다.
+       시험 `test_empty_topic_or_unreadable_vocabulary_leave_the_sonar_alone`.
+    4. **정답 정적 검사 · 고아**: `test_no_ground_truth_in_estimation_path.py` 를 카메라 두 모듈로 넓힘(고치기 전에도
+       통과 — 걸리는 것은 없었다). `CameraVOInput.loop_measurement` 삭제(호출자 없음).
+       `tools/camera_vo_offline/loop_pairs_offline.py` 는 호출자가 있어 남김(`tau_from_gyro.py` · `footprint_offline.py`
+       가 읽고 그 출력을 `resolve_with_camera` · `icp_seed_offline` 이 씀) — 독스트링만 `_measure` 로 고침.
+    5. **상수 유도**: α = (1 − `loop.confidence`)/top_k(`loop.camera.alpha` 와 오프라인 `--camera-alpha` 삭제),
+       인라이어 관문 √χ²₂(`loop.confidence`) × σ_g, 자세와 공분산의 점은 닮음 RANSAC 인라이어가 아니라 강체 재맞춤의
+       관문 안 점(검토 지시 그대로). 유의 검정 통계량은 RANSAC 인라이어 수 그대로. 시험
+       `test_levels_derive_from_the_loop_confidence` · `test_covariance_points_are_the_rigid_fits_the_count_the_ransacs`.
+    6. **오래된 영상**: 키프레임에 고른 영상이 영상 주기(버퍼 시각 간격 중앙)보다 멀면 쓰지 않는다(`cam_input_stale`).
+       버퍼는 키프레임 때도 자른다. 카메라 자국 부채꼴은 영상 시각이 아니라 키프레임 틀(D 로 옮김). `[LOOPCAM] … stage=time`
+       줄에 `dt_img`. 시험 `test_stale_or_pruned_images_are_not_used` · `test_footprint_sector_is_in_the_keyframe_frame`.
+    7. **귀무 교환 가능성**: 귀무는 기대 겹침 0 인 키프레임에서, 후보는 나머지에서 — 겹치지 않는 두 집합이 같은
+       검색(낱말 점수 상위 top_k)을 거친다(전에는 귀무를 검색 없이 뽑음). 시험
+       `test_camera_null_and_candidates_are_disjoint_and_retrieved_alike`. **남는 한계**: 풀은 여러 질의 키프레임의
+       뽑기를 섞는다(질의마다 장면이 다름) — 한 질의에 대해 엄밀히 교환 가능하지 않아 수준은 명목값이다.
+    - **이 고침의 대가**: 귀무가 키프레임당 top_k(5) 개씩만 찬다(전에는 모자라는 동안 모든 쌍을 뽑았다). 최소 499 에
+      약 100 키프레임 뒤에 닿는다. 눈금 녹화 셋 중 eval-a-r1(131 키프레임, 귀무 626)만 차고 a-r2(87, 408) · b-r1(57)은
+      못 찬다. 그래서 공분산 배율은 a-r1 하나로 다시 맞췄다.
+    - **결과(오프라인, 떼어 둔 잔디깎기 r1 · r2, deviation 실현 0, 같은 덤프 · 같은 채점)**: 소나만(A) 판은 두 녹화 모두
+      통합 판과 `[LOOP]` 줄이 같다. 소나 + 카메라(B), 고치기 전 → 이 판: 매끈 평균 r1 0.117 → 0.148 m · r2 0.239 → 0.217 m,
+      끝 0.292 → 0.358 · 0.430 → 0.414 m(소나만 0.216 · 0.242 / 0.580 · 0.553 m, 편향 DR 0.235 · 0.315 / 0.727 · 0.768 m),
+      넣은 카메라 루프 26 → 28 · 17 → 23, 카메라 루프 오차 중앙 r1 0.26 m · r2 0.55 m. **정답 대비 1 m 넘게 틀린 루프
+      0 → 2 · 0 → 0**(라벨 모호 1 → 0 · 0 → 0): r1 의 224 → 110 · 111(1.04 m · 6.9°, 1.24 m · 5.7°), 실제 재방문에서
+      한 원천 키프레임의 이웃 표적 둘. 고치기 전 판은 224 → 110 을 닮음 RANSAC 인라이어로 낸 자세로 넣어 1 m 안이었다.
+    - **이 판은 오늘 병합하지 않는다**(lead 결정 12-08): 소나 모듈과 같은 채택 기준(명백 틀림 0)에서 r1 의 2 개는 실패다.
+      고치기 전의 0 은 검토가 찾은 결함 둘에 기대 있었다(lead 판단). 하나씩 되돌린 실험(아래)에서 어느 하나만 되돌린
+      판도 0 이 아니다.
+    - **통계량까지 강체 인라이어 수로 바꾼 첫 판(62f8557)은 지시보다 넓었다**: 임계 인라이어 수가 180 → 87 로 내려가 명백
+      틀림 5 · 4(모호 1 · 2), 카메라 루프 50 · 39. 고침 하나씩 되돌린 실험(관문 · 강체 세기 · 귀무 뽑기 · α · 창)에서
+      강체 세기만 그 증가를 되돌렸다(1 · 0). lead 가 결과 전에 쓰인 지시 그대로인 이 판(통계량 = RANSAC 인라이어 수)을
+      골랐다. 실험 기록 krit tracks/camera-loop.md §8.1.
+    - **잔디깎기 r1 · r2 는 떼어 둔 판정 녹화인데 이 실험에서 그 정답을 보았다** — 이 녹화로는 더 맞추지 않는다. 다음 진단
+      · 설계는 eval-a · eval-b 로만(krit tracks/camera-loop.md §9).
+    - 기존 카메라 끝-끝 시험 둘(`test_end_to_end_camera_closes_loops_the_sonar_cannot` ·
+      `test_camera_candidates_wait_for_the_camera_null`)은 고친 뒤 카메라 루프 0 으로 실패했다: 가짜 카메라의 자국(12 m)이
+      카메라 창이 덮는 이동(10 m)보다 길어 2 의 고침으로 창 안 루프가 모두 한 측정이 되었고, 가짜의 수준(0.05)이 귀무
+      최소와 따로 놀았다. 가짜의 자국을 1.5 m(키프레임 간격 2 m 보다 짧게)로, 수준을 모듈과 같은 1/(null_min + 1) 로
+      바꿨다. 귀무 설계는 바꾸지 않았다. 전체 pytest 508 통과 · 4 건너뜀(light).
+  - **틀린 카메라 루프의 원인은 부분 겹침이 아니라 바닥 높이 — 축척을 귀찮은 변수로, 정밀도 요구, 넘겨받은 귀무
+    (12-08 밤, `feat/camera-loop-cov`)**. 진단 · 설계 · 눈금 모두 눈금 녹화(eval-a-r1 · a-r2 · b-r1)만 썼다 — 잔디깎기
+    r1 · r2 는 쓰지 않음. 근거 krit tracks/camera-loop.md §10.
+    - 진단(정답은 오프라인 라벨로만, 정답상 자국이 겹치는 2,778 쌍 + 귀무 1,292): 이 판 전(45ff41a)의 공분산은 배율을
+      맞춘 연속 쌍에서도 NIS3 > χ²₃(0.99) 비율이 0.24(정직하면 0.01), 재방문 0.49. 각도는 σ 로 약 7 배 크게, 위치는
+      꼬리에서 작게 잡혔다. NIS 와의 순위 상관: 닮음 RANSAC 축척 |s − 1| 0.78, 인라이어의 정답 축척 0.85, 두 영상 고도 차
+      0.69 — 인라이어 퍼짐 0.04(부분 겹침 아님), 영상 시각 0.02. 조감도는 보는 곳(2–14 m 앞)의 바닥을 DVL 고도(바로
+      아래)의 수평면으로 편다. 구조물 · 경사에서 영상마다 점이 카메라 수직 아래점을 중심으로 다른 축척을 갖고, 강체
+      맞춤은 그 차이를 이동(축척 차 × 조각까지 약 7 m)으로 받는다.
+    - 정합: 닮음 RANSAC(유의 통계량 = 그 인라이어 수, 그대로) → 카메라 수직 아래점 c 중심 닮음 최소제곱(Umeyama)을 그
+      인라이어와 다시 자기 관문 인라이어로 → 자세는 강체 부분, 상대 축척 s 를 두 영상에 반씩(log k_j = log s / 2, 독립 ·
+      같은 분포일 때 사후 평균): t = τ/√s − Rc + c. 공분산 = `loop.camera.covariance_scale` × σ_g² × (4 자유도 맞춤의
+      (JᵀJ/n)⁻¹ 을 자세로 옮기고 축척은 주변화) + `loop.camera.scale_sigma`²/2 × ffᵀ(나눔의 불확실성, f = −τ/√s — 두
+      카메라 사이 거리와 함께 큼), 키프레임으로 Ad(D_i).
+    - 정밀도 요구: 카메라 후보는 χ² 관문 뒤 P(‖e_xy‖ > `loop.camera.tolerance`) ≤ 1 − `loop.confidence` 여야 넣는다
+      (경계 exp(−τ²/(2 λ_max)), 등방이면 정확). τ = 1 m 는 프로젝트의 맞는 루프 허용치(PLAN §2.1 위치 인식률의 τ,
+      `eval_loops.py`). 정직하게 넓힌 공분산은 관문을 넓힐 뿐이어서(눈금 녹화 재방문에서 관문 통과 82 중 10 이 > 1 m)
+      필요하다. 계수 `cam_imprecise`, `[LOOPCAM] … stage=imprecise`. 소나 후보에는 걸지 않는다(σ 약 0.12 m, 소나
+      경로 그대로).
+    - 귀무 준비: `config/camera_null_prior.npz`(눈금 세 실행의 모듈 귀무 뽑기 1,292 = 626 · 408 · 258)로, 실행 자기 풀이
+      최소 499 에 닿기 전까지 검정한다(`loop.camera.null_prior`, '' = 그 파일, 못 읽으면 오류 기록 · 예전처럼 기다림).
+      한 녹화의 뽑기를 다른 둘의 풀로 검정하면 1,292 중 2 개가 유의(0.0015, α 0.002). 남는 한계: 처음 보는 장면과의 교환
+      가능성.
+    - 눈금(정답 없음, 세 걸음): `--camera-calibrate` JSON 에 실행 귀무 뽑기 · 만난 카메라 후보(축척 · 항법 대비 혁신) ·
+      연속 정합의 공분산 두 부분을 따로 쓰고, 새 `scripts/camera_calibration_pool.py` 가 묶는다 — 묶은 귀무의 임계 184,
+      (1) 나눔 항의 꼴 σ_κ = 1.4826 MAD(log s)/√2(임계 이상 후보) 0.078, (2) 맞춤 항 배율(연속 쌍 NIS 중앙 = χ²₃ 중앙,
+      나눔 항은 예측 공분산 쪽) 0.0135, (3) 둘에 함께 곱하는 크기 m 을 이 공분산이 쓰이는 모집단 — 카메라 루프 후보
+      115 개 — 의 항법 대비 혁신으로(NIS 중앙 = χ²₃ 중앙) 2.72 → `scale_sigma` √m × 0.078 = 0.129, `covariance_scale`
+      m × 0.0135 = 0.0369(eval-a-r1 만: m 3.84 → 0.155 · 0.0406). σ_g 0.503 · α · 관문 · top_k 는 그대로.
+    - 얼리기 전 관문(krit tracks/camera-loop.md §10.5 에 구현 전 적음): 걸음 (1) · (2) 만의 첫 눈금(0.078 · 0.0135)으로
+      눈금 덤프 셋을 끝-끝(오프라인 소나 + 카메라, 무편향 · deviation 0)으로 돌리자 eval-a-r2 카메라 루프 64 → 16 이
+      1.05 m(정답 시각 ±0.1 s 로도 1.02 m) — 적은 대로 판정 녹화는 보지 않고 멈췄다. 두 영상이 같은 조각을 보고 둘 다
+      같은 쪽으로 약 16–18 % 어긋난 축척(상대 축척 0.975; 부호는 12-09 검토에서 정의가 거꾸로였음이 드러나 다시 재지
+      않음 — krit tracks/camera-loop.md §10.7)이라 그 공통 축척이 옆 패스 거리 약 6 m 에 곱해진 오차였고, 연속 쌍에서 맞춘 크기는
+      재방문 후보에 작았다(재방문 NIS3 중앙 5.86). 고침은 걸음 (3) 하나. 다시 돌린 관문: eval-a-r1 · a-r2 · b-r1 카메라
+      루프 7 · 3 · 6(deviation 0 도 같음), 1 m 넘게 틀린 루프 0(소나 포함), 카메라 최대 0.62 m · 2.1°.
+    - 판정(얼린 bb9caa8, 새 떼어 둔 녹화 잔디깎기 r3 · r4 한 번, krit tracks/camera-loop.md §10.9–10.11): 오프라인
+      (deviation 0) B 소나 + 카메라 — 넣은 루프 18 · 23(카메라 4 · 7), 1 m 넘게 명백히 틀림 0 · 0, 카메라 최대
+      0.26 · 0.20 m. 궤적 오차(라이브와 같은 창 맞춤, 정정 12-09 — 처음 적은 첫 자세 맞춤 값은 시작 직후 제자리 회전
+      중에 키프레임 궤적의 방위를 보간해 맞춘 채점 산물이었다): 매끈 평균 · 끝 A 0.103 · 0.333 → B 0.092 · 0.273(r3),
+      A 0.101 · 0.316 → B 0.080 · 0.235 m(r4), DR 0.226 · 0.253 m(라이브 DR 과 같은 수준). 카메라 귀무 기다림 0, 첫
+      카메라 검정 키프레임 7. 라이브(rate 1.0, 편향 bag, 녹화마다 두 판): 명백 틀림 0, **그러나 카메라 루프 0** — 영상이
+      붙은 키프레임이 9–15 %뿐(버퍼에 영상 2 장 미만 · 오래된 영상, 시작 부하 37–49). 라이브 카메라 입력이 다음 일.
+  - **라이브 카메라 영상 입력 — 영상 · CameraInfo 구독을 제 콜백 그룹 · 제 스레드로 (12-09, `feat/camera-loop-cov`,
+    lead 지시)**. 기본 그룹에서 소나 · 키프레임 콜백 뒤에 있던 영상 구독이 라이브 r3 · r4 에서 키프레임 266–311 중
+    27–48 에만 영상을 붙였다. `core/camera_loop_input.py`: 두 구독이 한 `MutuallyExclusiveCallbackGroup`, 영상 버퍼는
+    잠금 아래(영상 스레드가 넣고 키프레임 스레드가 복사본으로 고름), 받은 영상 수 `count['received']`(`[INSTR] loop …
+    cam_input_received=`, 도착률). `core/slam.py` `main()`: 실행기 스레드 `2 if node.camera_loop is None else 3` —
+    그룹마다 스레드 하나(카메라 입력이 없으면 전과 같음). 공분산 설계는 bb9caa8 그대로.
+    - 시험: `test_camera_loop_input_threads.py`(새, 진짜 rclpy 실행기 — 기본 그룹이 막힌 동안 영상 20 장 중 10 장
+      이상이 버퍼에; 고치기 전 0 장으로 실패), `test_main_spins_one_thread_per_callback_group`(카메라 그룹 하나 ·
+      스레드 3; 고치기 전 실패), 카메라 시험의 가짜 노드가 `callback_group` 을 받음. 전체 pytest 514 통과 · 4 건너뜀.
+    - 라이브 판정(630f7eb, r3 · r4 각 두 판, krit tracks/camera-loop.md §11.2 에 먼저 적은 조건): 명백 틀림 0(네 판,
+      라이브 카메라 루프 8 · 6 · 0 · 1, 최대 0.37 m), 녹화마다 카메라 루프 ≥ 1 — 통과. **모든 판 영상 붙음 ≥ 80 % 는
+      실패**: 89 · 86 %(시작 부하 14 · 18) 대 72 · 44 %(부하 40 대). 영상 2 장 미만은 네 판 모두 0 으로 없어졌고, 큰
+      부하에서 남은 몫은 항법 자세 없음 · 오래된 영상(버퍼가 마지막 영상 기준 3 s 라 키프레임 처리가 3 s 넘게 늦으면
+      그 영상이 잘린다고 봄, 재지 않음)과 도착률 저하(3.8–6.6 Hz, bag 10 Hz). 추가 한 쌍(낮은 부하를 노렸으나 잠금이
+      풀린 때 부하 16–17): 영상 붙음 88 · 88 %, 카메라 루프 6 · 5, 명백 틀림 0 — 판정은 그대로 실패(여섯 판 합 79 %).
+  - **카메라 영상 버퍼를 처리한 키프레임 기준으로 — 큰 부하에서 키프레임이 제 영상을 잃던 것 (12-09, `feat/camera-loop-cov`,
+    lead 승인)**. 영상이 제 스레드로 제때 들어오자 「마지막 영상 기준 3 s」 버퍼가 늦게 처리되는 키프레임의 영상을 잘라
+    냈다(부하 40 대 두 판에서 `no_pose` · `stale`, 영상 붙음 72 · 44 %). `core/camera_loop_input.py`: 영상은 마지막으로
+    처리한 키프레임 시각까지 거슬러 남기고, 상한은 항법 짝 기록(`SonarNavPairer` 의 30 s — 더 오래된 영상은 자세가
+    없음; 최대 30 s × 10 Hz × 921,600 B = 276 MB, ponytail 주석). 「항법 자세 없음」 도 같은 영상 버퍼 기제라 항법 버퍼는
+    그대로. 계측: `count['lost']`(미들웨어 `message_lost` 누계), 키프레임마다 `[CAMIN] key ahead_s buffered received lost
+    span_s`(키프레임 처리 지연 · 도착 셈). 공분산 설계는 bb9caa8 그대로, `slam.py` 는 이번에 안 바꿈.
+    - 시험(`test_camera_place_recognition.py`): `test_a_keyframe_processed_late_still_gets_its_image`(재현 — 영상이
+      키프레임보다 4.5 s 앞선 채 처리; 고치기 전 `no_pose` 로 실패), `test_the_image_buffer_reaches_back_no_further_than_the_navigation_history`,
+      `test_images_the_middleware_reports_lost_are_counted`(둘 다 고치기 전 실패), 가짜 노드가 `event_callbacks` 를 받음.
+      전체 pytest 517 통과 · 4 건너뜀.
+    - 라이브 판정(a5c25d0, r3 · r4 각 세 판, krit tracks/camera-loop.md §12.2 에 먼저 적은 조건): 명백 틀림 0, 녹화마다
+      카메라 루프 ≥ 1 — 통과. **모든 판 영상 붙음 ≥ 80 % 는 실패**: 87 · 59 · 62 · 67 · 66 · 60 %(높은 부하 다섯 판, 재생 중
+      부하 중앙 36–44). 「항법 자세 없음」 은 판마다 0–3(전 31 · 74)으로 풀렸고, 남은 몫은 전송 손실 — 빠진 영상 ≈
+      `message_lost` 누계(판마다 열 장 안), 도착 2.7–3.6 Hz 에서 「한 영상 주기」 오래됨 규칙에 걸림. 다음 설계는 lead 결정.
+  - **오래됨 규칙을 D 의 추측항법 오차로 (12-09, `feat/camera-loop-cov`, lead 승인)**. 「한 영상 주기보다 먼 영상은 버림」
+    (검토 6)은 손 문턱이었고 높은 부하에서 키프레임의 1/3 을 버렸다. 영상 시각 ↔ 키프레임 시각의 움직임을 옮기는 D 의
+    오차를 그래프의 항법 증분 모형 그대로(`random_walk_covariance(odom_noise_density, |Δt|)`, 새 상수 없음) 엔트리마다
+    두고, 측정 공분산에 Q_D = Ad(z_k⁻¹ D_j) Σ_Dj Ad(·)ᵀ + Ad(D_i) Σ_Di Ad(D_i)ᵀ 를 더한다(`d_covariance`; z_k = D_j z D_i⁻¹ 의
+    오른쪽 섭동). 노드는 고른 영상의 Δt 로, 오프라인은 카메라 입력 피클의 `t_img − t` 와 패키지 slam.yaml 의
+    `odom_noise_density` 로. `image_period` · `count['stale']` 삭제; 상한은 영상 버퍼 30 s 하나. 알려진 한계(ponytail):
+    항법이 함께 내는 공분산(DVL 끊김에 커짐)은 카메라 입력에 닿지 않아 밀도 모형만 씀. 공분산 설계(bb9caa8)는 그대로.
+    근거 krit tracks/camera-loop.md §13.
+    - 시험: `test_a_far_image_is_used_with_its_dead_reckoning_covariance_and_old_images_are_pruned`(옛 오래됨 시험을 바꿈),
+      `test_the_d_term_is_the_two_increments_carried_to_the_keyframe_measurement`(유한차분과 맞음 · |Δt| 와 함께 커짐),
+      `test_the_measured_covariance_holds_when_the_images_are_far_from_their_keyframes`(영상이 키프레임에서 1 s 까지,
+      D 잡음을 제 모형에서 뽑은 몬테카를로 — 백색화 고윳값 [0.8, 1.25]); 셋 모두 f40d401 에서 실패. 전체 pytest 525 통과 ·
+      4 건너뜀.
+    - 라이브 전 관문(§13.2, 눈금 녹화만) **통과 못 함 → 라이브 안 함**. (g1) 영상 70 % 손실 여섯 판 명백 틀림 0, 넣은 카메라
+      루프 16 중 15 가 |Δt| > 0.1 s 영상(옛 규칙이면 버림), 최대 0.59 m. (g2) |Δt| 큰 후보 NIS3 중앙 2.36(n 74) 대 작은 것
+      1.72(n 22), 한쪽 Mann–Whitney p 0.26 — 통과. (g3) 손실 없는 evAel 에서 소나 루프 하나(126–5)가 PCM 에서 빠짐(카메라
+      결정은 같음) — 실패. D 공분산만 0 으로 한 대조는 얼린 판과 같아 까닭은 D 항(손실 없는 입력도 |Δt| 0.03 s 안팎).
+      (g3) 「결정이 같다」 는 이 설계가 지킬 수 없는 조건이었다(lead 지시의 조건, lead 가 책임을 적음).
+    - **관문 실패 뒤 lead 예외로 라이브**(lead 12-09 05:4x): 판정은 「(g3) 실패」 그대로. 근거 — 설계 그대로, 차이는 같은
+      크기 clique 에서 다르게 고른 소나 루프 하나(카메라 결정 같음), 정답 채점에 해 없음(명백 틀림 0 · 넣은 루프 −1 · 카메라
+      7 개 최대 0.42 m 같음). 라이브 판정 조건은 krit tracks/camera-loop.md §13.3 그대로, 돌린 뒤 바꾸지 않음.
+    - 라이브(ad167b0 빌드 = ad406bc 코드, 편향 bag r3 · r4 각 둘, 12-09 07:14–08:03): **§13.3 조건 셋 모두 통과** — 명백
+      틀림 0(네 판), 녹화마다 카메라 루프(r3 5 · 6, r4 4 · 9), 영상 붙음 99.6–100 %(§12.4 의 59–87 % 에서). 카메라 루프 24 개
+      최대 0.39 m / 1.8°, 그중 15 개가 |Δt| > 0.1 s 영상(최대 1.02 s). 붙은 영상 |Δt| 중앙 0.09–0.15 s · 최대 2.2–2.6 s.
+      네 판 모두 높은 부하(재생 중 중앙 38–46), 전송 손실 판마다 4,335–4,929 장(도착 2.9–3.8 Hz) — 시험 환경 한계.
+  - **둘째 독립 검토(12-09, 고정 11fc998, 막는 결함 없음) 반영.**
+    - 시각이 뒤로 가면 영상 버퍼 상한이 무너짐: 노드를 띄운 채 같은 bag 을 다시 재생하면 첫 재생의 영상이 버퍼 앞에 남아 30 s
+      prune 도 키프레임 prune 도 닿지 않았다(검토자 탐침 7,070 장 · 6.5 GB). 가장 새 영상보다 이른 영상이 오면 버퍼 ·
+      마지막 처리 키프레임 · 첫 시각을 비우고 다시 시작한다(`_on_image`); `_t_done` 은 잠금 안에서 적는다. 탐침 70 장.
+      시험 `test_a_bag_played_again_restarts_the_image_buffer`(고치기 전 실패).
+    - D 시험 둘이 ROS 없으면 실패: `scan_match_covariance` 를 패키지 경로로 부르던 것을 conftest `load_module` 로.
+    - 오프라인 D 밀도가 프로필 덮어쓰기를 따르지 않음: `loop_closure_offline --odom-noise-density x,y,yaw`(빈 값 = 패키지
+      slam.yaml; v2.7 프로필 `v2_7_scenario_overrides.yaml` 은 [0.07342, 0.08034, 0.000247]).
+    - 귀무 사전 풀 조건에 카메라 장착이 없음: `CameraPlaceRecognition(mount=xyz + rpy)` 가 `null_conditions` 에 들어간다
+      (노드 `create` 는 loop.camera.camera_xyz · camera_rpy, 오프라인은 --camera-xyz · --camera-rpy). 배포
+      `config/camera_null_prior.npz` 는 같은 뽑기 1,292 에 장착 [0.30, −0.06, 0.0, 1.0472, 0.0, 1.571](눈금 실행이 쓴
+      오프라인 기본값 = slam.yaml)만 조건에 더해 다시 씀.
+    - 문서만(동작 그대로): D 모형이 기본 설정의 그래프 모형과 다름 — ponytail 주석(`camera_loop_input._keyframe`): 보고된
+      항법 공분산 차를 쓰지 않음, `odom_heading_sigma` > 0 이면 그래프의 상대 방위 σ 는 √2 σ_h = 6.17e-3 rad 로 |Δt| 와
+      무관한데 랜덤워크는 6.17e-3 √|Δt| — |Δt| 0.03–0.1 s 에서 3–6 배 낙관(1 s 위로는 보수적), 업그레이드 길. 모형을
+      바꾸면 관문 · 라이브를 다시 돌려야 하므로 오늘은 바꾸지 않음.
+    - 셋째 확인(12-09)이 찾은 새 결함 — 1 번 고침이 늦은 영상 하나(이웃 둘 뒤바뀜, writer 둘, 흔들리는 stamp)에도 버퍼 ·
+      `_t_done` · `_t_first` 를 비워, 흐름 뒤에서 처리되는 키프레임이 영상을 잃었다(검토자 탐침: 10 s 마다 뒤바뀌면 148 중 29,
+      2 s 마다면 148 모두 `no_pose`). 되감기는 버퍼의 가장 오래된 영상이나 마지막 처리 키프레임보다 이를 때만으로 좁히고,
+      그 밖의 늦은 영상은 `bisect.insort` 로 제자리에 넣는다(새 문턱 없음). 시험
+      `test_a_late_image_does_not_cost_the_keyframes_their_images`(b75c08a 에서 0/28, 고친 뒤 28/28), 되감기 시험 그대로 통과.
+      탐침: 늦은 영상 하나 뒤 101 장 남음(전 1), 뒤바뀜 10 s · 2 s 모두 148/148, 다시 재생 70 장. 순서대로 오는 흐름의 동작은
+      같다(오프라인은 이 모듈을 거치지 않음). 컨테이너 전체 pytest 527 통과 · 4 건너뜀.
+    - 확인: 눈금 덤프 셋(eval-a-r1 · a-r2 · b-r1) 손실 없는 오프라인 B 편향 없음 · deviation 0 여섯 판의 결정 줄이 ad406bc 와
+      같음(장착을 더한 배포 사전 풀 1,292 그대로 쓰임). 컨테이너 전체 pytest 525 → 526 통과 · 4 건너뜀. ROS 없는 venv 에서
+      카메라 시험 파일 실패 2 → 0.
+  - **독립 검토(12-09, 고정 630f7eb, 병합을 막는 결함 없음) 반영 — 귀무 사전 풀의 조건 대조 · 퇴화 맞춤 거절 · 좌표틀을
+    가리는 공분산 시험 · k 정의 · 'none'**. 기본 설정 동작은 그대로(눈금 덤프 셋 오프라인 결정 여섯 판이 얼린 판과 한 줄도
+    다르지 않음). 근거 krit tracks/camera-loop.md §12.3.
+    - 귀무 사전 풀: 뽑기와 함께 조건(인라이어 관문, top_k, 낱말장 sha256, ORB 특징 수, 조감도 격자)을 저장
+      (`save_null_prior`), 읽을 때 다르면 쓰지 않고 까닭을 남김(`load_null_prior` — 노드는 오류 로그, 오프라인은 출력).
+      `config/camera_null_prior.npz` 는 같은 1,292 뽑기에 눈금 때의 조건(패키지 낱말장, σ_g 0.503, 0.99, top_k 5, ORB
+      2000, 기본 격자 → 관문 1.5265 m)만 더해 다시 씀 — 다시 맞추지 않음. 풀 스크립트는 녹화마다 alpha · confidence ·
+      조건이 같아야 하고, `--camera-calibrate` JSON 에 confidence · conditions 를 씀. 노드에서도 `loop.camera.null_prior:
+      'none'` 으로 끔.
+    - `fit_camera_covariance`: 세 걸음 모두 중앙값이라 값이 `min_median_count(confidence)` = ⌈log₂(2/(1−conf))⌉(0.99 에서
+      8 — 가장 넓은 순서통계 구간도 중앙값을 2·0.5ⁿ 로 놓침)보다 적거나, `fit_scale` 이 구간 [1e-6, 1e6] 에서 해를 못
+      찾으면(이제 경계값 대신 nan) 숫자를 내지 않고 `steps['failed']` 에 까닭; 풀 스크립트는 그 까닭으로 멈춤.
+    - 모듈 설명의 k 정의 정정: k = h_DVL / h_view(전엔 거꾸로; 식 · 수치 영향 없음).
+    - 시험: 수직 아래점이 먼(c = (3, 2)) 회전 0.4 · 축척 1.2 몬테카를로 둘(맞춤 항 · 나눔 항, `measure()` 를 거쳐
+      1,000 회, 상관 포함 백색화 고윳값 [0.8, 1.25]) — 검토자 변이 여섯(축척 전부 j 로, 주변화 없음, 나눔 분산 σ²,
+      H 없음, f 틀, −RJc 없음)이 모두 실패로 잡힘(전엔 넷이 통과). 조건 대조 · 배포 풀 = 배포 설정 · 노드 'none' /
+      다른 조건 / 못 읽음 · 퇴화 맞춤(넷은 고치기 전 실패). 전체 pytest 523 통과 · 4 건너뜀.
+    - 눈금 녹화 모의(정답 라벨 재방문, 검색 top-5, 유의, 항법 예측 대비 χ² 관문; 설계 단계 값 σ_κ 0.098 · 배율 0.0128):
+      45ff41a 관문 통과 57 중 > 1 m 4 → 이 판 관문 통과 82 중 10, 정밀도 요구 통과 28 중 0(최대 0.58 m). 연속 쌍 위치
+      오차 중앙 0.47 → 0.19 m, > 1 m 0.23 → 0.04. 재방문 NIS3 중앙(관문 통과) 4.68 — 재방문 공분산은 분산으로 약 2 배
+      낙관적인 채 남는다(그래서 정밀도 요구).
+    - API: `register` 는 (z, n, fit)(fit = 인라이어 점 · 축척 · U · f), `measure_parts` · `precise` · `similarity_fit` ·
+      `similarity_pose` · `similarity_covariance` · `meets_tolerance` · `critical_count` · `fit_camera_covariance` 새,
+      `rigid_information` · `_kabsch` 삭제. 오프라인 `--camera-scale-sigma` · `--camera-tolerance` · `--camera-null-prior`.
+    - 시험(45ff41a 에서 모두 실패, 이 판에서 통과): `test_a_floor_seen_at_another_height_is_a_scale_not_a_shift`(45ff41a 의
+      강체 재맞춤 0.66 m 틀림), `test_the_covariance_holds_for_independent_floor_scales`(45ff41a NIS 중앙 3 만),
+      `test_similarity_fit_covariance_matches_monte_carlo`(강체 몬테카를로 시험을 바꿈), `test_the_null_prior_tests_until_the_runs_own_pool_is_ready`,
+      `test_precise_holds_a_registration_to_the_loop_tolerance`, `test_the_covariance_fit_recovers_the_split_and_the_scale_without_reference`,
+      `test_a_camera_registration_too_wide_for_the_loop_tolerance_is_not_a_loop`(루프 모듈), 배선 시험(새 파라미터 · 귀무
+      파일), 조감도 정합 시험(반환 꼴). `test_covariance_points_are_the_rigid_fits_the_count_the_ransacs` 는 강체 재맞춤과
+      함께 삭제.
+
 - **평가 입력 bag 만들기 도구 `tools/eval_dataset/make_eval_bag.py` · `find_clear_outage.py` (통합 판 12-08, 운영자: 재생 중 조건을
   넣지 말고 조건별 입력 bag 을 미리 만든다)** — 토픽 필터 + 원본 바이트 · 수신 stamp 복사, DVL 끊김 구간(header stamp 닫힌 구간)의
   DVL 메시지만 `velocity_covariance=[-1]*9` · `velocity=99` 로 다시 직렬화(`dvl_outage_relay.py` 와 같은 뜻). 끊김 시작을 미리 정한

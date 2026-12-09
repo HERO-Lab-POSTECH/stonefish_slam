@@ -11,7 +11,7 @@ usage:
       [--confidence 0.99] [--min-pcm K] [--pcm-window 20] [--source-frames 5] [--null-per-attempt 5]
       [--icp-config FILE] [--sonar TILT_DEG,VFOV_DEG,HFOV_DEG,RMIN,RMAX] [--prior|--odom|--icp sigmas]
       [--base dump|odometry] [--nav-bias MODE:K --nav-dr TRAJ.npz] [--cov-scale S] [--log OUT.log]
-      [--calibrate CAL.json]
+      [--calibrate CAL.json] [--camera CAM.pkl [--camera-calibrate CAMCAL.json] [--camera-* ...]]
 
 OUT.npz: t (keyframe stamps), pose (final x, y, theta per keyframe), online_pose (pose the run
 had when the keyframe was dumped). No ground truth is read; score OUT.npz separately.
@@ -24,6 +24,15 @@ keyframe is also registered against the nearest keyframe whose data it does not 
 (the dump's non-robust factors: increments, heading and start priors — no sonar data) with that
 graph's joint-marginal covariance gives the records; fit_cov_scale solves median NIS = median
 chi2_3 over the pairs that pass the null test. CAL.json holds the records and the fit.
+--camera adds the camera loop source (core/camera_place_recognition.py) as the node does, from the
+per-keyframe camera inputs of scripts/camera_keyframes_offline.py (left image, roll and pitch, D),
+matched to the dump's keyframes by stamp. --camera-calibrate writes what its numbers are fitted from,
+without ground truth: loop.camera.ground_sigma first (consecutive keyframes, the dumped navigation's
+relative pose, EM); with that gate the run's own null draws (no prior pool) and the relative scales of the
+camera candidates the run met (for loop.camera.scale_sigma), and every keyframe registered against the
+previous one with the two covariance parts apart (for loop.camera.covariance_scale:
+innovation against the navigation alone as above, median NIS = median chi2_3 over the pairs whose
+inlier count passes the camera null). Nothing is inserted while calibrating.
 Loop factors of the dumped run (robust, keys not consecutive) are dropped — the point is to rerun
 loop closure. A robust sequential factor (ssm.icp_robust_c) is rebuilt with its Cauchy kernel; dumps
 written before the kernel was recorded kept no covariance for robust factors, so there every robust
@@ -37,6 +46,7 @@ keyframe whose loop factors went in.
 """
 import argparse
 import json
+import os
 import pickle
 
 import gtsam
@@ -44,7 +54,11 @@ import numpy as np
 
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.localization import Localization
+from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, em_sigma,
+                                                           fit_camera_covariance, ground_residuals, load_null_prior)
 from stonefish_slam.core.loop_closure import LoopClosure, between_cov, fit_cov_scale
+from stonefish_slam.core.scan_match_covariance import random_walk_covariance
+from stonefish_slam.core.visual_odometry import CameraRig
 from stonefish_slam.utils.conversions import X
 
 
@@ -105,29 +119,38 @@ def main():
     ap.add_argument('--robust-c', type=float, default=3.0)
     ap.add_argument('--point-resolution', type=float, default=0.5)
     ap.add_argument('--log', default='')
-    ap.add_argument('--camera-table', default='',
-                    help='JSON list of camera loop measurements {src_t, tgt_t, z: [x, y, theta], cov: 3x3}, '
-                         'z = pose of the src keyframe in the tgt keyframe frame (as LoopClosure), looked up '
-                         'by the two keyframe stamps; a missing pair = no camera measurement')
+    ap.add_argument('--camera', default='', help='per-keyframe camera inputs (scripts/camera_keyframes_offline.py): '
+                                                 'the camera loop source joins, as in the node')
+    ap.add_argument('--camera-vocabulary', default='', help="'' = the package's config/camera_vocabulary.npz")
+    ap.add_argument('--camera-ground-sigma', type=float, default=0.503)   # the node's loop.camera.ground_sigma
+    ap.add_argument('--camera-cov-scale', type=float, default=0.0369)     # the node's loop.camera.covariance_scale
+    ap.add_argument('--camera-scale-sigma', type=float, default=0.129)    # the node's loop.camera.scale_sigma
+    ap.add_argument('--camera-tolerance', type=float, default=1.0)        # the node's loop.camera.tolerance
+    ap.add_argument('--camera-null-prior', default='', help="'' = the package's config/camera_null_prior.npz (the node's "
+                                                            "loop.camera.null_prior), 'none' = no prior pool")
+    ap.add_argument('--camera-top-k', type=int, default=5)                # the node's loop.camera.top_k
+    ap.add_argument('--camera-xyz', default='0.30,-0.06,0.0')             # the node's loop.camera.camera_xyz
+    ap.add_argument('--camera-rpy', default='1.0472,0.0,1.571')           # the node's loop.camera.camera_rpy
+    ap.add_argument('--odom-noise-density', default='',
+                    help="x,y,yaw — the node's odom_noise_density, D's covariance per entry ('' = the package's "
+                         "config/slam.yaml; a run under a profile that overrides it, e.g. "
+                         "config/v2_7_scenario_overrides.yaml, passes that profile's value)")
+    ap.add_argument('--camera-calibrate', default='', help='CAMCAL.json: fit the camera\'s ground_sigma (gates the '
+                                                           'run with --camera-ground-sigma 0) and covariance scale')
     ap.add_argument('--nav-bias', default='',
                     help='MODE:K — put realisation K of the eval-loc nav_bias MODE (constant | deviation, n 4, '
                          'seed 0) into the dumped navigation: odometry increments, heading priors, start prior '
                          'and initial values (fused graph: sequential ICP factors are the robust ones). Needs --nav-dr')
     ap.add_argument('--nav-dr', default='', help='npz with the run\'s recorded dead reckoning, key dead_reck__odom '
                                                  '(rows t x y z yaw)')
-    ap.add_argument('--camera-footprint', default='',
-                    help='JSON {keyframes: {key: {stamp, band: [range_min, range_max, bearing_min, bearing_max]}}}, '
-                         'the per-keyframe camera footprint (keyframe frame), looked up by stamp: the camera '
-                         'then gets its own candidates')
-    ap.add_argument('--camera-log-pairs', default='',
-                    help='with --camera-footprint and no --camera-table: write the camera candidate pairs '
-                         'the run asks about to this JSON instead of measuring them')
     ap.add_argument('--base', default='dump', choices=['dump', 'odometry'],
                     help='dump = the run\'s own sequential factors; odometry = replace them by the '
                          'odometry increments with --odom sigmas (a graph without scan matching)')
     a = ap.parse_args()
-    assert not a.calibrate or (a.method == 'probabilistic' and not a.nav_bias and a.base == 'dump'), \
+    assert not (a.calibrate or a.camera_calibrate) or (a.method == 'probabilistic' and not a.nav_bias
+                                                       and a.base == 'dump'), \
         '--calibrate fits on the recorded navigation and the dumped graph'
+    assert not a.camera_calibrate or a.camera, '--camera-calibrate needs --camera'
 
     kfs, factors = load(a.dump)
     by_key, dropped = {}, 0
@@ -180,29 +203,17 @@ def main():
     tilt, vfov, hfov, rmin, rmax = sig(a.sonar)
     logf = open(a.log, 'w') if a.log else None
     lc = None
-    camera = camera_band = None
-    asked = []
-    stamps = [round(kfs[k][2], 3) for k in sorted(kfs)]
-    if a.camera_table:
-        tab = {(round(r['src_t'], 3), round(r['tgt_t'], 3)): (gtsam.Pose2(*r['z']), np.asarray(r['cov'], float))
-               for r in json.load(open(a.camera_table)) if r.get('z') is not None}
-        camera = lambda i, j: tab.get((stamps[i], stamps[j]))  # noqa: E731
-    if a.camera_footprint:
-        fp = json.load(open(a.camera_footprint))['keyframes']
-        by_t = {round(v['stamp'], 3): v['band'] for v in fp.values() if v.get('band')}
-        camera_band = lambda k: by_t.get(stamps[k])  # noqa: E731
-        if camera is None and a.camera_log_pairs:
-            def camera(i, j):
-                asked.append({'src_key': i, 'tgt_key': j, 'src_t': stamps[i], 'tgt_t': stamps[j]})
-                return None
+    camera, cam_cal = None, None
+    if a.camera and a.method == 'probabilistic':
+        camera, cam_cal = camera_source(a, kfs, nav, sig)
     if a.method == 'probabilistic':
         lc = LoopClosure(fg, loc, dict(horizontal_fov=np.radians(hfov), vertical_fov=np.radians(vfov),
                                        tilt=np.radians(tilt), range_min=rmin, range_max=rmax),
                          confidence=a.confidence,
-                         min_pcm=10 ** 9 if a.calibrate else a.min_pcm,   # calibration: nothing goes in
+                         min_pcm=10 ** 9 if a.calibrate or a.camera_calibrate else a.min_pcm,   # calibration: nothing goes in
                          pcm_window=a.pcm_window,
                          source_frames=a.source_frames, null_per_attempt=a.null_per_attempt,
-                         cov_scale=a.cov_scale, camera=camera, camera_band=camera_band,
+                         cov_scale=a.cov_scale, camera=camera,
                          log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
 
     def model_of(cov, robust):
@@ -257,12 +268,67 @@ def main():
     print('keyframes', len(P), 'dropped_robust_factors', dropped, 'counters', lc.counters if lc else {})
     if a.calibrate:
         calibrate(a.calibrate, lc, pairs, by_key, nav, tk, model_of)
-    if a.camera_log_pairs:
-        json.dump({'pairs': asked}, open(a.camera_log_pairs, 'w'), indent=1)
+    if a.camera_calibrate:
+        calibrate_camera(a.camera_calibrate, camera, cam_cal, by_key, nav, tk, model_of)
 
 
-def calibrate(path, lc, pairs, by_key, nav, tk, model_of):
-    """Records of the short-baseline pairs against the navigation alone, and the fitted scale."""
+def camera_source(a, kfs, nav, sig):
+    """The camera loop source with every keyframe's entry (the node adds each at its keyframe; an
+    entry is only read once its keyframe is the newest or older). With --camera-calibrate the floor-point
+    noise is fitted here first (EM); it gates the run when --camera-ground-sigma is 0, otherwise that
+    value does (one pooled over recordings), and the covariance scale is 1 (fitted afterwards). Each entry's
+    D carries the navigation increment's covariance over |image - keyframe| (the node's odom_noise_density:
+    --odom-noise-density, else the package's config/slam.yaml)."""
+    C = pickle.load(open(a.camera, 'rb'))
+    path = a.camera_vocabulary or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config',
+                                               'camera_vocabulary.npz')
+    if a.odom_noise_density:
+        density = sig(a.odom_noise_density)
+    else:
+        import yaml
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'slam.yaml')) as fh:
+            density = yaml.safe_load(fh)['/**']['ros__parameters']['odom_noise_density']
+    cam = CameraPlaceRecognition(Vocabulary.load(path), a.camera_ground_sigma,
+                                 1.0 if a.camera_calibrate else a.camera_cov_scale,
+                                 confidence=a.confidence, top_k=a.camera_top_k,
+                                 scale_sigma=0.0 if a.camera_calibrate else a.camera_scale_sigma,
+                                 tolerance=a.camera_tolerance, mount=[*sig(a.camera_xyz), *sig(a.camera_rpy)])
+    if not a.camera_calibrate and a.camera_null_prior != 'none':   # calibration: the run's own draws only
+        prior, why = load_null_prior(a.camera_null_prior or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'camera_null_prior.npz'), cam)
+        if prior is None:
+            print('camera null prior not used:', why, flush=True)
+        cam.use_null_prior(prior)
+    cam.set_camera(C['K'], CameraRig(C['K'], C['width'], C['height'], [sig(a.camera_xyz)],
+                                     [sig(a.camera_rpy)]).T_bc[0])
+    by_t = {round(t, 3): n for n, t in enumerate(C['t'])}
+    for k in sorted(kfs):
+        n = by_t.get(round(kfs[k][2], 3))
+        if n is not None:
+            cam.add(k, C['gray'][n], C['altitude'][n], np.asarray(C['R_lb'][n]), gtsam.Pose2(*C['D'][n]),
+                    random_walk_covariance(density, abs(C['t_img'][n] - C['t'][n])))
+    print('camera entries', len(cam.entries), 'of', len(kfs), 'keyframes', 'null prior', len(cam.null_prior), flush=True)
+    cal = None
+    if a.camera_calibrate:
+        ks, res = sorted(cam.entries), []
+        for p, q in zip(ks[:-1], ks[1:]):
+            if q != p + 1:
+                continue
+            ea, eb = cam.entries[p], cam.entries[q]
+            z = ea['D'].inverse().compose(gtsam.Pose2(*nav[p]).between(gtsam.Pose2(*nav[q]))).compose(eb['D'])
+            res.append(ground_residuals(ea['floor'], eb['floor'], np.array([z.x(), z.y(), z.theta()])))
+        r = np.concatenate(res)
+        sigma, share = em_sigma(r)
+        cam.set_ground_sigma(a.camera_ground_sigma if a.camera_ground_sigma > 0 else sigma)
+        cam.trace = []      # the relative scales of the candidates the module measures during the run
+        cal = dict(ground_sigma_em=sigma, match_share=share, residuals=int(len(r)), pairs=len(res),
+                   ground_sigma=cam.ground_sigma)
+        print('CAMERA ground_sigma', json.dumps(cal), flush=True)
+    return cam, cal
+
+
+def nav_marginals(by_key, nav, model_of):
+    """Marginals of the navigation alone: the dump's non-robust factors (no sonar data)."""
     g, v = gtsam.NonlinearFactorGraph(), gtsam.Values()
     for k, p in nav.items():
         v.insert(X(k), gtsam.Pose2(*p))
@@ -275,15 +341,25 @@ def calibrate(path, lc, pairs, by_key, nav, tk, model_of):
                 g.add(gtsam.PriorFactorPose2(X(keys[0]), gtsam.Pose2(*meas), model))
             else:
                 g.add(gtsam.BetweenFactorPose2(X(keys[0]), X(keys[1]), gtsam.Pose2(*meas), model))
-    marg = gtsam.Marginals(g, v)
+    return gtsam.Marginals(g, v)
+
+
+def nav_prediction(marg, nav, j, i):
+    """Navigation-alone prediction of keyframe i in keyframe j's frame and its joint-marginal covariance."""
+    kv = gtsam.KeyVector()
+    kv.append(X(j))
+    kv.append(X(i))
+    jm = marg.jointMarginalCovariance(kv)
+    pred = gtsam.Pose2(*nav[j]).between(gtsam.Pose2(*nav[i]))
+    return pred, between_cov(pred, jm.at(X(j), X(j)), jm.at(X(i), X(i)), jm.at(X(j), X(i)))
+
+
+def calibrate(path, lc, pairs, by_key, nav, tk, model_of):
+    """Records of the short-baseline pairs against the navigation alone, and the fitted scale."""
+    marg = nav_marginals(by_key, nav, model_of)
     recs = []
     for i, j, z, ov, H, cov_rel, start in pairs:
-        kv = gtsam.KeyVector()
-        kv.append(X(j))
-        kv.append(X(i))
-        jm = marg.jointMarginalCovariance(kv)
-        pred = gtsam.Pose2(*nav[j]).between(gtsam.Pose2(*nav[i]))
-        cov_pred = between_cov(pred, jm.at(X(j), X(j)), jm.at(X(i), X(i)), jm.at(X(j), X(i)))
+        pred, cov_pred = nav_prediction(marg, nav, j, i)
         nu = gtsam.Pose2.Logmap(pred.between(gtsam.Pose2(*z)))
         recs.append(dict(key=int(i), tgt=int(j), src_t=float(tk[i]), tgt_t=float(tk[j]), ov=float(ov),
                          significant=bool(lc.significant(ov)), z=[float(x) for x in z],
@@ -298,6 +374,40 @@ def calibrate(path, lc, pairs, by_key, nav, tk, model_of):
         res.update(scale=s, median_nis_at_scale=med, median_nis_prediction_only=pred_only)
     print('CALIBRATE', json.dumps(res), flush=True)
     res['records'] = recs
+    with open(path, 'w') as fh:
+        json.dump(res, fh, indent=1)
+
+
+def calibrate_camera(path, cam, cal, by_key, nav, tk, model_of):
+    """What the camera covariance's numbers are fitted from (scripts/camera_calibration_pool.py pools the
+    recordings, core/camera_place_recognition.fit_camera_covariance): the run's own null draws; the camera
+    candidates the module registered during the run and each keyframe against the previous one, each with its
+    relative scale, the covariance's two parts apart and its innovation against the navigation alone. The fit
+    printed here is this recording alone, against its own null."""
+    traced = sorted({(i, j) for i, j, _, _ in (cam.trace or [])})
+    cam.trace = None
+    marg = nav_marginals(by_key, nav, model_of)
+
+    def record(i, j):
+        m = cam.measure_parts(i, j)
+        if m is None:
+            return None
+        z, U, F, n, s = m
+        pred, cov_pred = nav_prediction(marg, nav, j, i)
+        nu = gtsam.Pose2.Logmap(pred.between(z))
+        return dict(key=int(i), tgt=int(j), src_t=float(tk[i]), tgt_t=float(tk[j]), inliers=int(n), scale=float(s),
+                    z=[z.x(), z.y(), z.theta()], pred=[pred.x(), pred.y(), pred.theta()], nu=[float(x) for x in nu],
+                    cov_fit=(cam.ground_sigma ** 2 * U).tolist(), cov_split=np.asarray(F).tolist(),
+                    cov_pred=np.asarray(cov_pred).tolist())
+    recs = [r for r in (record(i, i - 1) for i in sorted(cam.entries) if i - 1 in cam.entries) if r is not None]
+    candidates = [r for r in (record(i, j) for i, j in traced) if r is not None]   # the run's loop registrations
+    res = dict(cal or {}, pairs=len(recs), null=len(cam.null), null_min=cam.null_min, alpha=cam.alpha,
+               confidence=cam.confidence, conditions=cam.null_conditions(), candidates_measured=len(candidates))
+    if len(cam.null) >= cam.null_min:
+        sk, k, crit, steps = fit_camera_covariance(recs, candidates, list(cam.null), cam.alpha, cam.confidence)
+        res.update(scale_sigma=sk, covariance_scale=k, critical=crit, steps=steps)
+    print('CALIBRATE_CAMERA', json.dumps(res), flush=True)
+    res.update(null_draws=[int(v) for v in cam.null], candidates=candidates, records=recs)
     with open(path, 'w') as fh:
         json.dump(res, fh, indent=1)
 

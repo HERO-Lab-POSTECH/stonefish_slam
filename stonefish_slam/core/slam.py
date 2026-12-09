@@ -791,6 +791,17 @@ class SLAMNode(Node):
                 from stonefish_slam.core.camera_vo_input import CameraVOInput
                 self.camera_vo = CameraVOInput(self, odom_topic, qos_sub_profile)
 
+        # Camera loop source (core/camera_loop_input.py), the loop module's second sensor. Each
+        # image's attitude and timing come from the navigation pairing's history (dead-reckoning
+        # poses, odom_type 'odometry'); nav_pairer is created below, read at keyframes only.
+        # None when loop.camera.image_topic is empty or the vocabulary is unreadable (logged).
+        self.camera_loop = None
+        if self.loop_closure is not None and self.odom_type == 'odometry':
+            from stonefish_slam.core.camera_loop_input import CameraLoopInput
+            self.camera_loop = CameraLoopInput.create(self, qos_sub_profile, lambda ns: self.nav_pairer.pose_at(ns))
+            if self.camera_loop is not None:
+                self.loop_closure.attach_camera(self.camera_loop.recognition)
+
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
@@ -1714,7 +1725,10 @@ class SLAMNode(Node):
                 self.fg.update_graph(frame)
 
                 # Loop closure: every keyframe is observed (eligibility), attempts every
-                # loop.try_interval keyframes
+                # loop.try_interval keyframes; the camera source takes the keyframe's image first
+                if self.camera_loop is not None:
+                    self.camera_loop.keyframe(self.fg.current_key - 1, frame.time.sec + frame.time.nanosec * 1e-9,
+                                              self.altitude_m, frame.dr_pose)
                 if self.loop_closure is not None and self.loop_closure.on_keyframe(
                         self.fg.current_key % self.loop_try_interval == 0, self.altitude_m):
                     self.fg.update_graph()
@@ -2332,7 +2346,8 @@ class SLAMNode(Node):
         )
         if self.loop_closure is not None:
             self.get_logger().info(
-                "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items()))
+                "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items())
+                + "".join(f" cam_input_{k}={v}" for k, v in (self.camera_loop.count if self.camera_loop else {}).items()))
         if self.semantic_enable:
             # A separate line: the counters line above is the A/B baseline's
             # format and must not move when semantic labelling is switched on.
@@ -2353,9 +2368,10 @@ def main(args=None):
 
     node = SLAMNode()
     # One thread per callback group: the node's default group (sonar, pairing, keyframe
-    # processing, altitude, ...) and the navigation-rate output, which keeps publishing
-    # while a keyframe is processed (_init_subscribers_and_publishers).
-    executor = MultiThreadedExecutor(num_threads=2)
+    # processing, altitude, ...), the navigation-rate output, which keeps publishing
+    # while a keyframe is processed (_init_subscribers_and_publishers), and the camera
+    # loop source's images when it is on (core/camera_loop_input.py).
+    executor = MultiThreadedExecutor(num_threads=2 if node.camera_loop is None else 3)
     executor.add_node(node)
 
     try:

@@ -197,8 +197,16 @@ def test_main_spins_one_thread_per_callback_group():
     tree = _slam_tree()
     groups = [k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "callback_group"]
     assert len(groups) == 1, "one group besides the node's default; main() counts on it"
+    # the camera loop source's two subscriptions share one group of their own: a third thread when it
+    # is on, or its images wait for the turns of the other two (core/camera_loop_input.py)
+    cam = ast.parse((PKG / "core" / "camera_loop_input.py").read_text(encoding="utf-8"))
+    made = [n for n in ast.walk(cam) if isinstance(n, ast.Call)
+            and ast.unparse(n.func) == "MutuallyExclusiveCallbackGroup"]
+    used = [ast.unparse(k.value) for k in ast.walk(cam) if isinstance(k, ast.keyword) and k.arg == "callback_group"]
+    assert len(made) == 1 and used == ["group", "group"]
     calls = [n for n in ast.walk(_func(tree, "main")) if isinstance(n, ast.Call)]
-    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=2)" for c in calls)
+    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=2 if node.camera_loop is None else 3)"
+               for c in calls)
     assert not any(ast.unparse(c.func) == "rclpy.spin" for c in calls)
     assert any(ast.unparse(c.func) == "executor.shutdown" for c in calls), \
         "shutdown must wait for a keyframe still being processed before the node is destroyed"
