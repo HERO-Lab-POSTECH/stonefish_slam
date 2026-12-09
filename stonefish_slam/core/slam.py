@@ -347,12 +347,10 @@ class SLAMNode(Node):
         # callback is selecting (feature extraction reads it there); keyframe processing reads the
         # altitude its keyframe carries (`frame.altitude`), never this.
         self.altitude_m = None
-        # (stamp_ns, metres, lag_ns): increasing stamps; lag = navigation's data time when the sample
-        # arrived minus its stamp (None before navigation's first sample)
-        self._altitude_history = deque()
+        self._altitude_history = deque()      # (stamp_ns, metres) of the valid samples, increasing stamps
         self._altitude_lock = threading.Lock()
-        self._altitude_interval_ns = None     # (shortest, median) interval between the samples kept
-        self._altitude_lag_max_ns = None      # the largest arrival lag among the samples kept
+        self._altitude_seen_ns = None         # the newest altimeter message stamp, valid value or not
+        self._altitude_interval_min_ns = None  # the shortest interval between altimeter messages seen
         # Paired frames waiting until no altimeter sample at or before their stamp can still arrive
         # (_release_paired_frames), oldest first; and how often the altimeter was found stalled.
         self._frames_waiting_altitude = deque()
@@ -1494,8 +1492,9 @@ class SLAMNode(Node):
         Navigation waits for the frame's stamp in the pairer, but the altimeter is a stream of its
         own and can be behind both: a frame chosen at once could take an older sample than one
         still on its way, and the choice would depend on thread timing again (a 1-CPU replay took a
-        sample 0.5 s old — tracks/spread.md §4.9). So a frame goes on only when
-        _altitude_settled says no sample at or before its stamp can still arrive.
+        sample 0.5 s old — tracks/spread.md §4.9; a cut-off by the altimeter's usual lag plus its
+        period, tried first, still let 0.46-2.27 s old samples in — §4.11). So a frame goes on only
+        when _altitude_settled says no sample at or before its stamp can still arrive.
         """
         while self._frames_waiting_altitude:
             sonar_msg, odom_msg = self._frames_waiting_altitude[0]
@@ -1507,31 +1506,33 @@ class SLAMNode(Node):
     def _altitude_settled(self, stamp_ns: int) -> bool:
         """Can no altimeter sample stamped at or before `stamp_ns` still arrive?
 
-        Settled when
-        - there is no altimeter, or one sample only, or none arrived after navigation's first sample
-          (no interval or lag to judge by — start-up only): nothing to wait for;
-        - the newest sample is at or after the stamp (samples arrive in stamp order);
-        - the newest sample plus the shortest interval seen is after the stamp: the next sample
-          cannot be at or before it;
-        - the altimeter has stalled (a DVL dropout stops it while navigation goes on): navigation's
-          data time is past the newest sample by more than the largest lag any kept sample arrived
-          with plus the altimeter's period (median interval; a past dropout's gap does not inflate
-          it). A frame then goes with the newest sample, as it did before this wait. At a dropout's
-          start a frame waits at most that lag plus that period of navigation data time past the
-          newest sample; frames after that do not wait.
-        All from the samples kept (the navigation history's horizon), no constant of its own. An
-        altimeter falling further behind than any kept sample did is taken for stalled: its frames
-        go with the newest sample, which is where thread timing can still choose.
+        The altimeter's messages arrive in stamp order (reliable, one writer), valid or not, so the
+        newest message stamp seen says how far its data has come — the way the pairer waits for
+        navigation. Settled when
+        - no altimeter message has come yet: nothing to wait for (start-up only);
+        - the newest message is at or after the stamp. An invalid one (no bottom lock: inf, 0)
+          counts too: its value is dropped and the frame keeps the last valid one, but nothing at or
+          before the stamp is still coming;
+        - the newest message plus the shortest interval between messages is after the stamp: the
+          next one cannot be at or before it;
+        - the altimeter has been silent for navigation's whole history (`nav_pairer.horizon_ns`, the
+          30 s the pairer keeps): the frame goes with the last valid sample.
+        No cut-off by how late the altimeter usually is: a late message and a stopped altimeter look
+        the same until one arrives, and any such cut-off lets thread timing choose the sample again.
+        ponytail: an altimeter that sends no message at all while it has no fix (driver down, or a
+        driver that drops the topic on loss of bottom lock) holds every frame — so the corrections
+        reach /slam/odom up to 30 s late (navigation-rate output itself is not held). The evaluation
+        DVL-outage bags keep sending valid altitude, and whether the vehicle's DVL driver sends
+        invalid values during an outage is not checked (tracks/spread.md §4.12). Upgrade path: a
+        status signal from the driver (fix lost) or the dead-reckoning node's DVL validity, to
+        settle frames at once during such an outage.
         """
         with self._altitude_lock:
-            h = self._altitude_history
-            newest = h[-1][0] if h else None
-            interval, lag_max = self._altitude_interval_ns, self._altitude_lag_max_ns
-        if newest is None or interval is None or lag_max is None \
-                or newest >= stamp_ns or newest + interval[0] > stamp_ns:
+            seen, shortest = self._altitude_seen_ns, self._altitude_interval_min_ns
+        if seen is None or seen >= stamp_ns or (shortest is not None and seen + shortest > stamp_ns):
             return True
         nav = self._nav_inbox.newest_ns
-        if nav is not None and nav - newest > lag_max + interval[1]:
+        if nav is not None and nav - seen > self.nav_pairer.horizon_ns:
             s = self.altitude_wait_stats
             s['stalled'] += 1
             s['stall_wait_max_s'] = max(s['stall_wait_max_s'], (nav - stamp_ns) * 1e-9)
@@ -2345,29 +2346,29 @@ class SLAMNode(Node):
 
         유효하지 않은 값(무한 · 0 이하)은 버린다 — 그 사이 프레임은 앞의 유효 표본을 쓴다(전과 같음).
         시각이 앞 표본보다 늦지 않은 표본(중복 · 순서 바뀜)도 버린다. 항법 기록과 같은 30 s 만 둔다.
-        표본마다 도착 때 항법 자료 시각과의 차(lag)를 적고, 둔 표본들의 최단 · 최장 간격과 최대 lag 를
-        갱신한다 — 프레임의 고도가 정해졌는지(_altitude_settled)를 그것으로 판단한다.
+        무효 메시지도 「이 stamp 까지는 더 올 표본이 없다」 는 소식이라, 값은 버려도 본 stamp 와 메시지 간
+        최단 간격은 갱신한다 — 프레임의 고도가 정해졌는지(_altitude_settled)를 그것으로 판단한다.
         """
-        if not np.isfinite(msg.range) or msg.range <= 0.0:
-            return
         stamp_ns = _stamp_to_ns(msg.header.stamp)
-        nav_ns = self._nav_inbox.newest_ns
         with self._altitude_lock:
-            h = self._altitude_history
-            if h and stamp_ns <= h[-1][0]:
+            seen = self._altitude_seen_ns
+            if seen is not None and stamp_ns <= seen:
                 return
-            h.append((stamp_ns, float(msg.range), None if nav_ns is None else nav_ns - stamp_ns))
+            if seen is not None:
+                gap, shortest = stamp_ns - seen, self._altitude_interval_min_ns
+                self._altitude_interval_min_ns = gap if shortest is None else min(shortest, gap)
+            self._altitude_seen_ns = stamp_ns
+            if not np.isfinite(msg.range) or msg.range <= 0.0:
+                return
+            h = self._altitude_history
+            h.append((stamp_ns, float(msg.range)))
             while h[0][0] < stamp_ns - self.nav_pairer.horizon_ns:
                 h.popleft()
-            gaps = np.diff([t for t, _, _ in h])
-            self._altitude_interval_ns = (int(gaps.min()), int(np.median(gaps))) if len(gaps) else None
-            lags = [lag for _, _, lag in h if lag is not None]
-            self._altitude_lag_max_ns = max(lags) if lags else None
 
     def _altitude_at(self, stamp_ns: int):
         """The newest altimeter value stamped at or before `stamp_ns`, None when there is none."""
         with self._altitude_lock:
-            for t, value, _ in reversed(self._altitude_history):
+            for t, value in reversed(self._altitude_history):
                 if t <= stamp_ns:
                     return value
         return None

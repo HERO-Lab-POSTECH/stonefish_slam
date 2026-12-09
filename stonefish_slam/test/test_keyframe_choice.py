@@ -16,8 +16,10 @@ frame was projected with was whichever sample had been handled last. Pinned here
    arrive later do not change it. Keyframe processing reads the altitude its keyframe carries.
 4. A paired frame waits until no altitude sample at or before its stamp can still arrive (12-09: a
    1-CPU replay projected a keyframe with a sample 0.5 s old, because the right one had not
-   arrived yet). An altimeter that stops while navigation goes on (DVL dropout) holds frames for
-   at most its largest arrival lag plus its period; no altimeter, no wait.
+   arrived yet; a cut-off by the altimeter's usual lag plus its period still let 0.46-2.27 s old
+   samples in). The altimeter's newest message, valid or not, settles frames up to its stamp; a
+   silent altimeter holds them until it speaks again or for navigation's whole history (30 s);
+   no altimeter, no wait.
 
 slam.py imports rclpy at module top, so its methods are lifted from the source (AST) and run with
 stand-ins, as in test_nav_rate_output.py.
@@ -274,7 +276,7 @@ def test_a_guard_condition_fired_while_keyframes_wait_processes_them_all_in_orde
 def _altitude_node():
     node = types.SimpleNamespace(_altitude_history=collections.deque(),
                                  _altitude_lock=threading.Lock(),
-                                 _altitude_interval_ns=None, _altitude_lag_max_ns=None,
+                                 _altitude_seen_ns=None, _altitude_interval_min_ns=None,
                                  _nav_inbox=types.SimpleNamespace(newest_ns=None),
                                  nav_pairer=types.SimpleNamespace(horizon_ns=30 * SEC))
     ns = {"np": np, "Range": None, "_stamp_to_ns": lambda s: s}
@@ -326,19 +328,22 @@ def _lift_if(rel, name, namespace):
         isinstance(n, ast.FunctionDef) and n.name == name for n in ast.walk(_tree(rel))) else None
 
 
-def _replay(altitude, arrive_late_ns, end_ns=20 * SEC):
-    """Navigation 50 Hz, sonar 18 Hz and the altimeter samples `altitude` (stamp_ns, metres), through
-    the node's real pairing-to-SLAM path: _paired, _release_paired_frames, _altitude_settled,
-    _altitude_callback, _altitude_at. Navigation and sonar arrive at their stamps (a frame is
-    paired once navigation reaches it, as SonarNavPairer does); an altimeter sample arrives
-    `arrive_late_ns(stamp)` after its stamp. Returns [(frame stamp, altitude the SLAM callback saw,
-    navigation's data time then)] and the node."""
+
+
+def _replay(altitude, arrive_late_ns, end_ns=20 * SEC, horizon_ns=30 * SEC):
+    """Navigation 50 Hz, sonar 18 Hz and the altimeter messages `altitude` (stamp_ns, metres; nan =
+    an invalid reading), through the node's real pairing-to-SLAM path: _paired,
+    _release_paired_frames, _altitude_settled, _altitude_callback, _altitude_at. Navigation and
+    sonar arrive at their stamps (a frame is paired once navigation reaches it, as SonarNavPairer
+    does); an altimeter message arrives `arrive_late_ns(stamp)` after its stamp, in stamp order.
+    Returns [(frame stamp, altitude the SLAM callback saw, navigation's data time then)], the node."""
     node = types.SimpleNamespace(
         _altitude_history=collections.deque(), _altitude_lock=threading.Lock(),
-        _altitude_interval_ns=None, _altitude_lag_max_ns=None,
+        _altitude_seen_ns=None, _altitude_interval_min_ns=None,
+        _altitude_interval_ns=None, _altitude_lag_max_ns=None,       # what 321b14b kept instead
         _frames_waiting_altitude=collections.deque(),
         altitude_wait_stats={'stalled': 0, 'stall_wait_max_s': 0.0},
-        nav_pairer=types.SimpleNamespace(horizon_ns=30 * SEC),
+        nav_pairer=types.SimpleNamespace(horizon_ns=horizon_ns),
         _nav_inbox=types.SimpleNamespace(newest_ns=None),
         odom_type="lignav", _lignav_to_world_odom=lambda pose, stamp, nav: "ODOM")
     ns = {"np": np, "Range": None, "_stamp_to_ns": lambda s: s}
@@ -351,7 +356,7 @@ def _replay(altitude, arrive_late_ns, end_ns=20 * SEC):
     node.slam_callback_integrated = lambda sonar, odom: got.append(
         (sonar.header.stamp, node._altitude_at(sonar.header.stamp), node._nav_inbox.newest_ns))
     frames = list(range(10 * SEC + 13_000_000, end_ns, 55_000_000))
-    events = [(t, 0, "nav", t) for t in range(10 * SEC, end_ns + SEC, 20_000_000)]
+    events = [(t, 0, "nav", t) for t in range(10 * SEC, end_ns + horizon_ns + SEC, 20_000_000)]
     events += [(t, 1, "sonar", t) for t in frames]
     events += [(t + arrive_late_ns(t), 2, "alt", (t, m)) for t, m in altitude]
     paired = 0
@@ -362,49 +367,86 @@ def _replay(altitude, arrive_late_ns, end_ns=20 * SEC):
                 stamp = frames[paired]
                 node._paired(types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp)), "POSE", "NAV")
                 paired += 1
+            if x > end_ns and hasattr(node, "_release_paired_frames"):   # sonar has stopped; keep checking
+                node._release_paired_frames()
         elif kind == "alt":
             node._altitude_callback(types.SimpleNamespace(range=x[1], header=types.SimpleNamespace(stamp=x[0])))
         elif hasattr(node, "_release_paired_frames"):      # the sonar callback releases too
             node._release_paired_frames()
-    return got, node
+    return got, node, frames
 
 
 def _truth(altitude, stamp):
-    before = [m for t, m in altitude if t <= stamp]
+    """The newest valid sample at or before `stamp` — what a frame gets when every message is in."""
+    before = [m for t, m in altitude if t <= stamp and np.isfinite(m)]
     return before[-1] if before else None
 
 
 ALTITUDE = [(10 * SEC + k * 200_000_000, 5.0 + 0.01 * k) for k in range(50)]      # 5 Hz, 10-20 s
+STEP = 20_000_000                                                                 # one navigation sample
 
 
 def test_a_frame_waits_for_an_altimeter_sample_still_on_its_way():
     """The altimeter arrives 0.5 s after its stamps (a busy node): every frame still gets the sample
     at its stamp, as it would if the samples had come at once."""
-    got, _ = _replay(ALTITUDE, lambda t: 505_000_000)
+    got, _, _ = _replay(ALTITUDE, lambda t: 505_000_000)
     late = [(t, alt) for t, alt, _ in got if t >= 12 * SEC and alt != _truth(ALTITUDE, t)]
     assert not late, f"{len(late)} frames projected with an older altitude sample, first {late[:3]}"
     assert len(got) > 100
 
 
-def test_a_stalled_altimeter_holds_frames_for_at_most_its_lag_plus_its_period():
-    """DVL dropout: the altimeter stops at 15 s and resumes at 18 s while navigation goes on. Frames
-    in the gap go on with the last sample (the sample at their stamp), each released within the
-    largest arrival lag (5 ms) plus the period (0.2 s) of navigation data time past the newest
-    sample; and none is lost."""
-    alt = [(t, m) for t, m in ALTITUDE if not 15 * SEC < t < 18 * SEC]
-    got, node = _replay(alt, lambda t: 5_000_000)
-    assert [t for t, _, _ in got] == list(range(10 * SEC + 13_000_000, 20 * SEC, 55_000_000)), \
-        "every frame goes on, in order"
+def test_an_altimeter_later_than_it_has_ever_been_still_gives_the_sample_at_the_stamp():
+    """Usually 5 ms behind, then held back for 1 s (the samples stamped 14-15 s all arrive at
+    15.005 s, in order) — later than any lag seen before. 321b14b took that for a stopped altimeter
+    and projected frames with older samples (12-09 fx4a-r2 · fx1a-r2: 0.46-2.27 s old)."""
+    got, node, _ = _replay(ALTITUDE, lambda t: 15 * SEC + 5_000_000 - t if 14 * SEC <= t <= 15 * SEC else 5_000_000)
+    late = [(t, alt) for t, alt, _ in got if t >= 11 * SEC and alt != _truth(ALTITUDE, t)]
+    assert not late, f"{len(late)} frames projected with an older altitude sample, first {late[:3]}"
+    assert node.altitude_wait_stats['stalled'] == 0
+
+
+def test_an_invalid_altitude_message_settles_frames_and_they_keep_the_last_valid_value():
+    """DVL outage with a driver that keeps sending (no bottom lock: nan) from 15 to 18 s: frames go
+    on without waiting and are projected with the last valid altitude."""
+    alt = [(t, float("nan") if 15 * SEC < t < 18 * SEC else m) for t, m in ALTITUDE]
+    got, node, frames = _replay(alt, lambda t: 5_000_000)
+    assert [t for t, _, _ in got] == frames, "every frame goes on, in order"
     wrong = [(t, a) for t, a, _ in got if t >= 11 * SEC and a != _truth(alt, t)]
     assert not wrong, wrong[:3]
-    gap = [(t, nav) for t, _, nav in got if 15 * SEC < t < 18 * SEC]
-    newest = 15 * SEC
-    assert max(nav - max(t, newest + 200_000_000) for t, nav in gap) <= 5_000_000 + 20_000_000, \
-        "a frame in the dropout waited longer than lag + period (+ one navigation step)"
+    outage = [nav - t for t, _, nav in got if 15 * SEC < t < 18 * SEC]
+    assert outage and max(outage) <= 200_000_000 + STEP, \
+        "a frame in the outage waited longer than the altimeter's next message"
+    assert node.altitude_wait_stats['stalled'] == 0
+
+
+def test_a_silent_altimeter_holds_frames_until_it_speaks_again_and_none_is_lost():
+    """The cost of waiting (tracks/spread.md §4.12): an altimeter that sends nothing from 15 to 18 s
+    holds the frames of that gap until it resumes. They then go on, in order, each with the sample
+    at its stamp (the last before the gap)."""
+    alt = [(t, m) for t, m in ALTITUDE if not 15 * SEC < t < 18 * SEC]
+    got, node, frames = _replay(alt, lambda t: 5_000_000)
+    assert [t for t, _, _ in got] == frames, "every frame goes on, in order"
+    wrong = [(t, a) for t, a, _ in got if t >= 11 * SEC and a != _truth(alt, t)]
+    assert not wrong, wrong[:3]
+    gap = [(t, nav) for t, _, nav in got if 15 * SEC + 200_000_000 < t < 18 * SEC]
+    assert all(nav >= 18 * SEC for _, nav in gap), "a frame in the gap went on before the altimeter resumed"
+    assert node.altitude_wait_stats['stalled'] == 0
+
+
+def test_an_altimeter_silent_for_the_navigation_history_lets_frames_go_with_the_last_sample():
+    """Silent from 13 s to the end: a frame goes once navigation is a whole history (here 2 s) past
+    the altimeter's last message — not later, not earlier — with the last valid sample."""
+    alt = [(t, m) for t, m in ALTITUDE if t <= 13 * SEC]
+    got, node, frames = _replay(alt, lambda t: 5_000_000, horizon_ns=2 * SEC)
+    assert [t for t, _, _ in got] == frames, "every frame goes on, in order"
+    assert all(a == _truth(alt, t) for t, a, _ in got if t >= 11 * SEC)
+    held = [(t, nav) for t, _, nav in got if t > 13 * SEC + 200_000_000]
+    assert all(nav - 13 * SEC > 2 * SEC for _, nav in held), "a frame went on before the history was silent"
+    assert all(nav - max(t, 15 * SEC) <= STEP for t, nav in held), "a frame waited past the history"
     assert node.altitude_wait_stats['stalled'] > 0
 
 
 def test_without_an_altimeter_frames_do_not_wait():
-    got, _ = _replay([], lambda t: 0)
+    got, _, _ = _replay([], lambda t: 0)
     assert len(got) > 150 and all(a is None for _, a, _ in got)
-    assert all(nav - t < 20_000_000 for t, _, nav in got), "a frame waited for an altimeter there is not"
+    assert all(nav - t < STEP for t, _, nav in got), "a frame waited for an altimeter there is not"
