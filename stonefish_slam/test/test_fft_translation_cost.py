@@ -63,7 +63,13 @@ def _old_surface(module, f, img1, img2):
 
 
 def test_the_lowpass_surface_matches_the_full_product(fft_module):
-    """전제 — 남기는 칸의 셈이 전체 식과 같은 순서라 상관면이 비트 같다(직교영상 패딩 뒤 크기)."""
+    """전제 — 남기는 칸의 셈이 전체 식과 같은 순서라 상관면이 전체 식과 같다(직교영상 패딩 뒤 크기).
+
+    노드 이미지(numpy 1.23)에서는 비트까지 같고, 그것은 전체 녹화 재생이 판정한다(tracks/throughput.md
+    §10 R1). numpy 1.25 넘는 빌드(CI)에서는 같은 원소의 복소 곱 · 나눗셈이 배열에 따라 다른 SIMD 경로를 타
+    마지막 자리가 다를 수 있다(남기는 칸의 약 30 % 에서 1 ULP — 맥 numpy 1.26 에서 잼). 그래서 여기서는
+    반올림 크기 안에서 같음을 본다.
+    """
     rng = np.random.default_rng(1)
     img1 = rng.random((1044, 1445))
     img2 = np.roll(img1, (7, -3), axis=(0, 1)) + 0.05 * rng.random((1044, 1445))
@@ -71,8 +77,9 @@ def test_the_lowpass_surface_matches_the_full_product(fft_module):
     pcm, cps = f.compute_phase_correlation(img1, img2, return_cross_power=True,
                                            apply_periodic_decomp=False, lowpass=True)
     pcm_old, cps_old = _old_surface(fft_module, f, img1, img2)
-    assert np.array_equal(pcm, pcm_old)
-    assert np.array_equal(cps, cps_old)          # ±0 은 같은 값 — 버리는 칸의 부호만 다를 수 있다
+    eps = np.finfo(np.float64).eps
+    assert np.abs(pcm - pcm_old).max() <= 8 * eps * pcm_old.max()
+    assert np.abs(cps - cps_old).max() <= 8 * eps          # |cps| <= 1; 버리는 칸은 둘 다 0
 
 
 def test_the_lowpass_path_reads_only_the_bins_it_keeps(fft_module):
