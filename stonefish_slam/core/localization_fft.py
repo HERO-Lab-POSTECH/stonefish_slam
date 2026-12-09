@@ -8,6 +8,8 @@ Based on: "Fourier-based Registration for Robust Forward-looking Sonar Mosaicing
 Completely independent module - no ROS2 or ICP dependencies.
 """
 
+import functools
+import os
 import numpy as np
 from scipy.interpolate import interp1d
 import scipy.fft as _sfft
@@ -15,6 +17,55 @@ from typing import Tuple, Dict, Any, Optional
 import warnings
 
 from stonefish_slam.utils.sonar import OculusProperty
+
+
+def usable_cpu_count(cgroup_root: str = '/sys/fs/cgroup', proc_cgroup: str = '/proc/self/cgroup',
+                     affinity: Optional[int] = None) -> int:
+    """CPUs this process can keep busy at once: its CPU affinity, capped by a CFS quota.
+
+    The worker count of every scipy.fft call here. `workers=-1` means `os.cpu_count()`, every CPU
+    of the host. Held to fewer by a CPU quota (`docker run --cpus=N`, a systemd CPUQuota), that many
+    threads spend the quota early in each period and the kernel then stops every thread of the
+    group — the navigation output and the middleware threads too — until the next period. Offline at
+    1 CPU (krit tracks/throughput.md) the FFT seed took twice as long with the host's 28 threads as
+    with one, the numbers bit for bit the same (pocketfft gives each 1-D transform to one thread).
+
+    The quota is the cgroup v2 `cpu.max` of this process's cgroup and of each ancestor, the smallest
+    one, rounded down (a fractional CPU is left to the other threads), one at least.
+    ponytail: cgroup v1 (`cpu.cfs_quota_us`) is not read — there the affinity alone counts, as
+    before this function; read the v1 cpu controller's quota if a v1 host runs the node under one.
+
+    Args:
+        cgroup_root: where the cgroup v2 hierarchy is mounted.
+        proc_cgroup: this process's cgroup membership (`0::<path>` on cgroup v2).
+        affinity: CPUs in the affinity mask; None reads `os.sched_getaffinity(0)`.
+
+    Returns:
+        int: the worker count, >= 1.
+    """
+    n = len(os.sched_getaffinity(0)) if affinity is None else int(affinity)
+    try:
+        with open(proc_cgroup) as f:
+            path = next((line[3:].strip() for line in f if line.startswith('0::')), None)
+    except OSError:
+        path = None
+    if path is not None:
+        parts = [p for p in path.split('/') if p]
+        for depth in range(len(parts), -1, -1):
+            try:
+                with open(os.path.join(cgroup_root, *parts[:depth], 'cpu.max')) as f:
+                    quota, period = f.read().split()[:2]
+                if quota != 'max':
+                    n = min(n, int(quota) // int(period))
+            except (OSError, ValueError, ZeroDivisionError):
+                continue
+    return max(1, n)
+
+
+@functools.lru_cache(maxsize=None)
+def _fft_workers() -> int:
+    """`usable_cpu_count()`, read once per process."""
+    return usable_cpu_count()
 
 
 class FFTLocalizer:
@@ -77,7 +128,8 @@ class FFTLocalizer:
         self.verbose = verbose
 
         if self.verbose:
-            print(f"[FFTLocalizer] Initialized with verbose=True, tilt={oculus.tilt_angle_deg}°", flush=True)
+            print(f"[FFTLocalizer] Initialized with verbose=True, tilt={oculus.tilt_angle_deg}°, "
+                  f"fft workers={_fft_workers()}", flush=True)
 
         # Rotation erosion mask parameters
         self.rot_erosion_iterations = rot_erosion_iterations
@@ -456,7 +508,7 @@ class FFTLocalizer:
         v[:, -1] += u[:, 0] - u[:, -1]    # Right col: left - right
 
         # Step 2: Solve Poisson equation via FFT
-        v_fft = _sfft.fft2(v, workers=-1)
+        v_fft = _sfft.fft2(v, workers=_fft_workers())
 
         q = np.arange(M).reshape(M, 1)
         r = np.arange(N).reshape(1, N)
@@ -467,7 +519,7 @@ class FFTLocalizer:
         s_fft[0, 0] = 0  # DC component is zero
 
         # Step 3: Periodic = original - smooth
-        s = np.real(_sfft.ifft2(s_fft, workers=-1))
+        s = np.real(_sfft.ifft2(s_fft, workers=_fft_workers()))
         return u - s
 
     def compute_phase_correlation(self,
@@ -500,26 +552,32 @@ class FFTLocalizer:
         # Compute 2D FFT (no fftshift - standard phase correlation)
         # scipy.fft 는 numpy.fft 와 같은 결과를 내면서 스레드를 쓴다 — 1028x1422
         # 에서 49.9 → 3.9 ms (실측 2026-09-02). 회전 후보 K 개마다 도는 변환이라
-        # 이 한 줄이 K=9 의 온라인 성립 여부를 갈랐다.
+        # 이 한 줄이 K=9 의 온라인 성립 여부를 갈랐다. 스레드 수는 이 프로세스가 쓸 수
+        # 있는 CPU 수다(`usable_cpu_count` — 호스트 CPU 수만큼 띄우면 CPU 몫에서 느려진다).
         # f1 이 주어지면 img1 의 변환을 건너뛴다. 회전 후보 K 개를 시험하는 동안
         # img1 쪽은 한 번도 바뀌지 않으므로 K-1 회가 순수 낭비다.
-        F1 = _sfft.fft2(img1, workers=-1) if f1 is None else f1
-        F2 = _sfft.fft2(img2, workers=-1)
+        F1 = _sfft.fft2(img1, workers=_fft_workers()) if f1 is None else f1
+        F2 = _sfft.fft2(img2, workers=_fft_workers())
 
-        # Compute cross power spectrum
-        cross_power = F1 * np.conj(F2)
+        # Cross power spectrum, normalized (phase correlation)
+        eps = 1e-10
         # 고주파(스페클) 억제. 병진 경로에서만 호출자가 켠다 — 회전 경로에
         # 거는 것은 측정된 적이 없다.
         if lowpass and self.trans_lowpass > 0.0:
-            cross_power = cross_power * self._lowpass_mask(cross_power.shape)
-
-        # Normalize (phase correlation)
-        eps = 1e-10
-        cross_power_spectrum = cross_power / (np.abs(cross_power) + eps)
+            # 마스크가 남기는 칸(0.5 에서 약 20 %)에서만 만들고 정규화한다. 버리는 칸은 마스크를
+            # 곱하면 어차피 0 이다. 남기는 칸의 셈은 전체 식과 같은 순서라 값이 칸마다 같고,
+            # 버리는 칸은 +0 이다(전체 식은 ±0 — 역변환 뒤 abs 가 지운다).
+            idx, keep = self._lowpass_index(F2.shape)
+            cross = F1.ravel()[idx] * np.conj(F2.ravel()[idx]) * keep
+            cross_power_spectrum = np.zeros(F2.shape, dtype=cross.dtype)
+            cross_power_spectrum.ravel()[idx] = cross / (np.abs(cross) + eps)
+        else:
+            cross_power = F1 * np.conj(F2)
+            cross_power_spectrum = cross_power / (np.abs(cross_power) + eps)
 
         # Inverse FFT to get PCM
         # fftshift applied AFTER ifft2 for peak detection at center
-        pcm = _sfft.ifft2(cross_power_spectrum, workers=-1)
+        pcm = _sfft.ifft2(cross_power_spectrum, workers=_fft_workers())
         pcm = np.abs(pcm)
         pcm = np.fft.fftshift(pcm)
 
@@ -1050,6 +1108,17 @@ class FFTLocalizer:
             self._lp_cache[shape] = m
         return m
 
+    def _lowpass_index(self, shape):
+        """`_lowpass_mask` 가 남기는 칸의 평탄 색인과 그 칸의 마스크 값(1.0), 모양마다 한 번 만든다."""
+        key = ('index', shape)
+        hit = self._lp_cache.get(key)
+        if hit is None:
+            m = self._lowpass_mask(shape)
+            idx = np.flatnonzero(m)
+            hit = (idx, m.ravel()[idx])
+            self._lp_cache[key] = hit
+        return hit
+
     def _trans_prep(self, padded):
         """병진 상관 직전 전처리 — 정규화 + (선택) CLAHE + (선택) 창함수."""
         import cv2                                    # 이 파일 관행: 메서드 안 지역 import
@@ -1091,7 +1160,7 @@ class FFTLocalizer:
         n1 = self._trans_prep(p1)
         return {
             'img1_norm': n1,
-            'f1': _sfft.fft2(n1, workers=-1),
+            'f1': _sfft.fft2(n1, workers=_fft_workers()),
             'img2_padded': p2,
             'center': (h - 1 + pad, w // 2 + pad),
         }
@@ -1105,7 +1174,9 @@ class FFTLocalizer:
         """
         Estimate translation between two Cartesian sonar images.
 
-        Uses phase correlation in Cartesian domain with rotation compensation.
+        Uses phase correlation in Cartesian domain with rotation compensation:
+        `translation_surface` builds the correlation surface, `translation_from_surface`
+        reads the shift off it.
 
         Args:
             img1_cart: First Cartesian image
@@ -1115,7 +1186,9 @@ class FFTLocalizer:
                 rotation hypothesis that may be discarded — `peak_value` is the maximum
                 of the correlation surface and is taken *before* refinement, so the score
                 is identical either way while the 100x-upsampled DFT is not paid for.
-                The chosen hypothesis is re-run with refine=True.
+                `estimate_transform` refines the chosen hypothesis' surface without
+                correlating it again.
+            prep: `prepare_translation` output, shared by the hypotheses of one pair.
 
         Returns:
             dict with keys:
@@ -1125,7 +1198,23 @@ class FFTLocalizer:
                 'variance_y': float (meters^2)
                 'success': bool
         """
+        pcm, cross_power = self.translation_surface(img1_cart, img2_cart, rotation, prep=prep)
+        return self.translation_from_surface(pcm, cross_power, refine=refine)
 
+    def translation_surface(self,
+                            img1_cart: np.ndarray,
+                            img2_cart: np.ndarray,
+                            rotation: float = 0.0,
+                            prep: dict = None) -> Tuple[np.ndarray, np.ndarray]:
+        """Phase-correlation surface of two Cartesian images under one rotation hypothesis.
+
+        The costly half of `estimate_translation`: rotation compensation, normalisation and
+        the two FFTs of `compute_phase_correlation`.
+
+        Returns:
+            tuple: (pcm, cross_power) — the fftshifted correlation surface and the normalised
+            cross power spectrum (the DFT refinement reads the latter).
+        """
         if prep is None:
             # Apply erosion mask
             img1_masked = self.apply_erosion_mask(
@@ -1199,6 +1288,17 @@ class FFTLocalizer:
             f1=prep['f1'] if prep is not None else None,
             lowpass=True
         )
+        return pcm, cross_power
+
+    def translation_from_surface(self,
+                                 pcm: np.ndarray,
+                                 cross_power: np.ndarray,
+                                 refine: bool = True) -> Dict[str, Any]:
+        """The shift read off a `translation_surface`: peak, optional subpixel and variance, metres.
+
+        Returns:
+            the `estimate_translation` dict.
+        """
         row_offset, col_offset, peak_value = self.detect_peak(
             pcm, subpixel=refine,
             cross_power_spectrum=cross_power if refine else None)
@@ -1304,19 +1404,22 @@ class FFTLocalizer:
         elif candidates:
             # 점수만 필요한 동안은 서브픽셀 보간을 끈다 — peak_value 는 보간 전에
             # 정해지므로 선택 결과가 같고, 버릴 후보 K-1 개에 100배 업샘플 DFT 를
-            # 물리지 않는다. 이긴 후보만 refine=True 로 한 번 더 푼다.
+            # 물리지 않는다. 이긴 후보만 refine=True 로 보간한다.
             # 회전과 무관한 준비 작업(두 이미지의 침식 마스크·패딩, img1 의 CLAHE 와
             # 2D 변환)을 한 번만 한다. 후보마다 다시 하면 K-1 회가 낭비다.
+            # 이긴 가설의 상관면을 들고 있다가 보간만 한다 — 같은 상관을 다시 하면 같은 면이
+            # 나오므로 위상상관이 K + 1 번이 아니라 K 번이다.
             prep = self.prepare_translation(img1_cart, img2_cart)
-            best_rot = best_peak = best_var = None
+            best_rot = best_peak = best_var = best_surface = None
             best_score = -np.inf
             for cand_rot, cand_peak, cand_var in candidates:
-                score = self.estimate_translation(
-                    img1_cart, img2_cart, cand_rot, refine=False, prep=prep)['peak_value']
+                surface = self.translation_surface(img1_cart, img2_cart, cand_rot, prep=prep)
+                score = self.translation_from_surface(*surface, refine=False)['peak_value']
                 if score > best_score:
                     best_score, best_rot, best_peak, best_var = score, cand_rot, cand_peak, cand_var
+                    best_surface = surface
             rot_peak, var_theta = best_peak, best_var
-            trans_result = self.estimate_translation(img1_cart, img2_cart, best_rot, prep=prep)
+            trans_result = self.translation_from_surface(*best_surface, refine=True)
             rotation = self.yaw_from_bearing(best_rot)
             if self.verbose:
                 print(f"[FFT] Rotation {rotation:.2f}° chosen from {len(candidates)} candidates "
