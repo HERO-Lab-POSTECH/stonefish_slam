@@ -588,3 +588,44 @@ def test_frames_waiting_for_the_altimeter_when_navigation_jumps_back_are_dropped
     node._release_paired_frames()
     # (the first message after the jump, 10.0 s, is the stray PoseBuffer's rule ignores)
     assert node.got == [(10 * SEC + 250_000_000, 8.0, 10 * SEC + 15 * STEP)]
+
+
+def _stream_end(wake):
+    """The end of a recording through the node's real sonar callback, pairer (core/lignav.py),
+    altimeter wait and, with `wake`, the guard condition the navigation and altimeter readers fire
+    (_input_arrived). The sonar arrives at its stamps; navigation 0.3 s and the altimeter 0.5 s
+    after theirs, so the last frames wait for both when the sonar stops (19.97 s). Returns the
+    stamps that reached the SLAM callback, and the frames."""
+    node = _wait_node()
+    node.nav_pairer = _lignav.SonarNavPairer(node._paired, max_gap_s=0.5)
+    ns = {"_stamp_to_ns": lambda s: s}
+    sonar_cb = types.MethodType(_lift("core/slam.py", "_sonar_callback", dict(ns)), node)
+    arrived = types.MethodType(_lift_if("core/slam.py", "_input_arrived", dict(ns)) or (lambda self: None), node)
+    node._input_gc = types.SimpleNamespace(trigger=arrived if wake else (lambda: None))
+    frames = list(range(10 * SEC + 13_000_000, 20 * SEC, 55_000_000))
+    events = [(t, 1, "sonar", t) for t in frames]
+    events += [(t + 300_000_000, 0, "nav", t) for t in range(10 * SEC, 21 * SEC, STEP)]
+    events += [(t + 500_000_000, 2, "alt", (t, m)) for t, m in ALTITUDE]
+    for _, _, kind, x in sorted(events):
+        if kind == "sonar":
+            sonar_cb(_frame(x))
+        elif kind == "nav":
+            node._nav_inbox.push(x, gtsam.Pose3(), x)
+            node._input_gc.trigger()                     # as _nav_callback does
+        else:
+            _altimeter(node, *x)                         # fires node._input_gc itself
+    return [t for t, _, _ in node.got], frames, node
+
+
+def test_frames_waiting_when_the_sonar_stops_go_once_navigation_and_the_altimeter_reach_them():
+    """The last frames of a recording wait for navigation (pairer) and for the altimeter after the
+    last sonar frame. Pairing and release ran only in the sonar callback, so nothing set them free:
+    which of them went on depended on whether navigation and the altimeter beat the last frame —
+    the keyframe 1-CPU fx1c-r1 never processed (12-09, P5‴ r1: 412 against 413). The readers now
+    wake the pairing and the release (_input_arrived), and every frame goes on, in order."""
+    got, frames, node = _stream_end(wake=True)
+    assert got == frames, f"{len(frames) - len(got)} frames left waiting at the end of the stream"
+    assert node.nav_pairer.pending == 0 and not node._frames_waiting_altitude
+    stuck, _, _ = _stream_end(wake=False)                # the path before: sonar callbacks only
+    assert len(stuck) < len(frames)
+
