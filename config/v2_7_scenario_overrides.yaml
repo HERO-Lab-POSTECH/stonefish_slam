@@ -46,12 +46,11 @@
     # would turn into dropped frames. Linear interpolation across a gap g errs by at most
     # a*g^2/8 for an acceleration a: at 0.5 s and an (assumed) 0.5 m/s^2 that is 1.6 cm, far
     # below the 0.6 m/s * 0.05 s = 3 cm of the stale pair it replaces; longer dropouts drop the
-    # frame instead of inventing a path. sync_queue_size is the most sonar frames held while
-    # /lig_nav is behind, and the odometry history depth: a keyframe blocks the executor for
-    # a while and 20 messages of 100 Hz are only 0.2 s. The two bags are played by two
-    # `ros2 bag play` processes, so either stream can lead by seconds (the 63 GB kaist bag
-    # seeks slowly; the bags' starts differ by 0.3 s); 1000 messages = 10 s of /lig_nav.
-    sync_queue_size: 1000
+    # frame instead of inventing a path. The two bags are played by two `ros2 bag play`
+    # processes, so either stream can lead by seconds (the 63 GB kaist bag seeks slowly; the
+    # bags' starts differ by 0.3 s): a frame waits while newer frames span less than the
+    # pairer's 30 s navigation history (the count bound sync_queue_size, 1000 here, went on
+    # 2026-12-08 — tracks/spread.md).
     # The v2.7 FLS looks 10 deg below the horizon, not slam.yaml's 30 (tilt30 programme). Three
     # sources: (1) 김민종's v2.7 stonefish_description/data/robots/bluerov2/bluerov2.scn:276, FLS
     # rpy 1.39626 rad = 10 deg down; (2) his v2.7 slam.py:118 default sonar.sonar_tilt_deg = 10.0;

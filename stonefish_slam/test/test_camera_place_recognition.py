@@ -328,7 +328,7 @@ def test_the_navigation_pairing_answers_poses_inside_its_history(load_module):
     """SonarNavPairer.pose_at: the camera input's image attitude and D come from the same navigation
     samples the keyframes are paired with — interpolated inside the history, None outside."""
     m = load_module('stonefish_slam/core/lignav.py', 'lignav_under_test')
-    pr = m.SonarNavPairer(lambda *a: None, max_gap_s=1.0, max_pending=10)
+    pr = m.SonarNavPairer(lambda *a: None, max_gap_s=1.0)          # history by stamps (tracks/spread.md)
     assert pr.pose_at(0) is None
     pr.add_nav(0, gtsam.Pose3(gtsam.Rot3.Ypr(0.0, 0.02, 0.0), gtsam.Point3(0, 0, 0)))
     pr.add_nav(1_000_000_000, gtsam.Pose3(gtsam.Rot3.Ypr(0.2, 0.02, 0.0), gtsam.Point3(1, 2, 0)))

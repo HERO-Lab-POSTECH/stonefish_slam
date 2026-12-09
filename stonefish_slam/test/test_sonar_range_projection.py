@@ -166,8 +166,6 @@ def polar_extractor(load_module):
 
         def make(row, col, projection="altitude", tilt_deg=30.0, altitude=6.4):
             fe = module.FeatureExtraction.__new__(module.FeatureExtraction)
-            fe.frame_count = 0
-            fe.skip = 1
             fe.threshold = 0
             fe.alg = "SOCA"
             fe.range_min, fe.range_max = 0.1, 30.0

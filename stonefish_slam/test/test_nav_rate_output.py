@@ -185,8 +185,14 @@ def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
     sub = next(n for n in ast.walk(func) if isinstance(n, ast.Assign)
                and any(getattr(t, "attr", None) == "odom_sub" for t in n.targets))
     keywords = {k.arg: ast.unparse(k.value) for k in sub.value.keywords}
-    assert keywords.get("callback_group") == "MutuallyExclusiveCallbackGroup()"
-    assert keywords.get("qos_profile") == "odom_qos_profile"
+    assert keywords.get("callback_group") == "navigation_group"
+    assert "navigation_group = MutuallyExclusiveCallbackGroup()" in ast.unparse(func)
+    assert keywords.get("qos_profile") == "input_qos_profile"
+    # the group's only other member is the altimeter (cheap; test_keyframe_choice.py)
+    members = [n for n in ast.walk(func) if isinstance(n, ast.keyword) and n.arg == "callback_group"
+               and ast.unparse(n.value) == "navigation_group"]
+    assert len(members) == 2 and "self._altitude_callback, input_qos_profile, callback_group=navigation_group" \
+        in ast.unparse(func)
     readers = [n for n in ast.walk(func) if isinstance(n, ast.Call)
                and (getattr(n.func, "id", None) == "Subscriber" or getattr(n.func, "attr", None) == "create_subscription")
                and "odom_topic" in [ast.unparse(a) for a in n.args]]
@@ -194,18 +200,21 @@ def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
 
 
 def test_main_spins_one_thread_per_callback_group():
+    """The default group (sonar, keyframe choice), navigation (output, altimeter), keyframe processing,
+    and the camera loop source's images when it is on."""
     tree = _slam_tree()
-    groups = [k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "callback_group"]
-    assert len(groups) == 1, "one group besides the node's default; main() counts on it"
-    # the camera loop source's two subscriptions share one group of their own: a third thread when it
-    # is on, or its images wait for the turns of the other two (core/camera_loop_input.py)
+    groups = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+              and getattr(n.func, "id", None) == "MutuallyExclusiveCallbackGroup"]
+    assert len(groups) == 2, "two groups besides the node's default in slam.py; main() counts on them"
+    # the camera loop source's two subscriptions share one group of their own: a fourth thread when it
+    # is on, or its images wait for the turns of the other three (core/camera_loop_input.py)
     cam = ast.parse((PKG / "core" / "camera_loop_input.py").read_text(encoding="utf-8"))
     made = [n for n in ast.walk(cam) if isinstance(n, ast.Call)
             and ast.unparse(n.func) == "MutuallyExclusiveCallbackGroup"]
     used = [ast.unparse(k.value) for k in ast.walk(cam) if isinstance(k, ast.keyword) and k.arg == "callback_group"]
     assert len(made) == 1 and used == ["group", "group"]
     calls = [n for n in ast.walk(_func(tree, "main")) if isinstance(n, ast.Call)]
-    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=2 if node.camera_loop is None else 3)"
+    assert any(ast.unparse(c) == "MultiThreadedExecutor(num_threads=3 if node.camera_loop is None else 4)"
                for c in calls)
     assert not any(ast.unparse(c.func) == "rclpy.spin" for c in calls)
     assert any(ast.unparse(c.func) == "executor.shutdown" for c in calls), \
@@ -305,7 +314,8 @@ def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_or
     got = []
     node = types.SimpleNamespace(
         odom_type="odometry", _nav_inbox=NavInbox(10 ** 18), _publish_nav_rate_pose=lambda *a: None,
-        nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None))
+        nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None),
+        _release_paired_frames=lambda: None)
     n = 20000
     consuming = threading.Event()
 
