@@ -33,9 +33,9 @@
     # Sonar + navigation pairing interpolates the pose at the sonar stamp (core/lignav.py SonarNavPairer), both odom_types.
     sync_max_delay: 0.5        # s, the widest spacing of the two navigation samples around a sonar frame;
                                # wider -> the nearer sample is held if within this, else the frame is dropped.
-    sync_queue_size: 20        # the most sonar frames held while the navigation stream is behind.
-                               # lignav: sonar frames held while /lig_nav is behind. Odom history depth too.
-                               # [INSTR] sync logs the real pair offsets. v2.7 profile: 1000
+                               # A frame waits for navigation while newer frames span less than the
+                               # navigation history (30 s of stamps); no count bound (tracks/spread.md).
+                               # [INSTR] sync logs the real pair offsets.
     altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude
 
     # ==================== Module switches ====================
@@ -81,7 +81,8 @@
       resolution: 0.5  # point-cloud downsampling leaf size (m)
       radius: 1.0      # outlier-rejection radius (m)
       min_points: 5    # outlier-rejection min neighbours
-      skip: 5          # process every Nth frame
+      # (no skip: features are extracted on the frames the keyframe test picks, from the frame
+      #  itself — "every Nth frame received" made keyframes depend on frame losses, tracks/spread.md)
     visualization:
       coordinates: 'cartesian'
       radius: 2.0

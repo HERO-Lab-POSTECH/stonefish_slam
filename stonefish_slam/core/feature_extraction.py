@@ -36,7 +36,6 @@ class FeatureExtraction:
         self.resolution = 0.5
         self.outlier_filter_radius = 1.0
         self.outlier_filter_min_points = 5
-        self.skip = 5
 
         # Stonefish FLS sonar parameters (loaded from YAML)
         self.horizontal_fov = None
@@ -48,8 +47,10 @@ class FeatureExtraction:
         self.sonar_tilt_deg = None
         self.sonar_tilt_rad = None
 
-        # Frame counter for skip
-        self.frame_count = 0
+        # No frame-skipping counter: which frames are extracted is the caller's decision, made from
+        # the frame itself. "Every Nth frame received" (filter.skip, removed 2026-12-08) made the
+        # keyframes depend on how many frames reached the node, so the same input gave different
+        # keyframes and loops run to run (tracks/spread.md).
 
         # CV bridge
         self.BridgeInstance = cv_bridge.CvBridge()
@@ -80,7 +81,6 @@ class FeatureExtraction:
         self.resolution = self.node.get_parameter('filter.resolution').get_parameter_value().double_value
         self.outlier_filter_radius = self.node.get_parameter('filter.radius').get_parameter_value().double_value
         self.outlier_filter_min_points = self.node.get_parameter('filter.min_points').get_parameter_value().integer_value
-        self.skip = self.node.get_parameter('filter.skip').get_parameter_value().integer_value
 
         # Visualization parameters
         self.coordinates = self.node.get_parameter('visualization.coordinates').get_parameter_value().string_value
@@ -139,15 +139,9 @@ class FeatureExtraction:
         Returns:
             tuple: `(points, peak_locs)` — points is the Nx2 float array
             `extract_features` returns; peak_locs is the Nx2 int array of
-            `[row, col]` (`np.argwhere` order). Both are empty on a skipped or
-            featureless frame.
+            `[row, col]` (`np.argwhere` order). Both are empty on a featureless frame.
         '''
         empty = (np.zeros((0, 2), dtype=np.float32), np.zeros((0, 2), dtype=np.int64))
-
-        # Skip frames
-        self.frame_count += 1
-        if self.frame_count % self.skip != 0:
-            return empty
 
         # Decode the image (supports both Image and CompressedImage; sensor_msgs
         # is imported lazily to keep this module path-loadable without ROS)
