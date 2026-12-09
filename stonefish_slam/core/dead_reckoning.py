@@ -18,6 +18,7 @@ from stonefish_slam.core.depth import P_ATM_PA, dvl_body_rotation, pressure_to_d
 from stonefish_slam.core.lignav import SonarNavPairer
 from stonefish_slam.core.nav_covariance import DeadReckoningCovariance, step_displacement, velocity_cov_body
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, r2g
+from stonefish_slam.utils.topics import publisher_counts
 from stonefish_slam.utils.visualization import ros_colorline_trajectory
 
 
@@ -179,6 +180,11 @@ class DeadReckoningNode(Node):
             qos
         )
 
+        # Publishers and connectable publishers per input, logged once at the first DVL step
+        # (`[INSTR] inputs`, utils/topics.py; the bag players start after the node).
+        self._input_topics = [('imu', imu_topic, inputs_qos), ('dvl', dvl_topic, inputs_qos),
+                              ('pressure', pressure_topic, qos)]
+
         # Ground truth odometry subscriber for comparison — opt-in, log only
         self.latest_odometry_gt = None
         self.odometry_gt_sub = None
@@ -227,6 +233,9 @@ class DeadReckoningNode(Node):
 
     def _dvl_with_attitude(self, dvl_msg: DVL, imu_pose: gtsam.Pose3, _nearest_imu: Imu) -> None:
         """The pairer's output: a DVL sample and the IMU attitude interpolated at its stamp."""
+        if self._input_topics is not None:                  # once, at the first step
+            self.get_logger().info("[INSTR] inputs " + publisher_counts(self, self._input_topics))
+            self._input_topics = None
         self.callback(imu_pose.rotation(), dvl_msg)
 
     def callback(self, imu_attitude: gtsam.Rot3, dvl_msg: DVL) -> None:

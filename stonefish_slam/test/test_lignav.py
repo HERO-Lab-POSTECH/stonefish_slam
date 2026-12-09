@@ -299,3 +299,104 @@ def test_a_frame_is_given_up_once_newer_frames_span_the_navigation_history(ligna
     for i in range(2, 201):
         pairer.add_nav(10 * SEC + i * SEC // 100, _nav_pose(10.0 + 0.01 * i))
     assert [e[0] for e in emitted] == frames[3:] + [late]
+
+
+def _pass(pairer, start_s, seconds, tag):
+    """One pass of a recording: navigation 50 Hz, sonar every third sample (16.7 Hz), 5 ms after it."""
+    for k in range(int(seconds * 50)):
+        t = start_s * SEC + k * 20_000_000
+        pairer.add_nav(t, _nav_pose(t * 1e-9), payload=t)
+        if k % 3 == 0:
+            pairer.add_sonar(t + 5_000_000, (tag, t + 5_000_000))
+
+
+def _played_twice(lignav, navigation_first):
+    """The same recording played again without restarting the node (rev-spread probe p1). The
+    first pass ends with two frames newer than every navigation sample, waiting."""
+    emitted = []
+    pairer = lignav.SonarNavPairer(lambda sonar, pose, payload: emitted.append(sonar), max_gap_s=0.5)
+    _pass(pairer, 100, 60, 'first')
+    pairer.add_sonar(160 * SEC + 10_000_000, ('first', 'tail'))
+    pairer.add_sonar(160 * SEC + 40_000_000, ('first', 'tail2'))
+    assert pairer.pending == 2
+    first = len(emitted)
+    if navigation_first:                           # two samples: PoseBuffer tells the jump
+        pairer.add_nav(100 * SEC, _nav_pose(100.0), payload=0)
+        pairer.add_nav(100 * SEC + 20_000_000, _nav_pose(100.02), payload=0)
+    _pass(pairer, 100, 60, 'second')
+    return emitted[first:], pairer
+
+
+def test_frames_waiting_when_navigation_time_jumps_back_are_dropped_and_the_new_pass_is_paired(lignav):
+    """Navigation jumps back first, while the first pass's last frames wait. 42d61eb kept them at
+    the head of the queue, compared only with the newest frame they were never dropped, and
+    nothing of the second pass came out (0 of 1000; the queue grew without bound)."""
+    second, pairer = _played_twice(lignav, navigation_first=True)
+    assert pairer.stats['dropped_timeback'] == 2 and pairer.stats['dropped_overflow'] == 0
+    # the first frame (100.005 s) lies before navigation's second sample: PoseBuffer ignores the
+    # first sample behind its history, so no navigation brackets it (dropped_old)
+    assert [e[0] for e in second] == ['second'] * 999, "the second pass is paired, in order"
+    assert pairer.stats['dropped_old'] == 1
+
+
+def test_a_new_pass_whose_sonar_jumps_back_first_drops_the_waiting_frames_too(lignav):
+    """The sonar jumps back first: its first frame is more than the history away from the waiting
+    ones (stamps alone, in either direction) and drops them."""
+    second, pairer = _played_twice(lignav, navigation_first=False)
+    assert pairer.stats['dropped_overflow'] == 2 and pairer.stats['dropped_timeback'] == 0
+    assert [e[0] for e in second] == ['second'] * 999 and pairer.stats['dropped_old'] == 1
+
+
+def test_a_frame_stamped_far_in_the_future_does_not_hold_the_frames_behind_it(lignav):
+    """One frame stamped an hour ahead (rev-spread probe p4) waited at the head for navigation that
+    would come in an hour, and every frame behind it with it: 100 of 1001 emitted. It is dropped
+    once a frame more than the navigation history away from it comes."""
+    emitted = []
+    pairer = lignav.SonarNavPairer(lambda sonar, pose, payload: emitted.append(sonar), max_gap_s=0.5)
+    for k in range(3000):
+        t = 100 * SEC + k * 20_000_000
+        pairer.add_nav(t, _nav_pose(t * 1e-9), payload=t)
+        if k % 3 == 0:
+            if k == 300:
+                pairer.add_sonar(t + 3600 * SEC, 'bad')
+            pairer.add_sonar(t + 5_000_000, k)
+    assert 'bad' not in emitted and len(emitted) >= 998
+    assert pairer.pending <= 1
+
+
+def test_the_stream_clock_tells_time_going_back_as_the_pose_buffer_does(lignav):
+    clock = lignav.StreamClock(30 * SEC, 'test')
+    assert clock.advance(100 * SEC) == 'new' and clock.first_ns == 100 * SEC
+    for k in range(1, 400):
+        assert clock.advance(100 * SEC + k * SEC // 10) == 'new'
+    newest = clock.newest_ns
+    assert clock.advance(newest) == 'late', "a repeat"
+    assert clock.advance(newest - 5 * SEC) == 'late', "a late message within the history"
+    assert clock.advance(newest - 4 * SEC) == 'late', "late messages in a row within the history"
+    assert clock.advance(10 * SEC) == 'late', "one stray stamp behind the whole history"
+    assert clock.newest_ns == newest
+    assert clock.advance(10 * SEC + SEC // 10) == 'back', "a second one in a row, newer: time went back"
+    assert clock.newest_ns == clock.first_ns == 10 * SEC + SEC // 10
+    assert clock.advance(10 * SEC + SEC // 5) == 'new'
+
+
+def test_a_short_history_tells_a_jump_back_from_its_first_stamp(lignav):
+    """While less than the history has come, the whole history starts at the first stamp."""
+    clock = lignav.StreamClock(30 * SEC, 'test')
+    for k in range(50):                                        # 5 s of stamps from 100 s
+        clock.advance(100 * SEC + k * SEC // 10)
+    assert clock.advance(99 * SEC) == 'late' and clock.advance(99 * SEC + 1) == 'back'
+
+
+def test_an_unstamped_source_is_warned_about_once(lignav):
+    import logging
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger("lignav").addHandler(handler)
+    try:
+        clock = lignav.StreamClock(30 * SEC, 'altimeter')
+        assert [clock.advance(0) for _ in range(5)] == ['new'] + ['late'] * 4
+    finally:
+        logging.getLogger("lignav").removeHandler(handler)
+    assert sum("stamped 0" in r.getMessage() for r in records) == 1

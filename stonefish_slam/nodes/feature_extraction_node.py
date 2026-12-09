@@ -52,6 +52,9 @@ class FeatureExtractionNode(Node):
         self.declare_parameter('filter.radius', 1.0)
         self.declare_parameter('filter.min_points', 5)
         # (filter.skip went on 2026-12-08: this standalone node now extracts every frame)
+        # ponytail: CFAR on every frame (18 Hz) is about five times the work it did with skip 5. Its
+        # only user is feature_extraction_standalone.launch.py (docs; no script or pipeline runs it,
+        # grep 12-09). Upgrade path if one does: a frame interval by stamp, not by count.
 
         # Visualization parameters (defaults match config/slam.yaml: visualization.*)
         self.declare_parameter('visualization.coordinates', 'cartesian')

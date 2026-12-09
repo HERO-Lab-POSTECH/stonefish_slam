@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+import types
 from collections import deque
 import numpy as np
 import yaml
@@ -26,8 +27,8 @@ from stonefish_slam.utils.io import CodeTimer
 from stonefish_slam.utils.conversions import g2n, g2r, n2g, n2r, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_constraints
 from stonefish_slam.core.factor_graph import FactorGraph
-from stonefish_slam.core.lignav import LIGnavAnchor, NavInbox, SonarNavPairer, lignav_local_pose3
-from stonefish_slam.core.localization import Localization
+from stonefish_slam.core.lignav import LIGnavAnchor, NavInbox, SonarNavPairer, StreamClock, lignav_local_pose3
+from stonefish_slam.core.localization import Localization, is_keyframe
 from stonefish_slam.core.loop_closure import LoopClosure
 from scipy.stats import chi2
 from stonefish_slam.core.nav_covariance import agreement_d2, increment_position_covariance
@@ -46,7 +47,7 @@ from stonefish_slam.core.semantic import (
 from stonefish_slam.cpp import pcl
 from stonefish_slam.utils.topics import (
     LOCALIZATION_ODOM_TOPIC, SLAM_CLOUD_TOPIC, SLAM_CONSTRAINT_TOPIC,
-    SLAM_NS, SLAM_ODOM_TOPIC, SLAM_POSE_TOPIC, SLAM_TRAJ_TOPIC)
+    SLAM_NS, SLAM_ODOM_TOPIC, SLAM_POSE_TOPIC, SLAM_TRAJ_TOPIC, publisher_counts)
 
 
 def _stamp_to_ns(stamp) -> int:
@@ -349,14 +350,18 @@ class SLAMNode(Node):
         self.altitude_m = None
         self._altitude_history = deque()      # (stamp_ns, metres) of the valid samples, increasing stamps
         self._altitude_lock = threading.Lock()
-        self._altitude_seen_ns = None         # the newest altimeter message stamp, valid value or not
-        self._altitude_interval_min_ns = None  # the shortest interval between altimeter messages seen
+        self._altitude_clock = None           # the altimeter's message stamps, valid value or not (StreamClock)
         # Paired frames waiting until no altimeter sample at or before their stamp can still arrive
-        # (_release_paired_frames), oldest first; and how often the altimeter was found stalled.
+        # (_release_paired_frames), oldest first; how often the altimeter was found stalled; and the
+        # frames dropped because navigation's time jumped back past them.
         self._frames_waiting_altitude = deque()
-        self.altitude_wait_stats = {'stalled': 0, 'stall_wait_max_s': 0.0}
+        self.altitude_wait_stats = {'stalled': 0, 'stall_wait_max_s': 0.0, 'dropped_timeback': 0}
         # Keyframes chosen by the sonar callback, waiting for keyframe processing (its own
         # callback group, _process_next_keyframe), oldest first.
+        # ponytail: unbounded. A node whose processing is slower than keyframes come (the vehicle's
+        # computer, a heavy loop search) falls behind without limit — memory and output latency
+        # grow; a bound would again drop keyframes by load. The limit for the vehicle is the
+        # operator's decision (rev-spread, 12-09).
         self._keyframes_waiting = deque()
         self._last_chosen = None              # the last keyframe chosen (is_keyframe's reference)
         self.keyframe_altitude = None         # the altitude of the keyframe being processed
@@ -407,6 +412,14 @@ class SLAMNode(Node):
         keyframe_translation = self.get_parameter('keyframe_translation').value
         keyframe_rotation = self.get_parameter('keyframe_rotation').value
         keyframe_max_ang_vel = self.get_parameter('keyframe_max_angular_vel').value
+
+        # The motion test of the sonar-side keyframe choice (localization.is_keyframe) reads these
+        # alone, in every mode: mapping-only mode has no Localization, and without the test it took
+        # every 18 Hz frame with features as a keyframe (rev-spread, 12-09).
+        self.keyframe_criteria = types.SimpleNamespace(
+            keyframe_duration=keyframe_duration, keyframe_duration_max=keyframe_duration_max,
+            keyframe_translation=keyframe_translation, keyframe_rotation=keyframe_rotation,
+            keyframe_max_angular_vel=keyframe_max_ang_vel)
 
         # Set keyframe criteria in localization module (skip if mapping-only mode)
         if self.localization is not None:
@@ -812,6 +825,13 @@ class SLAMNode(Node):
         altitude_topic = self.get_parameter('altitude_topic').value or f'/{vehicle_name}/altitude'
         self.altitude_sub = self.create_subscription(
             Range, altitude_topic, self._altitude_callback, input_qos_profile, callback_group=navigation_group)
+        # How many publishers each input has, and how many this reader can connect to, logged once at
+        # the first keyframe (`[INSTR] inputs`, utils/topics.py): at start-up the bag players are not
+        # up yet (scripts start them after the node), and a source with another reliability connects
+        # silently to nothing.
+        self._input_topics = [('sonar', sonar_image_topic, input_qos_profile),
+                              ('navigation', odom_topic, input_qos_profile),
+                              ('altitude', altitude_topic, input_qos_profile)]
 
         # Keyframe processing (FFT, scan matching, graph, loop closure, maps, publishing) runs in a
         # callback group of its own: the sonar callback queues a chosen keyframe and triggers this
@@ -850,6 +870,13 @@ class SLAMNode(Node):
         # the pairer's history at most (NavInbox, locked). The output's reference is locked
         # inside NavRateOutput.
         self._nav_inbox = NavInbox(self.nav_pairer.horizon_ns)
+        self._altitude_clock = StreamClock(self.nav_pairer.horizon_ns, 'altimeter')
+        # Navigation and altimeter messages wake the pairing and the release in the sonar's group
+        # (default group, _input_arrived): without that, what came after the last sonar frame (the
+        # end of a recording, a sonar dropout) completed no waiting frame, and how many of the last
+        # frames went on depended on whether those messages beat the last frame (rev-spread probe
+        # p2 case 2, once the altimeter wait no longer settled frames ahead of its stamps).
+        self._input_gc = self.create_guard_condition(self._input_arrived)
         self.nav_output = NavRateOutput()
         self.sonar_sub.registerCallback(self._sonar_callback)
         self.odom_sub.registerCallback(self._nav_callback)
@@ -1394,7 +1421,9 @@ class SLAMNode(Node):
         node clock minus `t` at the choice, how far the choosing is behind the input.
         `alt_waiting` is the paired frames still waiting for the altimeter, `alt_stalled` how many
         frames went on a stalled altimeter and `alt_stall_wait_max` the most navigation data time
-        (s) one of those waited past its stamp (_altitude_settled).
+        (s) one of those waited past its stamp (_altitude_settled). `dropped_timeback` and
+        `alt_dropped_timeback` count the frames dropped, waiting in the pairer or for the
+        altimeter, because navigation's time jumped back past them.
         """
         s = self.sync_stats
         mean = s['abs_sum'] / s['pairs'] if s['pairs'] else float('nan')
@@ -1406,14 +1435,15 @@ class SLAMNode(Node):
             extra = (f" interp=1 nearest_mean={near_mean:.4f} nearest_max={st['nearest_abs_max_s']:.4f} "
                      f"gap_max={st['gap_max_s']:.4f} pending={p.pending} "
                      f"held={st['held']} dropped_old={st['dropped_old']} dropped_gap={st['dropped_gap']} "
-                     f"dropped_overflow={st['dropped_overflow']}")
+                     f"dropped_overflow={st['dropped_overflow']} dropped_timeback={st['dropped_timeback']}")
         lag = (self.get_clock().now().nanoseconds - s['t_ns']) * 1e-9
         a = self.altitude_wait_stats
         return (f"[INSTR] sync dt={s['last']:+.4f} abs_mean={mean:.4f} abs_max={s['abs_max']:.4f} "
                 f"pairs={s['pairs']} slop={self.feature_odom_sync_max_delay} "
                 f"t={s['t_ns']}" + extra + f" sel_lag={lag:.3f}"
                 f" alt_waiting={len(self._frames_waiting_altitude)} alt_stalled={a['stalled']}"
-                f" alt_stall_wait_max={a['stall_wait_max_s']:.3f}")
+                f" alt_stall_wait_max={a['stall_wait_max_s']:.3f}"
+                f" alt_dropped_timeback={a['dropped_timeback']}")
 
     def _lignav_anchor_callback(self, msg: Odometry) -> None:
         """Buffers ground truth (world_ned) for the privileged LIGnav anchor."""
@@ -1432,10 +1462,21 @@ class SLAMNode(Node):
         self.nav_pairer.add_sonar(_stamp_to_ns(sonar_msg.header.stamp), sonar_msg)
         self._release_paired_frames()
 
+    def _input_arrived(self) -> None:
+        """Guard-condition callback (default group, the sonar's): navigation or altimeter data came.
+
+        Pairs and releases what it completes, as the sonar callback does, without a new frame.
+        Triggers that come while it waits or runs fire it once.
+        """
+        for sample in self._nav_inbox.drain():
+            self.nav_pairer.add_nav(*sample)
+        self._release_paired_frames()
+
     def _nav_callback(self, msg) -> None:
         """Odometry sample (Odometry | LIGnav), navigation group: the SLAM output, and the pairing's queue."""
         pose = lignav_local_pose3(msg) if self.odom_type == 'lignav' else r2g(msg.pose.pose)
         self._nav_inbox.push(_stamp_to_ns(msg.header.stamp), pose, msg)
+        self._input_gc.trigger()
         self._publish_nav_rate_pose(msg, pose)
 
     def _publish_nav_rate_pose(self, msg, pose) -> None:
@@ -1494,11 +1535,19 @@ class SLAMNode(Node):
         still on its way, and the choice would depend on thread timing again (a 1-CPU replay took a
         sample 0.5 s old — tracks/spread.md §4.9; a cut-off by the altimeter's usual lag plus its
         period, tried first, still let 0.46-2.27 s old samples in — §4.11). So a frame goes on only
-        when _altitude_settled says no sample at or before its stamp can still arrive.
+        when _altitude_settled says no sample at or before its stamp can still arrive. A frame more
+        than navigation's history ahead of navigation's newest stamp is from before time jumped
+        back (NavInbox follows the jump): it is dropped, as the pairer drops the frames waiting then.
         """
         while self._frames_waiting_altitude:
             sonar_msg, odom_msg = self._frames_waiting_altitude[0]
-            if not self._altitude_settled(_stamp_to_ns(sonar_msg.header.stamp)):
+            stamp_ns = _stamp_to_ns(sonar_msg.header.stamp)
+            nav = self._nav_inbox.newest_ns
+            if nav is not None and stamp_ns - nav > self.nav_pairer.horizon_ns:
+                self._frames_waiting_altitude.popleft()
+                self.altitude_wait_stats['dropped_timeback'] += 1
+                continue
+            if not self._altitude_settled(stamp_ns):
                 return
             self._frames_waiting_altitude.popleft()
             self.slam_callback_integrated(sonar_msg, odom_msg)
@@ -1509,30 +1558,36 @@ class SLAMNode(Node):
         The altimeter's messages arrive in stamp order (reliable, one writer), valid or not, so the
         newest message stamp seen says how far its data has come — the way the pairer waits for
         navigation. Settled when
-        - no altimeter message has come yet: nothing to wait for (start-up only);
         - the newest message is at or after the stamp. An invalid one (no bottom lock: inf, 0)
           counts too: its value is dropped and the frame keeps the last valid one, but nothing at or
           before the stamp is still coming;
-        - the newest message plus the shortest interval between messages is after the stamp: the
-          next one cannot be at or before it;
         - the altimeter has been silent for navigation's whole history (`nav_pairer.horizon_ns`, the
-          30 s the pairer keeps): the frame goes with the last valid sample.
-        No cut-off by how late the altimeter usually is: a late message and a stopped altimeter look
-        the same until one arrives, and any such cut-off lets thread timing choose the sample again.
-        ponytail: an altimeter that sends no message at all while it has no fix (driver down, or a
-        driver that drops the topic on loss of bottom lock) holds every frame — so the corrections
-        reach /slam/odom up to 30 s late (navigation-rate output itself is not held). The evaluation
-        DVL-outage bags keep sending valid altitude, and whether the vehicle's DVL driver sends
-        invalid values during an outage is not checked (tracks/spread.md §4.12). Upgrade path: a
+          30 s the pairer keeps) — since its last message, or since navigation's first sample when
+          none has come (start-up, or time went back): the frame goes with the last valid sample,
+          or none.
+        Nothing else: no cut-off by how late the altimeter usually is, nor by its interval (the
+        newest stamp plus the shortest interval seen, tried in 42d61eb, is no bound on the next
+        stamp — jittered stamps let thread timing choose again, rev-spread probes p2 case 1, p3).
+        A late message and a stopped altimeter look the same until one arrives.
+        ponytail: the 30 s is navigation's history length, borrowed — it is not derived from how
+        long altimeter outages last. A frame released by it goes with the sample at or before its
+        stamp that has arrived by then, so when the altimeter speaks again around that moment the
+        frames near it differ from run to run (as the moment depends on thread timing). Until then
+        an altimeter that sends no message while it has no fix (driver down, or a driver that drops
+        the topic on loss of bottom lock) holds every frame, and the corrections reach /slam/odom up
+        to 30 s late (navigation-rate output itself is not held). The evaluation DVL-outage bags keep
+        sending valid altitude; whether the vehicle's DVL driver sends invalid values during an
+        outage is not checked (tracks/spread.md §4.12). Upgrade path, the operator's decision: a
         status signal from the driver (fix lost) or the dead-reckoning node's DVL validity, to
         settle frames at once during such an outage.
         """
         with self._altitude_lock:
-            seen, shortest = self._altitude_seen_ns, self._altitude_interval_min_ns
-        if seen is None or seen >= stamp_ns or (shortest is not None and seen + shortest > stamp_ns):
+            seen = self._altitude_clock.newest_ns
+        if seen is not None and seen >= stamp_ns:
             return True
         nav = self._nav_inbox.newest_ns
-        if nav is not None and nav - seen > self.nav_pairer.horizon_ns:
+        since = seen if seen is not None else self._nav_inbox.first_ns
+        if nav is not None and nav - since > self.nav_pairer.horizon_ns:
             s = self.altitude_wait_stats
             s['stalled'] += 1
             s['stall_wait_max_s'] = max(s['stall_wait_max_s'], (nav - stamp_ns) * 1e-9)
@@ -1614,8 +1669,7 @@ class SLAMNode(Node):
         # reported (e.g. /lig_nav), and the q random walk stands in.
         nav_cov = np.asarray(odom_msg.pose.covariance, dtype=float).reshape(6, 6)[:2, :2]
         frame.dr_cov = nav_cov if np.any(nav_cov != 0.0) else None
-        # mapping-only mode has no keyframe test: every frame with features is used.
-        if self.localization is not None and not self.localization.is_keyframe(frame, self._last_chosen):
+        if not is_keyframe(self.keyframe_criteria, frame, self._last_chosen):
             return
 
         self.altitude_m = self._altitude_at(_stamp_to_ns(stamp))
@@ -1672,6 +1726,9 @@ class SLAMNode(Node):
         """
         self.get_logger().info(
             f"{frame.sync_line} kf_wait={waited:.3f} kf_queue={len(self._keyframes_waiting)}")
+        if self._input_topics is not None:                  # once, at the first keyframe
+            self.get_logger().info("[INSTR] inputs " + publisher_counts(self, self._input_topics))
+            self._input_topics = None
         self.keyframe_altitude = frame.altitude
         if self.localization is not None:
             self.localization.oculus.altitude_m = frame.altitude    # FFT reads it there
@@ -2345,25 +2402,27 @@ class SLAMNode(Node):
         """고도계 표본을 시각과 함께 쌓는다(항법 그룹). 프레임은 _altitude_at 으로 자기 stamp 의 값을 읽는다.
 
         유효하지 않은 값(무한 · 0 이하)은 버린다 — 그 사이 프레임은 앞의 유효 표본을 쓴다(전과 같음).
-        시각이 앞 표본보다 늦지 않은 표본(중복 · 순서 바뀜)도 버린다. 항법 기록과 같은 30 s 만 둔다.
-        무효 메시지도 「이 stamp 까지는 더 올 표본이 없다」 는 소식이라, 값은 버려도 본 stamp 와 메시지 간
-        최단 간격은 갱신한다 — 프레임의 고도가 정해졌는지(_altitude_settled)를 그것으로 판단한다.
+        시각이 앞 메시지보다 늦지 않은 메시지(중복 · 늦게 온 것)도 버린다. 시간이 거꾸로 뛰면(같은 bag 을
+        다시 틂, 시뮬레이터 재시작 — StreamClock 이 PoseBuffer 와 같은 규칙으로 가린다) 쌓은 표본을
+        비우고 새 시각부터 다시 쌓는다: 비우지 않으면 앞 판의 고도가 새 판 프레임에 들어간다(rev-spread
+        탐침 2 의 5: 546/546). 항법 기록과 같은 30 s 만 둔다. 무효 메시지도 「이 stamp 까지는 더 올
+        표본이 없다」 는 소식이라, 값은 버려도 본 stamp 는 갱신한다 — 프레임의 고도가 정해졌는지
+        (_altitude_settled)를 그것으로 판단한다.
+        ponytail: stamp 0 만 보내는 고도계(시각을 안 찍는 드라이버)는 첫 메시지 값에 고정된다 — 뒤
+        메시지는 모두 「늦은 것」 으로 버려진다. StreamClock 이 경고를 한 번 남긴다. 올릴 길: 받은
+        시각으로 찍는 중계 노드, 또는 드라이버 고침(운영자 판단).
         """
         stamp_ns = _stamp_to_ns(msg.header.stamp)
         with self._altitude_lock:
-            seen = self._altitude_seen_ns
-            if seen is not None and stamp_ns <= seen:
-                return
-            if seen is not None:
-                gap, shortest = stamp_ns - seen, self._altitude_interval_min_ns
-                self._altitude_interval_min_ns = gap if shortest is None else min(shortest, gap)
-            self._altitude_seen_ns = stamp_ns
-            if not np.isfinite(msg.range) or msg.range <= 0.0:
-                return
+            kind = self._altitude_clock.advance(stamp_ns)
             h = self._altitude_history
-            h.append((stamp_ns, float(msg.range)))
-            while h[0][0] < stamp_ns - self.nav_pairer.horizon_ns:
-                h.popleft()
+            if kind == 'back':
+                h.clear()
+            if kind != 'late' and np.isfinite(msg.range) and msg.range > 0.0:
+                h.append((stamp_ns, float(msg.range)))
+                while h[0][0] < stamp_ns - self.nav_pairer.horizon_ns:
+                    h.popleft()
+        self._input_gc.trigger()                 # frames waiting for it are released (_input_arrived)
 
     def _altitude_at(self, stamp_ns: int):
         """The newest altimeter value stamped at or before `stamp_ns`, None when there is none."""

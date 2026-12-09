@@ -228,7 +228,8 @@ def test_slam_pose_and_odom_are_published_only_from_the_navigation_path():
 def test_the_navigation_path_reads_no_estimation_state():
     """It runs while a keyframe is processed: only the locked reference and the fixed anchor."""
     tree = _slam_tree()
-    assert _self_attrs(_func(tree, "_nav_callback")) <= {"odom_type", "_nav_inbox", "_publish_nav_rate_pose"}
+    assert _self_attrs(_func(tree, "_nav_callback")) <= {"odom_type", "_nav_inbox", "_input_gc",
+                                                         "_publish_nav_rate_pose"}
     assert _self_attrs(_func(tree, "_publish_nav_rate_pose")) <= {
         "odom_type", "lignav_anchor", "nav_output", "publish_pose"}
     assert _self_attrs(_func(tree, "publish_pose")) <= {"pose_pub", "odom_pub", "rov_id"}
@@ -305,6 +306,7 @@ def test_navigation_queued_from_another_thread_reaches_the_pairer_once_and_in_or
     got = []
     node = types.SimpleNamespace(
         odom_type="odometry", _nav_inbox=NavInbox(10 ** 18), _publish_nav_rate_pose=lambda *a: None,
+        _input_gc=types.SimpleNamespace(trigger=lambda: None),
         nav_pairer=types.SimpleNamespace(add_nav=lambda stamp, pose, msg: got.append(stamp), add_sonar=lambda *a: None),
         _release_paired_frames=lambda: None)
     n = 20000
