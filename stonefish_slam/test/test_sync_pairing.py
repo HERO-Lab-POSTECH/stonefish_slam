@@ -92,6 +92,7 @@ def _nav_node(odom_type):
     """A node whose navigation callback queues for the pairer and publishes (both recorded)."""
     published = []
     node = types.SimpleNamespace(odom_type=odom_type, _nav_inbox=NavInbox(10 ** 18),
+                                 _input_gc=types.SimpleNamespace(trigger=lambda: published.append("wake")),
                                  _publish_nav_rate_pose=lambda *a: published.append(a))
     return node, published
 
@@ -103,7 +104,8 @@ def test_nav_callback_queues_the_stamp_pose_and_message_for_the_pairer_in_order(
                             "lignav_local_pose3": lambda m: ("pose", m)})(node, msg)
     assert list(node._nav_inbox) == [(7, ("pose", msg), msg)], \
         "(stamp, pose, message): the pairer's add_nav order"
-    assert published == [(msg, ("pose", msg))], "the same pose goes to the navigation-rate output"
+    assert published == ["wake", (msg, ("pose", msg))], \
+        "the pairing is woken, and the same pose goes to the navigation-rate output"
 
 
 def test_nav_callback_gives_the_pairer_the_odometry_pose_for_odom_type_odometry():
@@ -114,7 +116,27 @@ def test_nav_callback_gives_the_pairer_the_odometry_pose_for_odom_type_odometry(
                             "lignav_local_pose3": None,
                             "r2g": lambda p: ("g", p)})(node, msg)
     assert list(node._nav_inbox) == [(7, ("g", "POSE_MSG"), msg)]
-    assert published == [(msg, ("g", "POSE_MSG"))]
+    assert published == ["wake", (msg, ("g", "POSE_MSG"))]
+
+
+def test_navigation_and_altimeter_messages_wake_the_pairing_without_a_sonar_frame():
+    """What comes after the last sonar frame (end of a recording, a sonar dropout) must still pair
+    and release the frames waiting for it: a guard condition in the sonar's group (the default),
+    fired by both readers, does what the sonar callback does without a new frame."""
+    tree = _slam_tree()
+    init = ast.unparse(_func(tree, "_init_subscribers_and_publishers"))
+    assert "self._input_gc = self.create_guard_condition(self._input_arrived)" in init, \
+        "in the default group, with the sonar callback"
+    assert "self._input_gc.trigger()" in ast.unparse(_func(tree, "_altitude_callback"))
+    calls = []
+    pairer = types.SimpleNamespace(add_nav=lambda *a: calls.append(("nav",) + a))
+    node = types.SimpleNamespace(nav_pairer=pairer, _nav_inbox=NavInbox(10 ** 18),
+                                 _release_paired_frames=lambda: calls.append(("release",)))
+    node._nav_inbox.push(1, "p1", "m1")
+    node._nav_inbox.push(2, "p2", "m2")
+    _lift("_input_arrived", {})(node)
+    assert calls == [("nav", 1, "p1", "m1"), ("nav", 2, "p2", "m2"), ("release",)]
+    assert not node._nav_inbox
 
 
 def test_sonar_callback_feeds_the_queued_navigation_first_then_the_frame():
@@ -159,6 +181,20 @@ def test_the_navigation_inbox_keeps_navigations_data_time_after_draining():
     inbox.push(3, "p", "m")                                         # out of order: data time stays 5
     inbox.drain()
     assert inbox.newest_ns == 5
+
+
+def test_the_navigation_inbox_follows_time_going_back():
+    """A bag played again: navigation's data time must come back with it, or the altimeter wait
+    compares the new run's altimeter with the old run's navigation (rev-spread, 12-09)."""
+    sec = 10 ** 9
+    inbox = NavInbox(30 * sec)
+    for k in range(400):                                            # 100-140 s
+        inbox.push(100 * sec + k * sec // 10, "p", "m")
+    assert inbox.first_ns == 100 * sec
+    inbox.push(100 * sec, "p", "m")                                 # one stray old stamp: ignored
+    assert inbox.newest_ns == 100 * sec + 399 * sec // 10
+    inbox.push(100 * sec + sec // 10, "p", "m")                     # a second one: time went back
+    assert inbox.newest_ns == inbox.first_ns == 100 * sec + sec // 10
 
 
 def test_every_pair_is_measured_and_logged_on_its_own_line():
@@ -224,3 +260,24 @@ def test_inbox_stays_within_the_pairers_horizon_when_no_sonar_arrives():
     assert stamps[-1] == newest and stamps[0] >= newest - pairer.horizon_ns
     assert len(stamps) == pairer.horizon_ns // step + 1
     assert [s for s, _, _ in inbox.drain()] == stamps and len(inbox) == 0
+
+
+def test_input_publishers_are_logged_with_those_this_reader_can_connect_to():
+    """A source with another reliability connects silently to nothing (rev-spread, 12-09): the
+    nodes log, once, how many publishers each input has and how many this reader takes."""
+    topics = _by_path('stonefish_slam/utils/topics.py', 'topics_under_test')
+
+    def qos(reliability, durability="VOLATILE"):
+        return types.SimpleNamespace(reliability=types.SimpleNamespace(name=reliability),
+                                     durability=types.SimpleNamespace(name=durability))
+
+    graph = {"/a": [types.SimpleNamespace(qos_profile=qos("RELIABLE")),
+                    types.SimpleNamespace(qos_profile=qos("BEST_EFFORT"))],
+             "/b": [types.SimpleNamespace(qos_profile=qos("BEST_EFFORT"))], "/c": []}
+    node = types.SimpleNamespace(get_publishers_info_by_topic=lambda topic: graph[topic])
+    line = topics.publisher_counts(node, [("sonar", "/a", qos("RELIABLE")), ("pressure", "/b", qos("BEST_EFFORT")),
+                                          ("altitude", "/c", qos("RELIABLE"))])
+    assert line == "sonar=/a pubs=2 matched=1 pressure=/b pubs=1 matched=1 altitude=/c pubs=0 matched=0"
+    assert "publisher_counts(self, self._input_topics)" in ast.unparse(_func(_slam_tree(), "_process_keyframe"))
+    dr = ast.parse((PKG / "core" / "dead_reckoning.py").read_text(encoding="utf-8"))
+    assert "publisher_counts(self, self._input_topics)" in ast.unparse(_func(dr, "_dvl_with_attitude"))
