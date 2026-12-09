@@ -69,16 +69,27 @@ def _stub(cls, candidates, translations, tilt_deg=None):
         **({'candidates': candidates} if len(candidates) > 1 else {}),
     }
 
-    f.trans_calls = []
+    f.trans_calls = []      # 상관면 읽기마다 (회전, refine, prep)
+    f.surface_calls = []    # 상관면(위상상관)을 만들 때마다 (회전, prep)
     # 회전 무관 준비 작업을 후보 사이에 재사용하는 캐시. 스텁은 상관을 안 돌리므로
     # 내용은 필요 없지만, 생산 경로가 이 값을 만들어 넘기는지는 여기서 확인된다.
     f.prepare_translation = lambda c1, c2: {'stub': True}
 
-    def _trans(c1, c2, rotation=0.0, refine=True, prep=None):
-        f.trans_calls.append((round(rotation, 6), refine, prep))
-        t, peak = translations[round(rotation, 6)]
+    def _surface(c1, c2, rotation=0.0, prep=None):
+        f.surface_calls.append((round(rotation, 6), prep))
+        return (round(rotation, 6), prep), None
+
+    def _read(pcm, cross_power, refine=True):
+        rotation, prep = pcm
+        f.trans_calls.append((rotation, refine, prep))
+        t, peak = translations[rotation]
         return {'translation': list(t), 'peak_value': peak,
                 'variance_x': 0.1, 'variance_y': 0.2, 'success': True}
+
+    def _trans(c1, c2, rotation=0.0, refine=True, prep=None):
+        return _read(*_surface(c1, c2, rotation, prep), refine=refine)
+    f.translation_surface = _surface
+    f.translation_from_surface = _read
     f.estimate_translation = _trans
     return f
 
@@ -129,6 +140,8 @@ def test_discarded_candidates_skip_the_subpixel_refinement(localizer):
     assert all(c[2] == {'stub': True} for c in f.trans_calls), \
         "후보 채점과 최종 해 모두 같은 prep 캐시를 받아야 한다 — 안 받으면 " \
         "회전 무관 전처리를 K 번 다시 하게 된다"
+    assert [r for r, _ in f.surface_calls] == [3.0, -1.5, 7.25], \
+        "상관면은 가설마다 한 번 — 이긴 가설의 면을 보간하고 다시 상관하지 않는다(K, K + 1 아님)"
 
 
 def test_the_override_still_bypasses_the_search(localizer):
