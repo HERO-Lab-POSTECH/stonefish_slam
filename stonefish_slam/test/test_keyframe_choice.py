@@ -11,15 +11,19 @@ frame was projected with was whichever sample had been handled last. Pinned here
 2. The choice of keyframes reads only the frames, the last keyframe chosen and the altitude at
    the frame's stamp: frames missing between keyframes, or keyframes not yet processed, do not
    change it. The sonar path never reaches keyframe processing, which runs in a callback group of
-   its own; main() spins a thread per group.
+   its own; main() spins a thread per group. mapping-only mode makes the same choice (it has no
+   Localization; without the motion test it took every 18 Hz frame).
 3. A frame is projected with the newest altitude sample stamped at or before it; samples that
    arrive later do not change it. Keyframe processing reads the altitude its keyframe carries.
 4. A paired frame waits until no altitude sample at or before its stamp can still arrive (12-09: a
    1-CPU replay projected a keyframe with a sample 0.5 s old, because the right one had not
    arrived yet; a cut-off by the altimeter's usual lag plus its period still let 0.46-2.27 s old
-   samples in). The altimeter's newest message, valid or not, settles frames up to its stamp; a
-   silent altimeter holds them until it speaks again or for navigation's whole history (30 s);
-   no altimeter, no wait.
+   samples in; the newest stamp plus the shortest interval seen let jittered stamps choose by
+   timing). The altimeter's newest message, valid or not, settles frames up to its stamp — from the
+   first frame on: at start-up frames wait for its first message too; a silent altimeter holds
+   them until it speaks again or for navigation's whole history (30 s) since its last message, or
+   since navigation's first sample when none has come. Time going back (a bag played again)
+   restarts the altimeter's history, and frames waiting from before navigation's jump are dropped.
 
 slam.py imports rclpy at module top, so its methods are lifted from the source (AST) and run with
 stand-ins, as in test_nav_rate_output.py.
@@ -39,6 +43,18 @@ gtsam = pytest.importorskip("gtsam")
 
 PKG = Path(__file__).resolve().parents[1]
 SEC = 1_000_000_000
+
+
+def _by_path(rel, name):
+    """A pure core module by file path (stonefish_slam.core's __init__ imports rclpy)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, str(PKG / rel))
+    mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_lignav = _by_path("core/lignav.py", "lignav_for_keyframe_choice")
 
 
 def _tree(rel):
@@ -164,11 +180,12 @@ def _odom(ns, x, y, yaw):
         twist=types.SimpleNamespace(twist=types.SimpleNamespace(angular=types.SimpleNamespace(z=0.0))))
 
 
-def _chooser(no_features=()):
+def _chooser(no_features=(), mapping_only=False):
     """The node's sonar-side keyframe choice (real source) with stand-ins around it.
 
     Returns (choose(frame_ns), chosen stamps, the node). Frames whose stamp is in `no_features`
-    have no features. Localization.is_keyframe is the real one, with slam.yaml's thresholds.
+    have no features. is_keyframe is the real one (localization.py), with slam.yaml's thresholds;
+    `mapping_only`: the node has no Localization.
     """
     loc = types.SimpleNamespace(keyframe_max_angular_vel=0.0,
                                 keyframe_duration=types.SimpleNamespace(nanoseconds=SEC),
@@ -185,7 +202,8 @@ def _chooser(no_features=()):
         return np.ones((5, 2), np.float32)
 
     node = types.SimpleNamespace(
-        localization=loc, semantic_enable=False, _last_chosen=None, altitude_m=None,
+        localization=None if mapping_only else loc, keyframe_criteria=loc,
+        semantic_enable=False, _last_chosen=None, altitude_m=None,
         instr={'feat_frames': 0, 'feat_points_sum': 0}, _keyframes_waiting=[],
         _note_sync_offset=lambda *a: None, _sync_line=lambda: "[INSTR] sync",
         _altitude_at=lambda ns: 5.0, feature_extractor=types.SimpleNamespace(extract_features=extract),
@@ -193,6 +211,7 @@ def _chooser(no_features=()):
         get_logger=lambda: types.SimpleNamespace(error=lambda *a: None))
     cb = _lift("core/slam.py", "slam_callback_integrated",
                {"Keyframe": _Keyframe, "r2g": lambda p: p, "np": np, "_stamp_to_ns": lambda s: s.sec * SEC + s.nanosec,
+                "is_keyframe": is_keyframe,
                 "time": types.SimpleNamespace(monotonic=lambda: 0.0), "Odometry": None})
 
     def choose(ns):
@@ -218,6 +237,18 @@ def test_keyframes_do_not_change_when_frames_between_them_are_missing():
     for ns in FRAMES:
         if ns not in lost:
             choose(ns)
+    assert got == ref
+
+
+def test_mapping_only_mode_chooses_the_same_keyframes():
+    """mapping-only mode has no Localization; it took every frame with features as a keyframe
+    (rev-spread, 12-09: 18 Hz, about five times the frames it used before)."""
+    choose, ref, _ = _chooser()
+    for ns in FRAMES:
+        choose(ns)
+    choose, got, _ = _chooser(mapping_only=True)
+    for ns in FRAMES:
+        choose(ns)
     assert got == ref
 
 
@@ -273,10 +304,17 @@ def test_a_guard_condition_fired_while_keyframes_wait_processes_them_all_in_orde
 
 # ---- 3. the altitude at the frame's stamp -----------------------------------------------
 
+def _clock(horizon_ns):
+    """The altimeter's StreamClock (None for the code before it, which kept the stamps itself)."""
+    clock = getattr(_lignav, "StreamClock", None)
+    return clock(horizon_ns, "altimeter") if clock else None
+
+
 def _altitude_node():
     node = types.SimpleNamespace(_altitude_history=collections.deque(),
-                                 _altitude_lock=threading.Lock(),
-                                 _altitude_seen_ns=None, _altitude_interval_min_ns=None,
+                                 _altitude_lock=threading.Lock(), _altitude_clock=_clock(30 * SEC),
+                                 _input_gc=types.SimpleNamespace(trigger=lambda: None),
+                                 _altitude_seen_ns=None, _altitude_interval_min_ns=None,   # 42d61eb
                                  _nav_inbox=types.SimpleNamespace(newest_ns=None),
                                  nav_pairer=types.SimpleNamespace(horizon_ns=30 * SEC))
     ns = {"np": np, "Range": None, "_stamp_to_ns": lambda s: s}
@@ -308,6 +346,19 @@ def test_old_altitude_samples_go_after_the_navigation_history():
     assert len(node._altitude_history) == 121
 
 
+def test_the_altimeter_jumping_back_in_time_starts_its_history_again():
+    """A simulator reset (another run, 3 m higher) without restarting the node: 42d61eb dropped
+    every message stamped at or before the newest seen, so the new run's frames got the previous
+    run's altitude (rev-spread probe p2 case 5: 546 of 546)."""
+    node, feed, at = _altitude_node()
+    for k in range(200):                                 # 5 Hz, 10-50 s: more than the history
+        feed(10 * SEC + k * SEC // 5, 5.0 + 0.001 * k)
+    for k in range(10):                                  # the new run, from 10 s again
+        feed(10 * SEC + k * SEC // 5, 8.0 + 0.001 * k)
+    assert at(node, 10 * SEC + SEC // 2) == 8.002, "the new run's sample at the stamp"
+    assert at(node, 30 * SEC) == 8.009, "nothing of the previous run is left"
+
+
 def test_keyframe_processing_reads_the_altitude_its_keyframe_carries():
     tree = _tree("core/slam.py")
     reach = _reachable(tree, ["_process_next_keyframe", "semantic_detection_callback"])
@@ -334,21 +385,20 @@ def _lift_if(rel, name, namespace):
 
 
 
-def _replay(altitude, arrive_late_ns, end_ns=20 * SEC, horizon_ns=30 * SEC):
-    """Navigation 50 Hz, sonar 18 Hz and the altimeter messages `altitude` (stamp_ns, metres; nan =
-    an invalid reading), through the node's real pairing-to-SLAM path: _paired,
-    _release_paired_frames, _altitude_settled, _altitude_callback, _altitude_at. Navigation and
-    sonar arrive at their stamps (a frame is paired once navigation reaches it, as SonarNavPairer
-    does); an altimeter message arrives `arrive_late_ns(stamp)` after its stamp, in stamp order.
-    Returns [(frame stamp, altitude the SLAM callback saw, navigation's data time then)], the node."""
+def _wait_node(horizon_ns=30 * SEC):
+    """A node with the real pairing-to-SLAM path: _paired, _release_paired_frames,
+    _altitude_settled, _altitude_callback, _altitude_at; the navigation inbox and the altimeter's
+    clock are the real ones (core/lignav.py). `node.got` collects
+    [(frame stamp, altitude the SLAM callback saw, navigation's data time then)]."""
     node = types.SimpleNamespace(
         _altitude_history=collections.deque(), _altitude_lock=threading.Lock(),
-        _altitude_seen_ns=None, _altitude_interval_min_ns=None,
+        _altitude_clock=_clock(horizon_ns),
+        _altitude_seen_ns=None, _altitude_interval_min_ns=None,      # what 42d61eb kept instead
         _altitude_interval_ns=None, _altitude_lag_max_ns=None,       # what 321b14b kept instead
         _frames_waiting_altitude=collections.deque(),
-        altitude_wait_stats={'stalled': 0, 'stall_wait_max_s': 0.0},
+        altitude_wait_stats={'stalled': 0, 'stall_wait_max_s': 0.0, 'dropped_timeback': 0},
         nav_pairer=types.SimpleNamespace(horizon_ns=horizon_ns),
-        _nav_inbox=types.SimpleNamespace(newest_ns=None),
+        _nav_inbox=_lignav.NavInbox(horizon_ns),
         odom_type="lignav", _lignav_to_world_odom=lambda pose, stamp, nav: "ODOM")
     ns = {"np": np, "Range": None, "_stamp_to_ns": lambda s: s}
     for name in ("_altitude_callback", "_altitude_at", "_paired", "_release_paired_frames",
@@ -356,28 +406,50 @@ def _replay(altitude, arrive_late_ns, end_ns=20 * SEC, horizon_ns=30 * SEC):
         f = _lift_if("core/slam.py", name, dict(ns))
         if f is not None:
             setattr(node, name, types.MethodType(f, node))
-    got = []
-    node.slam_callback_integrated = lambda sonar, odom: got.append(
+    # the guard condition the altimeter fires: its callback (_input_arrived) releases in the sonar's
+    # group; navigation here reaches the frames directly (_replay), so releasing is all it does
+    node._input_gc = types.SimpleNamespace(trigger=lambda: node._release_paired_frames())
+    node.got = []
+    node.slam_callback_integrated = lambda sonar, odom: node.got.append(
         (sonar.header.stamp, node._altitude_at(sonar.header.stamp), node._nav_inbox.newest_ns))
+    return node
+
+
+def _frame(stamp):
+    return types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp))
+
+
+def _altimeter(node, stamp, metres):
+    node._altitude_callback(types.SimpleNamespace(range=metres, header=types.SimpleNamespace(stamp=stamp)))
+
+
+def _replay(altitude, arrive_late_ns, end_ns=20 * SEC, horizon_ns=30 * SEC):
+    """Navigation 50 Hz, sonar 18 Hz and the altimeter messages `altitude` (stamp_ns, metres; nan =
+    an invalid reading) through _wait_node. Navigation and sonar arrive at their stamps (a frame is
+    paired once navigation reaches it, as SonarNavPairer does); an altimeter message arrives
+    `arrive_late_ns(stamp)` after its stamp, in stamp order. Returns node.got, the node, the frames."""
+    node = _wait_node(horizon_ns)
     frames = list(range(10 * SEC + 13_000_000, end_ns, 55_000_000))
     events = [(t, 0, "nav", t) for t in range(10 * SEC, end_ns + horizon_ns + SEC, 20_000_000)]
     events += [(t, 1, "sonar", t) for t in frames]
-    events += [(t + arrive_late_ns(t), 2, "alt", (t, m)) for t, m in altitude]
+    arrive, last = {}, -1
+    for t, _ in altitude:                                 # one reliable writer: stamp order kept
+        last = arrive[t] = max(last, t + arrive_late_ns(t))
+    events += [(arrive[t], 2, "alt", (t, m)) for t, m in altitude]
     paired = 0
     for _, _, kind, x in sorted(events):
         if kind == "nav":
-            node._nav_inbox.newest_ns = x
+            node._nav_inbox.push(x, gtsam.Pose3(), None)
             while paired < len(frames) and frames[paired] <= x:
-                stamp = frames[paired]
-                node._paired(types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp)), "POSE", "NAV")
+                node._paired(_frame(frames[paired]), "POSE", "NAV")
                 paired += 1
-            if x > end_ns and hasattr(node, "_release_paired_frames"):   # sonar has stopped; keep checking
+            if hasattr(node, "_release_paired_frames"):   # navigation wakes the release (_input_arrived)
                 node._release_paired_frames()
         elif kind == "alt":
-            node._altitude_callback(types.SimpleNamespace(range=x[1], header=types.SimpleNamespace(stamp=x[0])))
+            _altimeter(node, *x)
         elif hasattr(node, "_release_paired_frames"):      # the sonar callback releases too
             node._release_paired_frames()
-    return got, node, frames
+    return node.got, node, frames
 
 
 def _truth(altitude, stamp):
@@ -386,7 +458,9 @@ def _truth(altitude, stamp):
     return before[-1] if before else None
 
 
-ALTITUDE = [(10 * SEC + k * 200_000_000, 5.0 + 0.01 * k) for k in range(50)]      # 5 Hz, 10-20 s
+# 5 Hz, 10-20 s: the last message (20.0 s) is after the last frame (19.97 s), so the end of the
+# recording does not stall the frames before it (42d61eb's interval clause settled them).
+ALTITUDE = [(10 * SEC + k * 200_000_000, 5.0 + 0.01 * k) for k in range(51)]
 STEP = 20_000_000                                                                 # one navigation sample
 
 
@@ -450,7 +524,108 @@ def test_an_altimeter_silent_for_the_navigation_history_lets_frames_go_with_the_
     assert node.altitude_wait_stats['stalled'] > 0
 
 
-def test_without_an_altimeter_frames_do_not_wait():
-    got, _, _ = _replay([], lambda t: 0)
-    assert len(got) > 150 and all(a is None for _, a, _ in got)
-    assert all(nav - t < STEP for t, _, nav in got), "a frame waited for an altimeter there is not"
+def test_frames_at_start_up_wait_for_the_altimeters_first_message():
+    """The altimeter's first messages reach the node 0.3 s after their stamps: the first frames
+    wait for them, as later frames do (42d61eb let a frame go when no message had come yet, so
+    which start-up frames had an altitude depended on thread timing: rev-spread probe p2 case 2)."""
+    got, node, frames = _replay(ALTITUDE, lambda t: 300_000_000)
+    assert [t for t, _, _ in got] == frames
+    wrong = [(t, a) for t, a, _ in got if a != _truth(ALTITUDE, t)]
+    assert not wrong, f"{len(wrong)} frames from start-up on without the sample at their stamp, first {wrong[:3]}"
+    assert node.altitude_wait_stats['stalled'] == 0
+
+
+def test_jittered_altimeter_stamps_give_every_frame_the_sample_at_its_stamp_whatever_the_lag():
+    """A driver that stamps on receipt (+-30 ms on 200 ms). 42d61eb also let a frame go when the
+    newest stamp plus the shortest interval seen so far passed it; that interval kept shrinking
+    and is no bound on the next stamp, so the sample depended on the lag (rev-spread p2 case 1, p3)."""
+    rng = np.random.default_rng(1)
+    alt = [(10 * SEC + k * 200_000_000 + int(rng.uniform(-30e6, 30e6)), round(5.0 + 0.01 * k, 3))
+           for k in range(150)]
+    lags =np.random.default_rng(2).uniform(5e6, 150e6, size=len(alt)).astype(int)
+    lag_of = {t: int(lag) for (t, _), lag in zip(alt, lags)}
+    a, _, _ = _replay(alt, lambda t: 5_000_000, end_ns=40 * SEC)
+    b, _, _ = _replay(alt, lambda t: lag_of[t], end_ns=40 * SEC)
+    assert [x[:2] for x in a] == [x[:2] for x in b], "the altitude depended on the lag"
+    wrong = [(t, x) for t, x, _ in b if x != _truth(alt, t)]
+    assert not wrong, f"{len(wrong)} frames without the sample at their stamp, first {wrong[:3]}"
+
+
+def test_without_an_altimeter_frames_wait_for_navigations_history_once_then_go():
+    """No altimeter message at all (none configured on that topic, or none yet): the frames wait
+    as for a silent one, until navigation is a whole history (here 2 s) past its first sample,
+    then go without an altitude; later frames do not wait."""
+    got, node, frames = _replay([], lambda t: 0, horizon_ns=2 * SEC)
+    assert [t for t, _, _ in got] == frames and all(a is None for _, a, _ in got)
+    first_nav = 10 * SEC
+    assert all(nav - first_nav > 2 * SEC for _, _, nav in got), "a frame went on before the history was silent"
+    late = [(t, nav) for t, _, nav in got if t > first_nav + 2 * SEC + STEP]
+    assert late and all(nav - t < STEP for t, nav in late), "a frame waited after the history was silent"
+    assert node.altitude_wait_stats['stalled'] == len(frames)
+
+
+def test_frames_waiting_for_the_altimeter_when_navigation_jumps_back_are_dropped():
+    """The same recording played again without restarting the node, horizon 2 s. A frame of the
+    first pass waits for the altimeter when navigation jumps back: it is dropped, not projected
+    with the second pass's altitude, and the second pass's frames get the second pass's
+    altitudes (42d61eb: the frame waited for ever and held every frame behind it)."""
+    node = _wait_node(2 * SEC)
+    for k in range(250):                                 # first pass: navigation 10-15 s
+        node._nav_inbox.push(10 * SEC + k * STEP, gtsam.Pose3(), None)
+    for k in range(25):                                  # altimeter 10-14.8 s
+        _altimeter(node, 10 * SEC + k * SEC // 5, 5.0)
+    node._paired(_frame(14 * SEC + 900_000_000), "POSE", "NAV")         # waits: altimeter at 14.8 s
+    assert len(node._frames_waiting_altitude) == 1 and node.got == []
+    node._nav_inbox.push(10 * SEC, gtsam.Pose3(), None)                # navigation jumps back
+    node._nav_inbox.push(10 * SEC + STEP, gtsam.Pose3(), None)
+    _altimeter(node, 10 * SEC, 8.0)                                     # so does the altimeter
+    _altimeter(node, 10 * SEC + SEC // 5, 8.0)
+    for k in range(2, 16):                                              # the second pass: to 10.3 s
+        node._nav_inbox.push(10 * SEC + k * STEP, gtsam.Pose3(), None)
+    node._paired(_frame(10 * SEC + 250_000_000), "POSE", "NAV")         # waits: altimeter at 10.2 s
+    assert node.altitude_wait_stats['dropped_timeback'] == 1 and node.got == []
+    _altimeter(node, 10 * SEC + 2 * SEC // 5, 8.1)
+    node._release_paired_frames()
+    # (the first message after the jump, 10.0 s, is the stray PoseBuffer's rule ignores)
+    assert node.got == [(10 * SEC + 250_000_000, 8.0, 10 * SEC + 15 * STEP)]
+
+
+def _stream_end(wake):
+    """The end of a recording through the node's real sonar callback, pairer (core/lignav.py),
+    altimeter wait and, with `wake`, the guard condition the navigation and altimeter readers fire
+    (_input_arrived). The sonar arrives at its stamps; navigation 0.3 s and the altimeter 0.5 s
+    after theirs, so the last frames wait for both when the sonar stops (19.97 s). Returns the
+    stamps that reached the SLAM callback, and the frames."""
+    node = _wait_node()
+    node.nav_pairer = _lignav.SonarNavPairer(node._paired, max_gap_s=0.5)
+    ns = {"_stamp_to_ns": lambda s: s}
+    sonar_cb = types.MethodType(_lift("core/slam.py", "_sonar_callback", dict(ns)), node)
+    arrived = types.MethodType(_lift_if("core/slam.py", "_input_arrived", dict(ns)) or (lambda self: None), node)
+    node._input_gc = types.SimpleNamespace(trigger=arrived if wake else (lambda: None))
+    frames = list(range(10 * SEC + 13_000_000, 20 * SEC, 55_000_000))
+    events = [(t, 1, "sonar", t) for t in frames]
+    events += [(t + 300_000_000, 0, "nav", t) for t in range(10 * SEC, 21 * SEC, STEP)]
+    events += [(t + 500_000_000, 2, "alt", (t, m)) for t, m in ALTITUDE]
+    for _, _, kind, x in sorted(events):
+        if kind == "sonar":
+            sonar_cb(_frame(x))
+        elif kind == "nav":
+            node._nav_inbox.push(x, gtsam.Pose3(), x)
+            node._input_gc.trigger()                     # as _nav_callback does
+        else:
+            _altimeter(node, *x)                         # fires node._input_gc itself
+    return [t for t, _, _ in node.got], frames, node
+
+
+def test_frames_waiting_when_the_sonar_stops_go_once_navigation_and_the_altimeter_reach_them():
+    """The last frames of a recording wait for navigation (pairer) and for the altimeter after the
+    last sonar frame. Pairing and release ran only in the sonar callback, so nothing set them free:
+    which of them went on depended on whether navigation and the altimeter beat the last frame —
+    the keyframe 1-CPU fx1c-r1 never processed (12-09, P5‴ r1: 412 against 413). The readers now
+    wake the pairing and the release (_input_arrived), and every frame goes on, in order."""
+    got, frames, node = _stream_end(wake=True)
+    assert got == frames, f"{len(frames) - len(got)} frames left waiting at the end of the stream"
+    assert node.nav_pairer.pending == 0 and not node._frames_waiting_altitude
+    stuck, _, _ = _stream_end(wake=False)                # the path before: sonar callbacks only
+    assert len(stuck) < len(frames)
+

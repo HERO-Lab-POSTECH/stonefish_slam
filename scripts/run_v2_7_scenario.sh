@@ -29,7 +29,9 @@
 #      OVERRIDE_CONFIG (comma-separated profiles),
 #      LOG_DIR (launch.log goes here; default a new /tmp/run_v2_7.* dir),
 #      READY_TIMEOUT (s to wait for the SLAM node, default 120),
-#      STOP_TIMEOUT (s to wait after SIGINT before SIGTERM, default 20)
+#      STOP_TIMEOUT (s to wait after SIGINT before SIGTERM, default 20),
+#      DRAIN_QUIET (s without a new keyframe, the queue empty, before stopping; default 15),
+#      DRAIN_TIMEOUT (s to wait for that at most, default 600)
 # Exit status 0 = the window was played and every node was still up at its end.
 set -o pipefail
 
@@ -234,8 +236,29 @@ while :; do
     break
 done
 
-echo "[run] draining 15s"
-for ((i = 0; i < 30; i++)); do sleep 0.5; done   # bash runs a trap only between commands
+# Stop only once the node has processed every keyframe it chose: it drops the ones still queued
+# when it stops (main(): executor.shutdown), so a fixed 15 s drain made the result depend on load
+# (rev-spread 12-09). Each keyframe logs `kf_queue=<waiting>` when its processing starts; wait
+# until the newest such line says 0 and no keyframe has started for DRAIN_QUIET s. Done here, not
+# in the node: the script already owns the stop and reads the log, whereas the node would have to
+# take SIGINT over from rclpy and finish before `ros2 launch` escalates to SIGTERM.
+# ponytail: DRAIN_QUIET (15 s, the old fixed drain) must exceed one keyframe's processing and the
+# gap between keyframes while the sonar backlog is worked off; past it the last keyframe can still
+# be cut. Upgrade path: a "processing done" line per keyframe, or a service the script can ask.
+DRAIN_QUIET="${DRAIN_QUIET:-15}"
+DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-600}"
+echo "[run] draining: keyframe queue empty and ${DRAIN_QUIET}s without a new keyframe (at most ${DRAIN_TIMEOUT}s)"
+last_n=-1
+quiet=0
+for ((i = 0; i < DRAIN_TIMEOUT * 2; i++)); do   # 0.5 s steps: bash runs a trap only between commands
+    n=$(grep -c 'kf_queue=' "$LAUNCH_LOG")
+    q=$(grep -o 'kf_queue=[0-9]*' "$LAUNCH_LOG" | tail -n 1)
+    if [ "$n" = "$last_n" ]; then quiet=$((quiet + 1)); else quiet=0; last_n=$n; fi
+    [ "${q:-kf_queue=0}" = "kf_queue=0" ] && ((quiet >= DRAIN_QUIET * 2)) && break
+    sleep 0.5
+done
+((i < DRAIN_TIMEOUT * 2)) \
+    || echo "[run] warning: ${q:-no keyframe} after ${DRAIN_TIMEOUT}s — stopping with keyframes queued" >&2
 node_died && die "a node of the launch died during the run — $LAUNCH_LOG"
 group_alive "$LAUNCH_PGID" || die "the launch exited during the run — $LAUNCH_LOG"
 group_alive "$ACC_PGID" || die "traj_2d_error_accumulator exited during the run"

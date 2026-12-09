@@ -106,3 +106,23 @@ def test_second_and_third_signal_during_cleanup_do_not_skip_the_escalation(tmp_p
     assert rc == 130, text
     assert "SIGKILL" in text, "the escalation was cut short:\n" + text
     assert not [p for p in victims if _alive(p)], "nodes left running:\n" + text
+
+
+def test_the_stop_waits_until_the_keyframe_queue_is_empty(tmp_path):
+    """The node drops the keyframes still queued when it stops, so the script waits for the last
+    `kf_queue=` line to say 0 and for DRAIN_QUIET s without a new keyframe (rev-spread 12-09)."""
+    text = SCRIPT.read_text()
+    start = text.index('DRAIN_QUIET="${DRAIN_QUIET:-15}"')
+    end = text.index("\n", text.index("stopping with keyframes queued")) + 1
+    (tmp_path / "drain.sh").write_text(text[start:end])
+    log = tmp_path / "launch.log"
+    log.write_text("[INSTR] sync t=1 kf_wait=0.1 kf_queue=1\n")
+    env = dict(os.environ, LAUNCH_LOG=str(log), DRAIN_QUIET="1", DRAIN_TIMEOUT="60")
+    proc = subprocess.Popen(["bash", str(tmp_path / "drain.sh")], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    time.sleep(2.0)
+    assert proc.poll() is None, "stopped while a keyframe was still queued"
+    with open(log, "a") as fh:
+        fh.write("[INSTR] sync t=2 kf_wait=0.2 kf_queue=0\n")
+    _, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0 and "warning" not in err
