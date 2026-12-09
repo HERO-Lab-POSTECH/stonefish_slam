@@ -23,27 +23,43 @@ def usable_cpu_count(cgroup_root: str = '/sys/fs/cgroup', proc_cgroup: str = '/p
                      affinity: Optional[int] = None) -> int:
     """CPUs this process can keep busy at once: its CPU affinity, capped by a CFS quota.
 
-    The worker count of every scipy.fft call here. `workers=-1` means `os.cpu_count()`, every CPU
-    of the host. Held to fewer by a CPU quota (`docker run --cpus=N`, a systemd CPUQuota), that many
-    threads spend the quota early in each period and the kernel then stops every thread of the
-    group — the navigation output and the middleware threads too — until the next period. Offline at
-    1 CPU (krit tracks/throughput.md) the FFT seed took twice as long with the host's 28 threads as
-    with one, the numbers bit for bit the same (pocketfft gives each 1-D transform to one thread).
+    The worker count of every scipy.fft call here. Before, `workers=-1` meant `os.cpu_count()`, every
+    CPU of the host, whatever the affinity (`--cpuset-cpus=0-3` gave the host's count, now 4). Held to
+    fewer by a CPU quota (`docker run --cpus=N`, a systemd CPUQuota), that many threads spend the
+    quota early in each period and the kernel then stops every thread of the group — the navigation
+    output and the middleware threads too — until the next period. Offline at 1 CPU (krit
+    tracks/throughput.md) the FFT seed took twice as long with the host's 28 threads as with one.
+    On x86-64 (and macOS arm64) the numbers are bit for bit the same at any thread count.
+    ponytail: on Linux aarch64 (the Jetson) pocketfft's results differ in the last bits between
+    thread counts (independent review, scipy 1.10 · 1.15 manylinux arm64; one count against itself
+    is deterministic). There, without a quota or a narrowed affinity, the count is the CPU count as
+    before; with one, the FFT seed differs from before in the last bits — whether a keyframe or loop
+    decision moves was not measured. Measure that on the Jetson before running the node there under
+    a quota.
 
-    The quota is the cgroup v2 `cpu.max` of this process's cgroup and of each ancestor, the smallest
-    one, rounded down (a fractional CPU is left to the other threads), one at least.
-    ponytail: cgroup v1 (`cpu.cfs_quota_us`) is not read — there the affinity alone counts, as
-    before this function; read the v1 cpu controller's quota if a v1 host runs the node under one.
+    The quota is the cgroup v2 `cpu.max` of this process's cgroup and of each ancestor visible from
+    its cgroup namespace (with a private namespace, docker's default on cgroup v2, the container's
+    own cgroup is the root and quotas above it are not seen), the smallest one, rounded down (with a
+    fractional quota such as 1.5 CPUs the remainder is left to the other threads), one at least.
+    ponytail: cgroup v1 (`cpu.cfs_quota_us`) is not read — there the affinity alone counts; read the
+    v1 cpu controller's quota if a v1 host runs the node under one.
+    ponytail: without `os.sched_getaffinity` (macOS) the affinity is `os.cpu_count()` and no cgroup
+    exists to read — the count of the old `workers=-1`.
 
     Args:
         cgroup_root: where the cgroup v2 hierarchy is mounted.
         proc_cgroup: this process's cgroup membership (`0::<path>` on cgroup v2).
-        affinity: CPUs in the affinity mask; None reads `os.sched_getaffinity(0)`.
+        affinity: CPUs in the affinity mask; None reads `os.sched_getaffinity(0)`, or
+            `os.cpu_count()` where the platform has no affinity call.
 
     Returns:
         int: the worker count, >= 1.
     """
-    n = len(os.sched_getaffinity(0)) if affinity is None else int(affinity)
+    if affinity is None:
+        getaffinity = getattr(os, 'sched_getaffinity', None)
+        n = len(getaffinity(0)) if getaffinity is not None else (os.cpu_count() or 1)
+    else:
+        n = int(affinity)
     try:
         with open(proc_cgroup) as f:
             path = next((line[3:].strip() for line in f if line.startswith('0::')), None)
@@ -64,7 +80,11 @@ def usable_cpu_count(cgroup_root: str = '/sys/fs/cgroup', proc_cgroup: str = '/p
 
 @functools.lru_cache(maxsize=None)
 def _fft_workers() -> int:
-    """`usable_cpu_count()`, read once per process."""
+    """`usable_cpu_count()`, read once per process.
+
+    ponytail: cached at the first call — a later `docker update --cpus` or `taskset` change is not
+    followed. Upgrade path: read `usable_cpu_count()` on every call (a few small file reads per FFT).
+    """
     return usable_cpu_count()
 
 
@@ -565,8 +585,12 @@ class FFTLocalizer:
         # 거는 것은 측정된 적이 없다.
         if lowpass and self.trans_lowpass > 0.0:
             # 마스크가 남기는 칸(0.5 에서 약 20 %)에서만 만들고 정규화한다. 버리는 칸은 마스크를
-            # 곱하면 어차피 0 이다. 남기는 칸의 셈은 전체 식과 같은 순서라 값이 칸마다 같고,
-            # 버리는 칸은 +0 이다(전체 식은 ±0 — 역변환 뒤 abs 가 지운다).
+            # 곱하면 어차피 0 이고, 여기서는 +0 이다(전체 식은 ±0 — 역변환 뒤 abs 가 지운다).
+            # 남기는 칸의 값은 numpy 1.25 미만에서 옛 전체 식과 비트 같고, 그 이상에서는 마지막
+            # 자리가 다를 수 있다: 옛 식 `F1 * np.conj(F2)` 은 큰 배열(256 KiB 넘음)에서 numpy 가
+            # 오른쪽 임시 배열을 제자리로 다시 써 실제로는 `conj(F2) * F1` 순서로 셈하고, 1.25 부터의
+            # SIMD 복소 곱은 두 순서가 비트로 같지 않다. 독립 검토의 300 쌍 비교(numpy 1.26):
+            # 회전 선택이 바뀐 쌍 0, 병진이 마지막 자리만 다른 쌍 83(최대 1.2e-16 m).
             idx, keep = self._lowpass_index(F2.shape)
             cross = F1.ravel()[idx] * np.conj(F2.ravel()[idx]) * keep
             cross_power_spectrum = np.zeros(F2.shape, dtype=cross.dtype)

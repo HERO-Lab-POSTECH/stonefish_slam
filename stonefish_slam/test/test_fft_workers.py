@@ -7,18 +7,20 @@
 `workers=-1` 은 `os.cpu_count()` — 호스트의 모든 CPU(krit 서버 28)다. 컨테이너가
 `--cpus=N` (CFS 할당량)으로 묶이면 그만큼의 스레드가 주기마다 할당량을 먼저 써 버리고,
 커널은 다음 주기까지 그룹의 모든 스레드를 세운다 — 항법 출력 스레드와 DDS 스레드까지.
-1 CPU 오프라인 재생에서 FFT 시드가 28 스레드로 1 스레드의 두 배 걸렸고 결과는 비트까지
+1 CPU 오프라인 재생(Linux x86-64)에서 FFT 시드가 28 스레드로 1 스레드의 두 배 걸렸고 결과는 비트까지
 같았다(krit 작업 폴더 tracks/throughput.md).
 
 여기서 고정하는 것:
   1. `usable_cpu_count` 가 cgroup v2 `cpu.max` 할당량(자기와 조상 중 가장 작은 것, 내림)으로
      친화 CPU 수를 줄인다. 할당량이 없거나 읽을 수 없으면 친화 CPU 수 그대로.
   2. 이 모듈의 모든 scipy.fft 호출이 그 수(`_fft_workers()`)를 쓴다 — 상수 -1 이 남지 않는다.
-  3. 전제: 스레드 수가 변환 결과를 바꾸지 않는다(비트 같음). 이것이 깨지면 이 고침은
-     결과를 바꾸는 고침이 된다.
+  3. 전제: x86-64 · macOS 에서 스레드 수가 변환 결과를 바꾸지 않는다(비트 같음). 이것이 깨지면
+     이 고침은 결과를 바꾸는 고침이 된다. Linux aarch64(Jetson)에서는 이 전제가 성립하지 않는다
+     (아래 전제 시험의 건너뜀 까닭).
 """
 import ast
 import os
+import platform
 import sys
 import types
 from pathlib import Path
@@ -74,12 +76,21 @@ def test_a_fractional_quota_rounds_down_and_never_below_one(fft_module, tmp_path
     assert fft_module.usable_cpu_count(root, proc, affinity=16) == 2
     root, proc = _tree(tmp_path / "half", "0::/\n", {".": "50000 100000\n"})
     assert fft_module.usable_cpu_count(root, proc, affinity=16) == 1
+    # 1.5 rounds to 2 but floors to 1 (2.5 and 0.5 cannot tell them apart: round() gives 2 and 0)
+    root, proc = _tree(tmp_path / "one_and_half", "0::/\n", {".": "150000 100000\n"})
+    assert fft_module.usable_cpu_count(root, proc, affinity=16) == 1
 
 
 def test_the_smallest_quota_on_the_path_counts(fft_module, tmp_path):
     # host cgroup namespace: the process sits deeper; a parent slice holds the quota
     root, proc = _tree(tmp_path, "0::/system.slice/docker-abc.scope\n", {
         "system.slice/docker-abc.scope": "max 100000\n",
+        "system.slice": "400000 100000\n",
+    })
+    assert fft_module.usable_cpu_count(root, proc, affinity=28) == 4
+    # the first quota met (the child's 8) is not the answer when a parent holds a smaller one
+    root, proc = _tree(tmp_path / "nested", "0::/system.slice/docker-abc.scope\n", {
+        "system.slice/docker-abc.scope": "800000 100000\n",
         "system.slice": "400000 100000\n",
     })
     assert fft_module.usable_cpu_count(root, proc, affinity=28) == 4
@@ -106,8 +117,38 @@ def test_cgroup_v1_or_unreadable_membership_keeps_the_affinity(fft_module, tmp_p
 
 
 def test_the_default_reads_this_process(fft_module):
+    getaffinity = getattr(os, "sched_getaffinity", None)
     n = fft_module.usable_cpu_count()
-    assert 1 <= n <= len(os.sched_getaffinity(0))
+    assert 1 <= n <= (len(getaffinity(0)) if getaffinity is not None else os.cpu_count())
+
+
+def test_the_affinity_counts_not_the_host_cpu_count(fft_module, tmp_path, monkeypatch):
+    # --cpuset-cpus=0-2 on a 28-CPU host: the old workers=-1 meant 28
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 28)
+    root, proc = _tree(tmp_path, "0::/\n", {".": "max 100000\n"})
+    assert fft_module.usable_cpu_count(root, proc) == 3
+
+
+def test_without_an_affinity_call_the_cpu_count_is_used(fft_module, tmp_path, monkeypatch):
+    # macOS has no os.sched_getaffinity: this used to raise on every FFT call
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    root, proc = str(tmp_path / "no_fs"), str(tmp_path / "no_proc_cgroup")
+    assert fft_module.usable_cpu_count(root, proc) == 6
+    monkeypatch.setattr(os, "cpu_count", lambda: None)               # count unknown
+    assert fft_module.usable_cpu_count(root, proc) == 1
+
+
+def test_the_worker_count_is_read_once_per_process(fft_module, monkeypatch):
+    reads = []
+    monkeypatch.setattr(fft_module, "usable_cpu_count", lambda: reads.append(1) or 3)
+    fft_module._fft_workers.cache_clear()
+    try:
+        assert [fft_module._fft_workers() for _ in range(3)] == [3, 3, 3]
+        assert len(reads) == 1, "read on every FFT call"
+    finally:
+        fft_module._fft_workers.cache_clear()
 
 
 def test_every_fft_call_uses_the_derived_worker_count():
@@ -123,8 +164,22 @@ def test_every_fft_call_uses_the_derived_worker_count():
             and w.func.id == "_fft_workers", f"line {c.lineno}: workers={ast.dump(w) if w else None}"
 
 
+_LINUX_AARCH64 = platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64")
+
+
+@pytest.mark.skipif(
+    _LINUX_AARCH64,
+    reason="Linux aarch64: pocketfft differs in the last bits between thread counts (independent "
+           "review, scipy 1.10 / 1.15 manylinux arm64; one count against itself is deterministic). The "
+           "bit-equality claim is made for x86-64 and macOS only; on the Jetson the count equals the CPU "
+           "count as before unless a quota or a narrowed affinity applies (ponytail in usable_cpu_count).")
 def test_the_worker_count_does_not_change_the_transform():
-    """전제 — pocketfft 는 1-D 변환 하나를 한 스레드가 다 한다. 크기는 직교영상 패딩 뒤(1044x1445)."""
+    """전제 — x86-64 · macOS 에서 스레드 수가 변환 결과를 바꾸지 않는다. 크기는 직교영상 패딩 뒤(1044x1445).
+
+    Linux aarch64 에서는 성립하지 않아 건너뛴다. 실패로 두지 않는 까닭: 거기서는 이 주장을 하지 않고
+    (docstring · CHANGELOG 를 x86-64 · macOS 로 한정), 할당량 · 좁힌 친화가 없으면 스레드 수가 예전과
+    같다. 조건을 느슨하게(allclose) 하면 x86-64 에서 전제가 깨지는 것도 못 잡으므로 그렇게 하지 않는다.
+    """
     sfft = pytest.importorskip("scipy.fft")
     rng = np.random.default_rng(0)
     img = rng.random((1044, 1445))
