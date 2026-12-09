@@ -29,18 +29,22 @@ def usable_cpu_count(cgroup_root: str = '/sys/fs/cgroup', proc_cgroup: str = '/p
     quota early in each period and the kernel then stops every thread of the group — the navigation
     output and the middleware threads too — until the next period. Offline at 1 CPU (krit
     tracks/throughput.md) the FFT seed took twice as long with the host's 28 threads as with one.
-    On x86-64 (and macOS arm64) the numbers are bit for bit the same at any thread count.
-    ponytail: on Linux aarch64 (the Jetson) pocketfft's results differ in the last bits between
-    thread counts (independent review, scipy 1.10 · 1.15 manylinux arm64; one count against itself
-    is deterministic). There, without a quota or a narrowed affinity, the count is the CPU count as
-    before; with one, the FFT seed differs from before in the last bits — whether a keyframe or loop
-    decision moves was not measured. Measure that on the Jetson before running the node there under
-    a quota.
+    Measured bit for bit the same: x86-64 1 vs 4 threads (unit test) and 28 vs 1 (whole offline
+    replays), macOS arm64 1 vs 4. Other counts and platforms were not measured.
+    ponytail: on linux/arm64 with the manylinux scipy wheels (1.10 · 1.15, measured by the independent
+    review) pocketfft's results differ in the last bits between thread counts; one count against
+    itself is deterministic. The Jetson's apt scipy was not measured. Without a quota or a narrowed
+    affinity the count is the CPU count as before; with one, the FFT seed may differ from before in
+    the last bits — whether a keyframe or loop decision moves was not measured. Measure that on the
+    Jetson before running the node there under a quota.
 
     The quota is the cgroup v2 `cpu.max` of this process's cgroup and of each ancestor visible from
     its cgroup namespace (with a private namespace, docker's default on cgroup v2, the container's
     own cgroup is the root and quotas above it are not seen), the smallest one, rounded down (with a
     fractional quota such as 1.5 CPUs the remainder is left to the other threads), one at least.
+    The quota is shared by every thread and process of the cgroup (the whole container), and this
+    count is what the FFT alone may use: with an integer quota the FFT threads can still take all of
+    it for their span, the other threads waiting meanwhile.
     ponytail: cgroup v1 (`cpu.cfs_quota_us`) is not read — there the affinity alone counts; read the
     v1 cpu controller's quota if a v1 host runs the node under one.
     ponytail: without `os.sched_getaffinity` (macOS) the affinity is `os.cpu_count()` and no cgroup

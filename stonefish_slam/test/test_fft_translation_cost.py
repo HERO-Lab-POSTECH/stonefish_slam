@@ -107,7 +107,14 @@ def test_the_lowpass_path_reads_only_the_bins_it_keeps(fft_module):
 
 
 def test_the_unfiltered_path_is_the_full_product(fft_module):
-    """저역통과가 꺼진 경로(회전 상관)는 그대로 전체 식이다."""
+    """저역통과가 꺼진 경로(회전 상관)는 그대로 전체 식이다 — 반올림 크기 안에서 본다.
+
+    비트 같음으로 보지 않는 까닭: 맥 numpy 1.26(arm64)에서는 48x64 의 `F1 * np.conj(F2)` 를 같은 입력으로
+    다시 셈해도 비트가 달라질 때가 있다(독립 검토: 한 프로세스 안 3000 번 중 230 번, 다시 재니 5 번. 피연산자의
+    메모리 정렬을 16 바이트씩 바꿔도 같아 정렬 탓은 아니고, 원인은 밝히지 못했다). 곱 자체가 그 플랫폼에서 결정적이지
+    않아 비트 같음 시험은 30 판 중 3–6 판이 실패했다. 저역 마스크를 잘못 걸면 차이는 반올림 크기를 훨씬
+    넘으므로 이 시험이 보려는 것(마스크 없는 전체 식)은 그대로 잡힌다. 8 eps 는 첫 시험과 같은 여유다.
+    """
     rng = np.random.default_rng(3)
     img1, img2 = rng.random((48, 64)), rng.random((48, 64))
     f = _bare(fft_module, lowpass=0.0)
@@ -116,7 +123,8 @@ def test_the_unfiltered_path_is_the_full_product(fft_module):
     F1, F2 = sfft.fft2(img1, workers=w), sfft.fft2(img2, workers=w)
     cp = F1 * np.conj(F2)
     expect = np.fft.fftshift(np.abs(sfft.ifft2(cp / (np.abs(cp) + 1e-10), workers=w)))
-    assert np.array_equal(pcm, expect)
+    eps = np.finfo(np.float64).eps
+    assert np.abs(pcm - expect).max() <= 8 * eps * expect.max()
 
 
 def _localizer(module, candidates):

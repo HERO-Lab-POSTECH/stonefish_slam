@@ -49,7 +49,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **FFT 시드의 스레드 수를 이 프로세스가 쓸 수 있는 CPU 수로 — CPU 할당량 아래에서 키프레임 처리가 두 배 걸렸다 (처리량,
-  x86-64 · macOS 에서 결과 비트 같음)** (`core/localization_fft.py` `usable_cpu_count` · `_fft_workers`). `scipy.fft ...
+  잰 x86-64 · macOS 에서 결과 비트 같음)** (`core/localization_fft.py` `usable_cpu_count` · `_fft_workers`). `scipy.fft ...
   workers=-1` 은 `os.cpu_count()` — 호스트 CPU 전부(krit 서버 28)였다. `docker run --cpus=N` 처럼 CFS 할당량에 묶인 프로세스에서는
   그 스레드들이 주기 앞부분에 할당량을 다 쓰고 커널이 그룹의 모든 스레드(항법 출력 · DDS 포함)를 다음 주기까지 세운다. 이제
   친화 CPU 수를 cgroup v2 `cpu.max` 할당량(자기 cgroup 과 그 cgroup 이름공간에서 보이는 조상 중 가장 작은 것, 내림, 1 이상)으로
@@ -58,17 +58,20 @@ All notable changes to this project will be documented in this file.
   - 한계(독립 검토 12-09 뒤 적음): 사설 cgroup 이름공간(cgroup v2 의 docker 기본)에서는 컨테이너 자기 cgroup 이 뿌리라 그 위
     조상의 할당량은 안 보인다. cgroup v1 할당량은 읽지 않는다. 수는 프로세스마다 첫 호출에 한 번 읽어, 그 뒤의
     `docker update --cpus` · `taskset` 변경은 따라가지 않는다(업그레이드 길: 호출마다 읽기). `os.sched_getaffinity` 가 없는
-    macOS 에서는 `os.cpu_count() or 1` 을 쓴다(검토 전에는 FFT 호출마다 AttributeError). **Linux aarch64(Jetson)에서는 pocketfft
-    결과가 스레드 수에 따라 마지막 자리에서 다르다**(검토자 실측, scipy 1.10 · 1.15 manylinux arm64; 같은 수끼리는 결정적) —
-    할당량이나 좁힌 친화 아래에서 돌리면 FFT 시드가 예전과 마지막 자리에서 다를 수 있고, 그것이 키프레임 · 루프 결정에 닿는지는
-    재지 않았다.
+    macOS 에서는 `os.cpu_count() or 1` 을 쓴다(검토 전에는 FFT 호출마다 AttributeError). 할당량은 cgroup(컨테이너) 안 모든
+    스레드 · 프로세스가 나눠 쓰고, 이 수는 FFT 혼자 쓸 수 있는 몫이다 — 정수 할당량이면 FFT 스레드들이 그동안 할당량을 다 쓸 수
+    있다. **비트 같음은 잰 범위만**: x86-64 의 스레드 1 대 4(단위 시험) · 28 대 1(전체 재생), macOS arm64 의 1 대 4. **linux/arm64
+    의 manylinux scipy 휠(1.10 · 1.15)에서는 pocketfft 결과가 스레드 수에 따라 마지막 자리에서 다르다**(독립 검토가 잼; 같은 수끼리는
+    결정적; Jetson 의 apt scipy 는 재지 않음) — 할당량이나 좁힌 친화 아래에서 돌리면 FFT 시드가 예전과 마지막 자리에서 다를 수
+    있고, 그것이 키프레임 · 루프 결정에 닿는지는 재지 않았다.
   - 측정(오프라인 1 CPU 한 프로세스 재생 — 노드 콜백을 실행기 없이 부름, `2026-12-08-lawnmower-r1-bias-deviation-s0`, 시작
     부하 2–13, integ → 고침 → integ → 고침 번갈아, krit 작업 폴더 `tracks/throughput.md`): 키프레임 콜백 평균 3.13 · 3.05 s →
     1.46 · 1.51 s(−52 %), 그중 FFT 시드 2.75 · 2.85 → 1.28 · 1.33 s, 판 전체 CPU 1185 → 582 · 601 s, 할당량에 막힌 주기 98 % →
     24 · 47 %. 부하 40 에서는 이득이 작다(스레드 수만 바꾼 같은 키프레임 162 개: 3.20 → 2.85 s, −11 %). 다른 파이썬 스레드가
     깨어나기까지 더 걸린 시간(1 ms 잠 탐침)은 같은 낮은 부하 · 같은 창에서 p99 48.5 → 0.68 ms, 최대 98.9 → 17.5 ms.
   - 결과: 네 판 모두(Linux x86-64) 키프레임 stamp 384 · 최종 자세 · 루프 14 · `[INSTR]` · `[LOOP]` 줄 2384 가 비트까지 같다.
-  - 시험: `test_fft_workers.py`(스레드 수 사이 비트 같음 전제는 Linux aarch64 에서 까닭과 함께 건너뜀).
+  - 시험: `test_fft_workers.py`(스레드 수 사이 비트 같음 전제는 Linux aarch64 에서 까닭과 함께 건너뜀 — manylinux 휠에서 깨짐,
+    Jetson 의 apt scipy 는 재지 않음).
 
 - **지도 부피 M1b 의 지도 해저면을 문서대로 굴림공으로 (채점 결함, 점수가 내려감 — lead 결정 12-08 「정직한 숫자가 먼저」)**
   (`eval/map_reference.seabed_from_top`). 문서(모듈 docstring, cam-b 설계 §4.1)는 「그 반경의 공이 표면 아래에서 굴러
@@ -395,15 +398,17 @@ All notable changes to this project will be documented in this file.
     `conj(F2) * F1` 과 같고 `F1 * conj(F2)` 와 다름을 확인; 상관면 상대 차 2.8e-17). 독립 검토의 300 쌍 비교(numpy 1.26):
     회전 선택이 바뀐 쌍 0, 병진이 마지막 자리만 다른 쌍 83(최대 1.2e-16 m). 키프레임 · 루프 결정에 닿는지는 전체 재생으로 재지
     않았다.
-  - 최대 메모리: 이긴 가설의 상관면(float64)과 교차 스펙트럼(complex128)을 보간까지 들고 있어 1020x1260 기준 약 31 MB 가 함께
-    산다(독립 검토).
+  - 최대 메모리: 이긴 가설의 상관면(float64)과 교차 스펙트럼(complex128)을 보간까지 들고 있다. 같은 입력의 `estimate_transform`
+    한 번(1020x1260, 후보 9)을 tracemalloc 으로 잰 최대 추가 메모리가 147.1 MiB(322ee89) → 190.2 MiB 로 +43 MiB 다(독립 검토).
   - 측정(krit 작업 폴더 `tracks/throughput.md` §10): 미리 정한 번갈아 재기(고치기 전 → 뒤 → 전 → 뒤, 회차 1)는 **기준을 못
     넘었다** — 판마다 호스트 부하가 2–25 로 달라, 고친 첫 판(도중 부하 17, 고치지 않은 단계까지 +33 %)이 고치기 전 첫 판보다
     느렸다(키프레임 콜백 평균 1.515 대 1.473 s; 나머지 고친 판 1.257 · 1.127 s, 고치기 전 1.711 · 1.949 s). 부하를 지우려 사후에
     더한 한 재생 안의 짝 재기(같은 입력으로 옛 · 새 `estimate_transform` 을 호출마다 순서를 바꿔 248 번, 부하 1.5 → 25)에서 결과
     248/248 같음, 시간 비 중앙 0.80(평균 1.25 → 1.01 s, 새 것이 빠른 호출 241). 위상상관 횟수 4941 → 4502.
   - 시험: `test_fft_translation_cost.py`, `test_fft_rotation_candidates.py`(상관면은 가설마다 한 번). 저역 상관면이 옛 식과 같음은
-    8 eps 안에서 본다 — 손으로 고른 여유다(관측 최대 2.3 eps).
+    8 eps 안에서 본다 — 손으로 고른 여유다(관측 최대 2.3 eps). 저역 없는 경로가 전체 식인지도 같은 허용치로 본다: 맥 numpy
+    1.26(arm64)에서는 48x64 의 `F1 * np.conj(F2)` 를 같은 입력으로 다시 셈해도 비트가 달라질 때가 있어(독립 검토: 3000 번 중 230
+    번, 원인 모름 · 메모리 정렬은 아님) 비트 같음 시험이 30 판 중 5 판 실패했다 → 허용치로 바꾼 뒤 30 판 0 실패.
 
 - **루프 PCM 의 최소 개수 `loop.min_pcm` 4 를 확률 상한에서 유도 (기본 동작 변경, 통합 판 12-08)** — 파라미터 `loop.min_pcm` 삭제.
   자료를 공유하지 않는 루프의 최소 개수 k 는 C(W, k)·α^k ≤ α 를 만족하는 가장 작은 수다(W = PCM 창, α = 1 − `loop.confidence`;

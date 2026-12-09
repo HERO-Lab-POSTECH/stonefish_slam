@@ -14,9 +14,10 @@
   1. `usable_cpu_count` 가 cgroup v2 `cpu.max` 할당량(자기와 조상 중 가장 작은 것, 내림)으로
      친화 CPU 수를 줄인다. 할당량이 없거나 읽을 수 없으면 친화 CPU 수 그대로.
   2. 이 모듈의 모든 scipy.fft 호출이 그 수(`_fft_workers()`)를 쓴다 — 상수 -1 이 남지 않는다.
-  3. 전제: x86-64 · macOS 에서 스레드 수가 변환 결과를 바꾸지 않는다(비트 같음). 이것이 깨지면
-     이 고침은 결과를 바꾸는 고침이 된다. Linux aarch64(Jetson)에서는 이 전제가 성립하지 않는다
-     (아래 전제 시험의 건너뜀 까닭).
+  3. 전제: x86-64 · macOS 에서 스레드 수가 변환 결과를 바꾸지 않는다(비트 같음 — 잰 것은 1 대 4,
+     x86-64 재생 28 대 1). 이것이 깨지면 이 고침은 결과를 바꾸는 고침이 된다. linux/arm64 의 manylinux
+     scipy 휠에서는 이 전제가 성립하지 않았다(독립 검토가 잼; Jetson 의 apt scipy 는 재지 않음 — 아래
+     전제 시험의 건너뜀 까닭).
 """
 import ast
 import os
@@ -169,14 +170,16 @@ _LINUX_AARCH64 = platform.system() == "Linux" and platform.machine() in ("aarch6
 
 @pytest.mark.skipif(
     _LINUX_AARCH64,
-    reason="Linux aarch64: pocketfft differs in the last bits between thread counts (independent "
-           "review, scipy 1.10 / 1.15 manylinux arm64; one count against itself is deterministic). The "
-           "bit-equality claim is made for x86-64 and macOS only; on the Jetson the count equals the CPU "
-           "count as before unless a quota or a narrowed affinity applies (ponytail in usable_cpu_count).")
+    reason="Linux aarch64: with the manylinux scipy wheels (1.10 / 1.15, measured by the independent "
+           "review) pocketfft differs in the last bits between thread counts; one count against itself is "
+           "deterministic. The Jetson's apt scipy was not measured. The bit-equality claim is made for "
+           "x86-64 and macOS only; without a quota or a narrowed affinity the count equals the CPU count "
+           "as before (ponytail in usable_cpu_count).")
 def test_the_worker_count_does_not_change_the_transform():
-    """전제 — x86-64 · macOS 에서 스레드 수가 변환 결과를 바꾸지 않는다. 크기는 직교영상 패딩 뒤(1044x1445).
+    """전제 — x86-64 · macOS 에서 스레드 1 대 4 가 변환 결과를 바꾸지 않는다. 크기는 직교영상 패딩 뒤(1044x1445).
 
-    Linux aarch64 에서는 성립하지 않아 건너뛴다. 실패로 두지 않는 까닭: 거기서는 이 주장을 하지 않고
+    Linux aarch64 에서는 건너뛴다 — manylinux 휠에서 성립하지 않았고(독립 검토), Jetson 의 apt scipy 는 재지
+    않았다. 실패로 두지 않는 까닭: 거기서는 이 주장을 하지 않고
     (docstring · CHANGELOG 를 x86-64 · macOS 로 한정), 할당량 · 좁힌 친화가 없으면 스레드 수가 예전과
     같다. 조건을 느슨하게(allclose) 하면 x86-64 에서 전제가 깨지는 것도 못 잡으므로 그렇게 하지 않는다.
     """
