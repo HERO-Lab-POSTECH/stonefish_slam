@@ -181,6 +181,10 @@ class CameraLoopInput:
                 # alive): the buffered images, the last keyframe processed and the first stamp belong to the old
                 # timeline — start them again, or the old images at the front are never pruned (review 12-09:
                 # 7,070 images, 6.5 GB)
+                # ponytail: from stamps alone, one image later than the processing lag (2-3 s at server load ~40)
+                # cannot be told from a rewind without a threshold — it empties the buffer and the next 1-2 keyframes
+                # lose their images. Upgrade: the node's clock jump callback (rclpy Clock.create_jump_callback with
+                # a JumpThreshold on backward jumps, as /clock goes back on a replay) resets the buffer instead.
                 self.images.clear()
                 self._t_done = self._t_first = None
             if self.images and t < self.images[-1][0]:
