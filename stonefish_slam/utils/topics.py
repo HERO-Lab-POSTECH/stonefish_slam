@@ -35,7 +35,32 @@ MAPPING_GET_MAP_SERVICE = SLAM_NS + "mapping/get_map"
 SONAR_FEATURE_TOPIC = SLAM_NS + "feature_extraction/feature"
 SONAR_FEATURE_IMG_TOPIC = SLAM_NS + "feature_extraction/feature_img"
 
+
+def publisher_counts(node, inputs) -> str:
+    """'<label>=<topic> pubs=<n> matched=<m>' for each (label, topic, reader QoS profile).
+
+    pubs: the publishers the ROS graph shows on the topic; matched: those that offer what the
+    reader requests, for the two request-offered policies the readers here set (a RELIABLE reader
+    takes only a RELIABLE writer, a TRANSIENT_LOCAL one only a TRANSIENT_LOCAL writer). A source
+    that cannot connect shows as pubs > matched — nothing else says so but a QoS warning.
+    Reliability is a parameter nowhere; whether to make it one is the operator's decision.
+    """
+    parts = []
+    for label, topic, qos in inputs:
+        infos = node.get_publishers_info_by_topic(topic)
+        matched = sum(1 for info in infos if _offers(info.qos_profile, qos))
+        parts.append(f"{label}={topic} pubs={len(infos)} matched={matched}")
+    return " ".join(parts)
+
+
+def _offers(offered, requested) -> bool:
+    return ((requested.reliability.name != 'RELIABLE' or offered.reliability.name == 'RELIABLE')
+            and (requested.durability.name != 'TRANSIENT_LOCAL'
+                 or offered.durability.name == 'TRANSIENT_LOCAL'))
+
+
 __all__ = [
+    'publisher_counts',
     'IMU_TOPIC',
     'DVL_TOPIC',
     'DEPTH_TOPIC',

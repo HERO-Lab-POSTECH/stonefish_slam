@@ -133,13 +133,15 @@ def _pose2(T) -> gtsam.Pose2:
 class CameraVOInput:
     """Subscriptions + one camera factor per keyframe."""
 
-    def __init__(self, node, odom_topic: str, qos):
+    def __init__(self, node, odom_topic: str, qos, callback_group=None):
         """Class constructor — declares `camera_vo.*` and subscribes.
 
         Args:
             node: the SLAMNode.
             odom_topic: the dead-reckoning nav_msgs/Odometry topic the SLAM node syncs with.
             qos: subscription QoS profile.
+            callback_group: the group of the thread that calls `factor` (slam.py: keyframe
+                processing), so the buffers are filled and read by one thread.
         """
         d = node.declare_parameter
         d('camera_vo.image_topics', ['/bluerov2/stereo/left/image_color',
@@ -174,12 +176,15 @@ class CameraVOInput:
         self.frames = OrderedDict()       # key -> keyframe entry (see _entry)
         self.count = dict(keyframes=0, factors=0, failed=0, no_images=0)
         msg_type = CompressedImage if g('camera_vo.compressed') else Image
-        node.create_subscription(CameraInfo, g('camera_vo.camera_info_topic'), self._on_info, qos)
+        node.create_subscription(CameraInfo, g('camera_vo.camera_info_topic'), self._on_info, qos,
+                                 callback_group=callback_group)
         for i, tp in enumerate(topics):
-            node.create_subscription(msg_type, tp, lambda m, i=i: self._on_image(i, m), qos)
-        node.create_subscription(Odometry, odom_topic, self._on_odom, qos)
+            node.create_subscription(msg_type, tp, lambda m, i=i: self._on_image(i, m), qos,
+                                     callback_group=callback_group)
+        node.create_subscription(Odometry, odom_topic, self._on_odom, qos, callback_group=callback_group)
         if g('camera_vo.imu_topic'):
-            node.create_subscription(Imu, g('camera_vo.imu_topic'), self._on_imu, qos)
+            node.create_subscription(Imu, g('camera_vo.imu_topic'), self._on_imu, qos,
+                                     callback_group=callback_group)
         self.log.info(f"camera_vo: {len(topics)} camera(s) {topics}, DR {odom_topic}, "
                       f"time_offset {self.time_offset} s, cov_scale {self.cov_scale}, Cauchy c {self.robust_c}")
 

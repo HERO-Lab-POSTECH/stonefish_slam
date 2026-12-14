@@ -13,7 +13,7 @@ import cv2
 import gtsam
 import numpy as np
 import time as time_pkg
-from typing import Tuple, List, Union as TypingUnion
+from typing import Tuple, List, Optional, Union as TypingUnion
 from scipy.optimize import shgo
 from sklearn.covariance import MinCovDet
 
@@ -28,6 +28,63 @@ from stonefish_slam.cpp import pcl
 from stonefish_slam.utils.sonar import OculusProperty
 from stonefish_slam.utils.conversions import g2n, n2g
 from stonefish_slam.utils.io import CodeTimer
+
+
+def is_keyframe(criteria, frame: Keyframe, last: Optional[Keyframe]) -> bool:
+    """Determine if a frame should be a keyframe.
+
+    Criteria:
+    - First frame is always keyframe
+    - Reject if angular velocity too high (motion blur)
+    - Must exceed minimum duration
+    - Must exceed translation OR rotation threshold
+
+    Only the two frames' stamps, dead-reckoning poses and twist are read, never the
+    factor graph: slam.py decides on every frame as it arrives, while the keyframes
+    already chosen may still be waiting to be processed (tracks/spread.md).
+
+    Args:
+        criteria: the thresholds — keyframe_duration, keyframe_duration_max,
+            keyframe_translation, keyframe_rotation, keyframe_max_angular_vel (a
+            Localization, or slam.py's own holder: mapping-only mode has no Localization)
+        frame: Candidate keyframe
+        last: the last keyframe chosen, None before the first
+
+    Returns:
+        True if frame should be added as keyframe
+    """
+    # First frame is always a keyframe
+    if last is None:
+        return True
+
+    # Reject if angular velocity too high (motion blur prevention)
+    if frame.twist is not None and criteria.keyframe_max_angular_vel > 0.0:
+        if abs(frame.twist.angular.z) > criteria.keyframe_max_angular_vel:
+            return False
+
+    # Check time duration (ROS2: Time has sec and nanosec fields)
+    frame_time_ns = frame.time.sec * 1e9 + frame.time.nanosec
+    current_time_ns = last.time.sec * 1e9 + last.time.nanosec
+    duration_ns = frame_time_ns - current_time_ns
+    keyframe_duration_ns = criteria.keyframe_duration.nanoseconds
+    if duration_ns < keyframe_duration_ns:
+        return False
+
+    # Force keyframe when maximum duration exceeded (keeps cadence steady
+    # in slow segments where translation/rotation thresholds never trip)
+    if criteria.keyframe_duration_max is not None:
+        if duration_ns >= criteria.keyframe_duration_max.nanoseconds:
+            return True
+
+    # Check translation and rotation
+    dr_odom = last.dr_pose.between(frame.dr_pose)
+    translation = np.linalg.norm(dr_odom.translation())
+    rotation = abs(dr_odom.theta())
+
+    return (
+        translation > criteria.keyframe_translation
+        or rotation > criteria.keyframe_rotation
+    )
 
 
 class Localization:
@@ -108,53 +165,9 @@ class Localization:
             return initial, move, True
         return estimated, move, False
 
-    def is_keyframe(self, frame: Keyframe) -> bool:
-        """Determine if a frame should be a keyframe.
-
-        Criteria:
-        - First frame is always keyframe
-        - Reject if angular velocity too high (motion blur)
-        - Must exceed minimum duration
-        - Must exceed translation OR rotation threshold
-
-        Args:
-            frame: Candidate keyframe
-
-        Returns:
-            True if frame should be added as keyframe
-        """
-        # First frame is always a keyframe
-        if not self.fg.keyframes:
-            return True
-
-        # Reject if angular velocity too high (motion blur prevention)
-        if frame.twist is not None and self.keyframe_max_angular_vel > 0.0:
-            if abs(frame.twist.angular.z) > self.keyframe_max_angular_vel:
-                return False
-
-        # Check time duration (ROS2: Time has sec and nanosec fields)
-        frame_time_ns = frame.time.sec * 1e9 + frame.time.nanosec
-        current_time_ns = self.fg.current_keyframe.time.sec * 1e9 + self.fg.current_keyframe.time.nanosec
-        duration_ns = frame_time_ns - current_time_ns
-        keyframe_duration_ns = self.keyframe_duration.nanoseconds
-        if duration_ns < keyframe_duration_ns:
-            return False
-
-        # Force keyframe when maximum duration exceeded (keeps cadence steady
-        # in slow segments where translation/rotation thresholds never trip)
-        if self.keyframe_duration_max is not None:
-            if duration_ns >= self.keyframe_duration_max.nanoseconds:
-                return True
-
-        # Check translation and rotation
-        dr_odom = self.fg.keyframes[-1].dr_pose.between(frame.dr_pose)
-        translation = np.linalg.norm(dr_odom.translation())
-        rotation = abs(dr_odom.theta())
-
-        return (
-            translation > self.keyframe_translation
-            or rotation > self.keyframe_rotation
-        )
+    def is_keyframe(self, frame: Keyframe, last: Optional[Keyframe]) -> bool:
+        """The module's is_keyframe(), with this Localization's thresholds."""
+        return is_keyframe(self, frame, last)
 
     def compute_icp(
         self,

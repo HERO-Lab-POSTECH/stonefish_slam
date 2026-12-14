@@ -24,7 +24,6 @@
     # ---- Feature extraction: real sonar is noisier and sparser ----
     CFAR.Pfa: 0.05
     filter.threshold: 40
-    filter.skip: 2
 
     # ---- Loop closure (core/loop_closure.py, on by default) ----
     # The old NSSM search and its relaxed gates for real bags (min_points 50, max_translation 10 m,

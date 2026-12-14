@@ -42,7 +42,8 @@ _EXPLICIT_IMPORTS = {
         {'ros_colorline_trajectory', 'ros_constraints'},
     ('stonefish_slam/core/slam.py', 'stonefish_slam.utils.topics'): {
         'LOCALIZATION_ODOM_TOPIC', 'SLAM_CLOUD_TOPIC', 'SLAM_CONSTRAINT_TOPIC',
-        'SLAM_NS', 'SLAM_ODOM_TOPIC', 'SLAM_POSE_TOPIC', 'SLAM_TRAJ_TOPIC'},
+        'SLAM_NS', 'SLAM_ODOM_TOPIC', 'SLAM_POSE_TOPIC', 'SLAM_TRAJ_TOPIC',
+        'publisher_counts'},          # 12-09: the `[INSTR] inputs` line (rev-spread)
 }
 
 

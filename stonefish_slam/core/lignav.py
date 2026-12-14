@@ -105,6 +105,7 @@ class PoseBuffer(object):
         self._items = []                      # (stamp_ns, Pose3, payload), increasing stamps
         self._buffer_ns = int(buffer_s * 1e9)
         self._behind_ns = None                # newest stamp seen older than the whole buffer
+        self.jumps_back = 0                   # how often time jumped back (the buffer was cleared)
 
     def add(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> bool:
         """Append one sample.
@@ -128,6 +129,7 @@ class PoseBuffer(object):
             _log.warning("time jumped back by %.3f s: buffer of %d samples cleared",
                          (self._items[0][0] - stamp_ns) * 1e-9, len(self._items))
             self._items.clear()
+            self.jumps_back += 1
         self._behind_ns = None
         self._items.append((stamp_ns, pose3, payload))
         drop = 0
@@ -165,6 +167,54 @@ class PoseBuffer(object):
         return pose, before, after, alpha
 
 
+class StreamClock(object):
+    """How far one stream's data has come: its newest stamp, and the first since time last went back.
+
+    For a stream kept as stamps only (the navigation inbox, the altimeter in slam.py). A stamp that
+    is not newer than the newest — a repeat, a late message — is ignored. Time going back is told
+    as PoseBuffer tells it on a stream without gaps (after a gap the two differ: PoseBuffer's history
+    is the oldest sample it still holds, this clock's is a time window — closure review 12-14,
+    minor 3): a stamp behind the whole history (`horizon_ns` before the newest, or the
+    first stamp while less has come) is ignored once, and a second one in a row, newer than the
+    first, means time jumped back (a bag played again, a simulator reset): the clock starts again
+    from it and the caller clears what it kept.
+    ponytail: a jump back shorter than that history (a simulator reset in the first 30 s, a bag
+    shorter than 30 s played again) is taken for late messages, as in PoseBuffer: the stream is
+    ignored until it passes its old newest stamp. Upgrade path: a reset signal from the source
+    (the simulator, the player) instead of reading it off the stamps.
+    """
+
+    def __init__(self, horizon_ns: int, name: str):
+        self.horizon_ns = int(horizon_ns)
+        self.name = name
+        self.newest_ns = None
+        self.first_ns = None
+        self._behind_ns = None
+        self._warned_unstamped = False
+
+    def advance(self, stamp_ns: int) -> str:
+        """Take one stamp: 'new' (newer than the newest), 'late' (ignore the message) or 'back'
+        (time jumped back; the clock restarted at this stamp)."""
+        if stamp_ns == 0 and not self._warned_unstamped:
+            self._warned_unstamped = True
+            _log.warning("%s: a message stamped 0 — an unstamped source; only its first message is used", self.name)
+        kind = 'new'
+        if self.newest_ns is not None and stamp_ns <= self.newest_ns:
+            if stamp_ns >= max(self.first_ns, self.newest_ns - self.horizon_ns):
+                return 'late'
+            if self._behind_ns is None or stamp_ns <= self._behind_ns:
+                self._behind_ns = stamp_ns
+                return 'late'
+            _log.warning("%s: time jumped back by %.3f s: restarted", self.name, (self.newest_ns - stamp_ns) * 1e-9)
+            self.first_ns = None
+            kind = 'back'
+        self._behind_ns = None
+        self.newest_ns = stamp_ns
+        if self.first_ns is None:
+            self.first_ns = stamp_ns
+        return kind
+
+
 class NavInbox(object):
     """Navigation samples on their way from the navigation thread to the pairer, in arrival order.
 
@@ -178,12 +228,28 @@ class NavInbox(object):
         self._horizon_ns = int(horizon_ns)
         self._items = deque()                 # (stamp_ns, Pose3, payload)
         self._lock = threading.Lock()
+        self._clock = StreamClock(horizon_ns, 'navigation')    # navigation's data time, kept after drain
 
     def push(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> None:
         with self._lock:
             self._items.append((stamp_ns, pose3, payload))
+            self._clock.advance(stamp_ns)
             while self._items[0][0] < stamp_ns - self._horizon_ns:
                 self._items.popleft()
+
+    @property
+    def newest_ns(self):
+        """The newest navigation stamp received so far (None before the first; it follows time going
+        back, StreamClock): how far navigation's data has come, which the altimeter wait compares the
+        altimeter against (slam.py)."""
+        with self._lock:
+            return self._clock.newest_ns
+
+    @property
+    def first_ns(self):
+        """The first navigation stamp since start-up or since time last went back (None before it)."""
+        with self._lock:
+            return self._clock.first_ns
 
     def drain(self) -> list:
         """Everything queued so far, oldest first; the queue is empty after."""
@@ -209,11 +275,12 @@ class SonarNavPairer(object):
     emitted with the pose interpolated at its stamp.  `stats['age_last_s']` is how
     old the pose handed to `emit` is: the distance to the farther of the two
     interpolated samples (the nearer one when a sample is held). Frames are emitted in
-    arrival order, **at most one per `add_nav` / `add_sonar` call**: `emit` runs
-    the SLAM step (about a second), and draining a backlog of waiting frames in one
+    arrival order, **at most one per `add_nav` / `add_sonar` call**: when `emit` ran
+    the SLAM step (about a second), draining a backlog of waiting frames in one
     call kept the executor from reading the 100 Hz navigation meanwhile — its
     queue overflowed and the holes made the next frames fail `max_gap_s` (real
     replay: 482 of ~650 frames dropped). Dropped frames are cheap and do not count.
+    (slam.py's `emit` now only selects keyframes; the order of emission is unchanged.)
 
     When the two samples around a frame are more than `max_gap_s` apart — a
     navigation dropout, interpolating across it would invent a path — the pose of
@@ -222,27 +289,39 @@ class SonarNavPairer(object):
     otherwise (`dropped_gap`). A node that runs slower than real time loses
     navigation messages from its input queue, so this is common there (replays: sim
     1528 of ~2100 frames fell in such holes; v2.7 475 of ~700). Other drops, all counted in `stats`:
-    a stamp older than the oldest buffered sample (`dropped_old`), and more than
-    `max_pending` frames waiting for navigation (`dropped_overflow`, the oldest goes).
+    a stamp older than the oldest buffered sample (`dropped_old`); a waiting frame more than the
+    navigation history `buffer_s` away from the stamp of a frame that comes after it, before or
+    after that stamp (`dropped_overflow`) — a frame that has waited that long, a frame from before
+    the sonar's time jumped back, or a stamp far in the future that would hold every frame behind
+    it; and the frames waiting when navigation's time jumps back (`dropped_timeback`,
+    PoseBuffer.add): they wait for navigation past its old newest stamp. All are decided
+    by the stamps alone. A bound on the NUMBER of waiting frames (the old `max_pending`) was not:
+    how many frames wait depends on when the navigation thread hands its samples over, so which
+    frames it dropped changed from run to run on the same input (tracks/spread.md: 66-74 a live
+    replay). A bad stamp costs the frames waiting when it comes: they are more than `buffer_s`
+    from it.
     """
 
-    def __init__(self, emit: Callable, max_gap_s: float, max_pending: int, buffer_s: float = 30.0):
+    def __init__(self, emit: Callable, max_gap_s: float, buffer_s: float = 30.0):
         """
         Args:
             emit: ``emit(sonar_msg, pose3, nearest_payload)`` — the pose at the
                 sonar stamp and the payload of the nearer navigation sample.
             max_gap_s (float): widest allowed spacing of the two samples around a frame
-            max_pending (int): most frames held while waiting for navigation
-            buffer_s (float): navigation history kept
+            buffer_s (float): navigation history kept; also how long (in stamps) a frame
+                waits for navigation
         """
         self._emit = emit
         self._max_gap_ns = int(max_gap_s * 1e9)
-        self._max_pending = max_pending
         self._poses = PoseBuffer(buffer_s)
         self.horizon_ns = self._poses._buffer_ns
+        # _poses is written here (add_nav, the sonar thread) and read by pose_at from another thread: the
+        # camera loop source calls it from keyframe processing, which has its own callback group
+        # (tracks/spread.md). The sonar thread's own reads (_flush) need no lock — it is the only writer.
+        self._lock = threading.Lock()
         self._pending = deque()               # (stamp_ns, sonar_msg)
         self.stats = {'age_last_s': 0.0, 'emitted': 0, 'held': 0, 'dropped_old': 0, 'dropped_gap': 0, 'dropped_overflow': 0,
-                      'gap_max_s': 0.0, 'nearest_abs_sum_s': 0.0, 'nearest_abs_max_s': 0.0}
+                      'dropped_timeback': 0, 'gap_max_s': 0.0, 'nearest_abs_sum_s': 0.0, 'nearest_abs_max_s': 0.0}
 
     @property
     def pending(self) -> int:
@@ -250,24 +329,35 @@ class SonarNavPairer(object):
         return len(self._pending)
 
     def add_nav(self, stamp_ns: int, pose3: gtsam.Pose3, payload=None) -> None:
-        """One navigation sample; emits every waiting frame it completes."""
-        if self._poses.add(stamp_ns, pose3, payload):
+        """One navigation sample; emits a waiting frame it completes."""
+        with self._lock:
+            jumps = self._poses.jumps_back
+            kept = self._poses.add(stamp_ns, pose3, payload)
+        if kept:
+            if self._poses.jumps_back != jumps:            # time jumped back: what waits is from before
+                self.stats['dropped_timeback'] += len(self._pending)
+                self._pending.clear()
             self._flush()
 
     def pose_at(self, stamp_ns: int) -> Optional[gtsam.Pose3]:
         """Navigation pose interpolated at ``stamp_ns`` within the history, or None outside it —
         for other readers of the paired navigation (the camera loop source,
-        core/camera_loop_input.py). Same thread as add_nav / add_sonar (the default group)."""
-        span = self._poses.span()
-        if span is None or not span[0] <= stamp_ns <= span[1]:
-            return None
-        found = self._poses.at(stamp_ns)
+        core/camera_loop_input.py). Any thread: guarded against add_nav by the lock (the camera
+        source reads it from keyframe processing while the sonar thread adds navigation).
+        ponytail: the history is the last 30 s of navigation; a keyframe processed more than that
+        behind (an overloaded node, tracks/spread.md) finds no pose for its image (the camera
+        source counts it no_pose). Upgrade: keep the history back to the oldest keyframe waiting."""
+        with self._lock:
+            span = self._poses.span()
+            if span is None or not span[0] <= stamp_ns <= span[1]:
+                return None
+            found = self._poses.at(stamp_ns)
         return None if found is None else found[0]
 
     def add_sonar(self, stamp_ns: int, sonar_msg) -> None:
         """One sonar frame; emitted now if navigation already reaches its stamp."""
         self._pending.append((stamp_ns, sonar_msg))
-        while len(self._pending) > self._max_pending:
+        while abs(self._pending[0][0] - stamp_ns) > self.horizon_ns:
             self._pending.popleft()
             self.stats['dropped_overflow'] += 1
         self._flush()
