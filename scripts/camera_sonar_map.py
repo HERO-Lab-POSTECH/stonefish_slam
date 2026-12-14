@@ -43,8 +43,15 @@ import yaml
 from scipy.spatial.transform import Rotation, Slerp
 
 from stonefish_slam.core import camera_ism, sonar_ism
-from stonefish_slam.core.evidence_grid import EvidenceGrid, fuse, prior_from_ranges
+from stonefish_slam.core.evidence_grid import (EvidenceGrid, SignedDistanceGrid, fuse, fuse_signed_distance,
+                                               prior_from_ranges)
 from stonefish_slam.core.stereo_depth import StereoDepth, body_motion, transform
+
+# Map representation of `build` when --channels is not given (tracks/map-m1.md 14.5): signed-distance (TSDF) is the
+# default; log-odds (the earlier default) stays selectable with --representation logodds.
+DEFAULT_REPRESENTATION = 'tsdf'
+CHANNEL_PRESETS = {'tsdf': 'camera_sdf,sonar_sdf,deployed',
+                   'logodds': 'camera,sonar,deployed,sonar_seq,fused_seq'}
 
 # ----------------------------------------------------------------------------- inputs
 
@@ -300,7 +307,14 @@ def build(args):
         path = os.path.join(args.out, name + '.npz')
         return EvidenceGrid.load(path) if k_chunk > 0 and os.path.exists(path) else EvidenceGrid(lower, upper, res, prior)
 
+    def sdf_grid(name):
+        path = os.path.join(args.out, name + '.npz')
+        return (SignedDistanceGrid.load(path) if k_chunk > 0 and os.path.exists(path)
+                else SignedDistanceGrid(lower, upper, res))
+
     camera, sonar = grid('camera'), grid('sonar')
+    # Signed-distance channels (tracks/map-m1.md 10): camera votes both ways, sonar votes free space.
+    sdf = {name: sdf_grid(name) for name in ('camera_sdf', 'sonar_sdf') if name in args.channels}
     deployed = None
     if 'deployed' in args.channels:
         if n_chunks > 1:
@@ -311,9 +325,10 @@ def build(args):
     # Sequential channels: the sonar arcs are shared out by the current posterior of the grid they
     # update (sonar_seq: its own; fused_seq: camera + sonar), so frames go in time order.
     seq = {name: grid(name) for name in ('sonar_seq', 'fused_seq') if name in args.channels}
-    need_camera = 'camera' in args.channels or 'fused_seq' in seq
+    need_camera = 'camera' in args.channels or 'fused_seq' in seq or 'camera_sdf' in sdf
     events = sorted([(left_t[i], 0, i) for i in cam_idx if need_camera]
-                    + [(fls_t[i], 1, i) for i in fls_idx if args.channels & {'sonar', 'sonar_seq', 'fused_seq', 'deployed'}])
+                    + [(fls_t[i], 1, i) for i in fls_idx
+                       if args.channels & {'sonar', 'sonar_seq', 'fused_seq', 'deployed', 'sonar_sdf'}])
     bounds = np.linspace(frame_times[0], frame_times[-1] + 1e-6, n_chunks + 1)
     events = [e for e in events if bounds[k_chunk] <= e[0] < bounds[k_chunk + 1]
               or (k_chunk == 0 and e[0] < bounds[0]) or (k_chunk == n_chunks - 1 and e[0] >= bounds[-1])]
@@ -327,14 +342,21 @@ def build(args):
             origin = T_wc[:3, 3]
             keep = camera_ism.one_ray_per_voxel(origin + dirs * m['ranges'][:, None], m['eps'], res)
             limits = box_exit_distance(origin, dirs[keep], lower, upper)
-            pts, ev = camera_ism.ray_evidence(origin, dirs[keep], m['ranges'][keep], m['sigmas'][keep],
-                                              m['eps'][keep], stereo.max_range(), prior, res, limits)
-            camera.add_frame(pts, ev)
-            if 'fused_seq' in seq:
-                seq['fused_seq'].add_frame(pts, ev)
+            if 'camera' in args.channels or 'fused_seq' in seq:
+                pts, ev = camera_ism.ray_evidence(origin, dirs[keep], m['ranges'][keep], m['sigmas'][keep],
+                                                  m['eps'][keep], stereo.max_range(), prior, res, limits)
+                camera.add_frame(pts, ev)
+                if 'fused_seq' in seq:
+                    seq['fused_seq'].add_frame(pts, ev)
+            if 'camera_sdf' in sdf:
+                sdf['camera_sdf'].add_votes(*camera_ism.signed_distance_votes(
+                    sdf['camera_sdf'], m, T_wc, stereo.max_range(), keep, limits))
         else:
             image = cv2.imread(fls_files[i], cv2.IMREAD_GRAYSCALE)
             T_wb = poses.at(fls_t[i])
+            if 'sonar_sdf' in sdf:
+                sdf['sonar_sdf'].add_votes(*sonar_ism.free_space_votes(image, T_wb, echo, geom, prior, res,
+                                                                       sdf['sonar_sdf'], stride))
             if 'sonar' in args.channels:
                 sonar.add_frame(*sonar_ism.image_evidence(image, T_wb, echo, geom, prior, res, stride))
             for grid in seq.values():
@@ -352,7 +374,7 @@ def build(args):
         camera.save(os.path.join(args.out, 'camera.npz'))
     if 'sonar' in args.channels:
         sonar.save(os.path.join(args.out, 'sonar.npz'))
-    for name, grid in seq.items():
+    for name, grid in list(seq.items()) + list(sdf.items()):
         grid.save(os.path.join(args.out, name + '.npz'))
     if deployed is not None:
         np.save(os.path.join(args.out, 'deployed_points.npy'), deployed.get_point_cloud()['points'])
@@ -502,16 +524,25 @@ def evaluate(args):
         folder = os.path.join(args.maps, kind)
         if not os.path.isdir(folder):
             continue
+        exists = lambda name: os.path.exists(os.path.join(folder, name + '.npz'))
         g = {name: EvidenceGrid.load(os.path.join(folder, name + '.npz'))
-             for name in ('camera', 'sonar', 'sonar_seq', 'fused_seq')
-             if os.path.exists(os.path.join(folder, name + '.npz'))}
+             for name in ('camera', 'sonar', 'sonar_seq', 'fused_seq') if exists(name)}
         if 'camera' in g and 'sonar' in g:
             g['fused'] = fuse(g['camera'], g['sonar'])
+        # Signed-distance channels (tracks/map-m1.md 10); the sonar's votes are free space only, so it is
+        # scored inside fused_sdf, not alone.
+        sdf = {name: SignedDistanceGrid.load(os.path.join(folder, name + '.npz'))
+               for name in ('camera_sdf', 'sonar_sdf') if exists(name)}
+        if 'camera_sdf' in sdf:
+            g['camera_sdf'] = sdf['camera_sdf']
+            if 'sonar_sdf' in sdf:
+                g['fused_sdf'] = fuse_signed_distance(sdf['camera_sdf'], sdf['sonar_sdf'])
         grids[kind] = g
         maps[kind] = {name: grid.occupied() for name, grid in g.items()}
         if args.ml_decision:
             # Sensitivity: occupied when the observations favour it (Bayes factor > 1), prior ignored.
-            maps[kind].update({name + '_ml': grid.observed() & (grid.evidence > 0) for name, grid in g.items()})
+            maps[kind].update({name + '_ml': grid.observed() & (grid.evidence > 0) for name, grid in g.items()
+                               if isinstance(grid, EvidenceGrid)})
         dep = os.path.join(folder, 'deployed_points.npy')
         if os.path.exists(dep):
             any_grid = next(iter(g.values()))
@@ -649,9 +680,13 @@ def main(argv=None):
     b.add_argument('--slam-yaml', required=True)
     b.add_argument('--method-yaml', required=True, help='config/mapping/method_<update_method>.yaml')
     b.add_argument('--poses', choices=('slam', 'dr', 'gt'), required=True)
-    b.add_argument('--channels', default='camera,sonar,deployed,sonar_seq,fused_seq',
-                   help='camera, sonar (p0 arcs), deployed (SonarMapping3D), sonar_seq / fused_seq '
-                        '(arcs shared by the sonar-only / integrated posterior)')
+    b.add_argument('--representation', choices=sorted(CHANNEL_PRESETS), default=DEFAULT_REPRESENTATION,
+                   help='channel set used when --channels is not given: tsdf = ' + CHANNEL_PRESETS['tsdf']
+                        + '; logodds = ' + CHANNEL_PRESETS['logodds'])
+    b.add_argument('--channels', default=None,
+                   help='overrides --representation. camera, sonar (p0 arcs), deployed (SonarMapping3D), sonar_seq / fused_seq '
+                        '(arcs shared by the sonar-only / integrated posterior), camera_sdf / sonar_sdf '
+                        '(signed-distance votes; evaluate scores camera_sdf and fused_sdf = both pooled)')
     b.add_argument('--frames', default='keyframes',
                    help="'keyframes' (SLAM keyframe stamps) or a rate in Hz; the pose between keyframes is "
                         "the keyframe plus the dead-reckoning increment, as slam_node publishes it")
@@ -693,7 +728,7 @@ def main(argv=None):
     s.add_argument('--out', required=True)
     args = p.parse_args(argv)
     if args.cmd == 'build':
-        args.channels = set(args.channels.split(','))
+        args.channels = set((args.channels or CHANNEL_PRESETS[args.representation]).split(','))
         build(args)
     elif args.cmd == 'scene':
         scene(args)
