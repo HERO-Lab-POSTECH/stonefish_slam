@@ -313,6 +313,23 @@ def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_vo
     assert np.nanmedian(old.top_surface()[centre]) <= 10.05 - 0.3   # the log-odds slab: a voxel or more high
 
 
+@pytest.mark.parametrize("sigma", [0.02, 0.05])
+def test_signed_distance_covers_the_plane_when_three_sigma_is_narrower_than_a_voxel(mods, sigma):
+    """Range noise so small that 3 sigma < the 0.3 m voxel: the voxel just behind the surface has its centre
+    farther than 3 sigma behind the measured range, so a null region of 3 sigma alone gives it no vote and the
+    column has no zero crossing. The vote region reaches at least one voxel behind the surface (the grid's own
+    spacing, not a tuned value), so every observed column keeps its surface."""
+    G, cam = mods["grid"], mods["cam"]
+    plane = 9.92
+    g = G.SignedDistanceGrid((-6, -6, -1), (6, 6, 13), 0.3)
+    rng = np.random.RandomState(7)
+    for k in range(30):
+        T, m = _down_camera(rng, (rng.uniform(-1, 1), rng.uniform(-1, 1), 0.0), plane, sigma)
+        _add_camera_frame(cam, g, T, m)
+    centre = (slice(12, 28), slice(12, 28))
+    assert np.isfinite(g.top_surface()[centre]).mean() > 0.99
+
+
 def test_sonar_free_votes_spare_a_voxel_whose_centre_is_inside(mods):
     """Arc samples in front of the first return fall into the water part of the voxels the floor
     passes through, so a sample-based free update carves voxels whose centre is under the floor
@@ -604,19 +621,43 @@ def test_mask_scores(mods):
 # ----------------------------------------------------------------------------- default representation
 
 
-def test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable():
-    """`build` without --channels maps the signed-distance channels; log-odds stays one flag away.
-
-    The script imports the ROS-bound package, so its two module-level constants are read from the source.
-    """
-    import ast
+@pytest.fixture
+def map_tool(monkeypatch, tmp_path):
+    """scripts/camera_sonar_map.py loaded without ROS: the package modules it imports are path-loaded in
+    its place, and `build` is replaced by a recorder, so `main()` runs for real up to the channel choice."""
+    import importlib.util
+    import sys
+    import types
     from pathlib import Path
-    tree = ast.parse((Path(__file__).parents[2] / "scripts" / "camera_sonar_map.py").read_text())
-    consts = {t.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
-              for t in n.targets if isinstance(t, ast.Name) and t.id in ("DEFAULT_REPRESENTATION", "CHANNEL_PRESETS")}
-    assert consts["DEFAULT_REPRESENTATION"] == "tsdf"
-    default = set(consts["CHANNEL_PRESETS"][consts["DEFAULT_REPRESENTATION"]].split(","))
-    assert {"camera_sdf", "sonar_sdf"} <= default
-    assert not default & {"camera", "sonar", "sonar_seq", "fused_seq"}
-    old = set(consts["CHANNEL_PRESETS"]["logodds"].split(","))
-    assert old == {"camera", "sonar", "deployed", "sonar_seq", "fused_seq"}
+    root = Path(__file__).parents[2]
+    pkg = types.ModuleType("stonefish_slam")
+    pkg.__path__ = []
+    core = types.ModuleType("stonefish_slam.core")
+    core.__path__ = []
+    monkeypatch.setitem(sys.modules, "stonefish_slam", pkg)
+    monkeypatch.setitem(sys.modules, "stonefish_slam.core", core)
+    for name, rel in (("evidence_grid", "core/evidence_grid.py"), ("camera_ism", "core/camera_ism.py"),
+                      ("sonar_ism", "core/sonar_ism.py"), ("stereo_depth", "core/stereo_depth.py")):
+        full = f"stonefish_slam.core.{name}"
+        spec = importlib.util.spec_from_file_location(full, root / "stonefish_slam" / rel)
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, full, mod)
+        spec.loader.exec_module(mod)
+        setattr(core, name, mod)
+    spec = importlib.util.spec_from_file_location("camera_sonar_map_under_test", root / "scripts" / "camera_sonar_map.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    seen = []
+    tool.build = lambda args: seen.append(args.channels)
+    base = ["build", "--data", "d", "--scn", "s", "--slam-yaml", "y", "--method-yaml", "m", "--poses", "gt",
+            "--out", str(tmp_path)]
+    return lambda *extra: (tool.main(base + list(extra)), seen[-1])[1]
+
+
+def test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable(map_tool):
+    """`build` without --channels maps the signed-distance channels; log-odds is one flag away; --channels wins."""
+    assert map_tool() == {"camera_sdf", "sonar_sdf", "deployed"}
+    assert map_tool("--representation", "tsdf") == {"camera_sdf", "sonar_sdf", "deployed"}
+    assert map_tool("--representation", "logodds") == {"camera", "sonar", "deployed", "sonar_seq", "fused_seq"}
+    assert map_tool("--channels", "camera") == {"camera"}
+    assert map_tool("--channels", "camera_sdf", "--representation", "logodds") == {"camera_sdf"}

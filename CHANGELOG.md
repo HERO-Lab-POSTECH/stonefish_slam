@@ -431,7 +431,13 @@ All notable changes to this project will be documented in this file.
     TSDF 는 해저면 몫을 +0.23 ~ +0.28 로 뒤집는 대신 꼭대기가 모든 칸에서 낮다(Σ −0.59 ~ −0.70). 합이 거의 같다.
     (3) A-r2 arm1 의 +0.024 는 box_flat 에서 온 것이고, box_flat 을 빼면 −0.002 다(모든 칸에서 빼면 TSDF 가 높은 칸은 3/5).
     (4) 바꿈의 주된 근거는 T1(표면 위치)이다.
-  - **시험**: `test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable`.
+  - **독립 검토 반영**: 카메라 부호 거리 표의 「표 없음(null)」 경계와 광선 길이를 `max(3σ, res)` 로(`camera_ism.signed_distance_votes`).
+    3σ 가 voxel 보다 좁으면(σ ≲ 0.05 m, res 0.3) 표면 바로 뒤 칸 중심이 표를 못 받아 그 기둥에 표면이 없었다(덮음 0.3
+    안팎). 한 칸은 상수가 아니라 0 지점이 표본으로 잡히는 조건(격자 간격)이다. 3σ 가 res 이상인 광선은 동작이 같다(다시 짓지는 않았다 —
+    평가 녹화에서 σ 가 작은 광선이 있는지는 재지 않음).
+  - **시험**: `test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable`(`main()` 을 실제로 불러 채널 결정을
+    확인; `--representation` 무시 · `--channels` 기본을 옛 목록으로 · 기본을 logodds 로 박는 세 변이에서 실패),
+    `test_signed_distance_covers_the_plane_when_three_sigma_is_narrower_than_a_voxel`(σ 0.02 · 0.05; σ 0.02 는 고치기 전에 실패).
 
 - **루프 PCM 의 최소 개수 `loop.min_pcm` 4 를 확률 상한에서 유도 (기본 동작 변경, 통합 판 12-08)** — 파라미터 `loop.min_pcm` 삭제.
   자료를 공유하지 않는 루프의 최소 개수 k 는 C(W, k)·α^k ≤ α 를 만족하는 가장 작은 수다(W = PCM 창, α = 1 − `loop.confidence`;

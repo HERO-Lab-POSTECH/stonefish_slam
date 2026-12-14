@@ -104,17 +104,23 @@ def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, res
 def signed_distance_votes(grid, measurement, T_world_cam, max_range, keep=None, limits=None):
     """One signed vote per voxel from one stereo frame: the projective TSDF of KinectFusion.
 
-    Voxels visited: those the rays in `keep` pass on the way to r + TAIL_SIGMAS * sigma.
+    Voxels visited: those the rays in `keep` pass on the way to r + max(TAIL_SIGMAS * sigma, resolution).
     Each voxel centre c is projected into the rectified left image, and the
     pixel it lands on (nearest, not interpolated, as in KinectFusion) gives the
     measured range r, its deviation sigma and mismatch probability eps. With
     eta = r - |c - o|, the centre's distance in front of the measured surface:
 
-        eta < -TAIL_SIGMAS * sigma   no vote: so far behind the measured surface the
+        eta < -max(TAIL_SIGMAS * sigma, res)
+                                     no vote: so far behind the measured surface the
                                      ray says nothing (KinectFusion's null region;
                                      TAIL_SIGMAS sigma bounds the range error to 99.73 %)
         otherwise                    F = erf(eta / (sqrt(2) sigma)) = 1 - 2 P(Z* < |c - o|),
                                      w = 1 - eps
+
+    The null region is never narrower than one voxel (`grid.resolution`). That is not a tuned value but the
+    sampling condition of the zero crossing: when 3 sigma < res, the first voxel centre behind the surface can
+    lie farther than 3 sigma behind the measured range, gets no vote, and the column has no inside voxel and so
+    no surface. One voxel of reach guarantees that centre is observed.
 
     F is KinectFusion's truncated distance Psi with the straight ramp replaced by
     the range likelihood itself, so the ramp width is sigma, not a set value. A
@@ -137,7 +143,8 @@ def signed_distance_votes(grid, measurement, T_world_cam, max_range, keep=None, 
     ranges, sigmas, eps = (np.asarray(m[k], dtype=float) for k in ('ranges', 'sigmas', 'eps'))
     R, o = np.asarray(T_world_cam, dtype=float)[:3, :3], np.asarray(T_world_cam, dtype=float)[:3, 3]
     idx = np.arange(len(ranges)) if keep is None else np.asarray(keep, dtype=np.int64)
-    lengths = np.minimum(ranges[idx] + TAIL_SIGMAS * sigmas[idx], max_range)
+    reach = np.maximum(TAIL_SIGMAS * sigmas[idx], grid.resolution)
+    lengths = np.minimum(ranges[idx] + reach, max_range)
     if limits is not None:
         lengths = np.minimum(lengths, np.asarray(limits, dtype=float))
     samples, _, _ = ray_samples(o, np.asarray(m['directions'], dtype=float)[idx] @ R.T, lengths,
@@ -159,7 +166,7 @@ def signed_distance_votes(grid, measurement, T_world_cam, max_range, keep=None, 
     has = ray >= 0
     j = ray[has]
     eta = ranges[j] - np.linalg.norm(centre[has], axis=1)
-    vote = eta >= -TAIL_SIGMAS * sigmas[j]
+    vote = eta >= -np.maximum(TAIL_SIGMAS * sigmas[j], grid.resolution)
     j, eta = j[vote], eta[vote]
     weight = 1.0 - eps[j]
     cast = weight >= NEGLIGIBLE_WEIGHT
