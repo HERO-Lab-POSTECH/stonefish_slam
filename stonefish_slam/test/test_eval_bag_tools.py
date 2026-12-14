@@ -152,3 +152,14 @@ def test_bag_roundtrip_unbiased_is_byte_identical_and_biased_follows_the_model(t
     # the first DVL stamp and first IMU sample coincide here, so t_ref = t_first and yaw_ref = yaws[0]
     t = t_first + 0.1 * np.arange(n)
     assert imu_e == pytest.approx(heading_error(t, wrap_angle(yaws - yaws[0]), bias), abs=1e-9)
+
+    # --bias-scale K: the same realisation with every magnitude K times, written into the README
+    mk.main([src, str(tmp_path / 'b4'), *topics, '--bias-mode', 'deviation', '--bias-seed', '0', '--bias-scale', '4'])
+    bias4 = realisations('deviation', 1, 0, 4.0)[0]
+    assert bias4['s'] == pytest.approx(4.0 * bias['s']) and bias4['phi'] == bias['phi']
+    for (topic, d0, _), (_, d1, _) in zip(a, read(str(tmp_path / 'b4'))):
+        if topic == '/bluerov2/dvl':
+            assert deserialize_message(d1, DVL).velocity.x == pytest.approx(0.3 * (1 + bias4['s']), rel=1e-12)
+    assert 'scale 4 x the datasheet values' in (tmp_path / 'b4' / 'README.md').read_text()
+    with pytest.raises(SystemExit):
+        mk.main([src, str(tmp_path / 'b5'), *topics, '--bias-scale', '4'])          # scale without a mode

@@ -82,10 +82,17 @@ HEADING_DRIFT = np.radians(0.5) / 3600.0   # FI200P gyro bias < 0.5 deg/h, rad/s
 MODES = ('constant', 'deviation')
 
 
-def realisations(mode: str, n: int, seed: int = 0) -> List[Dict[str, float]]:
-    """n bias realisations of a mode: signs of (s, b0, d) without repetition up to 8, phase uniform."""
+def realisations(mode: str, n: int, seed: int = 0, scale: float = 1.0) -> List[Dict[str, float]]:
+    """n bias realisations of a mode: signs of (s, b0, d) without repetition up to 8, phase uniform.
+
+    ``scale`` multiplies every magnitude (s, b0, a1, d): 1 is the datasheet; k > 1 is an evaluation condition
+    for a dead reckoning k times worse than the vehicle's sensors. The signs and the phase do not depend on
+    it, so one seed gives the same realisation at every scale.
+    """
     if mode not in MODES:
         raise ValueError(f'mode must be one of {MODES}, got {mode!r}')
+    if not scale > 0:
+        raise ValueError(f'scale must be positive, got {scale!r}')
     rng = np.random.default_rng(seed)
     combos = list(itertools.product((1, -1), repeat=3))
     order = rng.permutation(len(combos))
@@ -94,11 +101,11 @@ def realisations(mode: str, n: int, seed: int = 0) -> List[Dict[str, float]]:
         ss, sb, sd = combos[order[k % len(combos)]]
         phi = float(rng.uniform(0.0, 2.0 * np.pi))
         out.append(dict(
-            s=ss * DVL_SCALE,
-            b0=sb * HEADING_BOUND if mode == 'constant' else 0.0,
-            a1=HEADING_BOUND if mode == 'deviation' else 0.0,
+            s=scale * ss * DVL_SCALE,
+            b0=scale * sb * HEADING_BOUND if mode == 'constant' else 0.0,
+            a1=scale * HEADING_BOUND if mode == 'deviation' else 0.0,
             phi=phi if mode == 'deviation' else 0.0,
-            d=sd * HEADING_DRIFT))
+            d=scale * sd * HEADING_DRIFT))
     return out
 
 

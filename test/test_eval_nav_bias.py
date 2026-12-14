@@ -46,6 +46,19 @@ def test_realisations_follow_the_datasheet_magnitudes_and_the_seed():
         realisations('gyro', 1)
 
 
+def test_scale_multiplies_every_magnitude_and_keeps_signs_and_phase():
+    for mode in ('constant', 'deviation'):
+        one, four = realisations(mode, 8, seed=3), realisations(mode, 8, seed=3, scale=4.0)
+        for a, b in zip(one, four):
+            for key in ('s', 'b0', 'a1', 'd'):
+                assert b[key] == pytest.approx(4.0 * a[key], rel=1e-15, abs=0.0)
+            assert b['phi'] == a['phi']
+    assert realisations('deviation', 3, 1, scale=1.0) == realisations('deviation', 3, 1)
+    for bad in (0.0, -2.0, float('nan')):
+        with pytest.raises(ValueError):
+            realisations('deviation', 1, 0, scale=bad)
+
+
 def test_zero_bias_returns_the_recorded_trajectory():
     tr = out_and_back()
     out = apply_nav_bias(tr, ZERO)

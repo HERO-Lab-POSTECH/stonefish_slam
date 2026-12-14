@@ -28,10 +28,12 @@ transformations are two optional conditions:
 usage (ROS 2 Humble + stonefish_msgs + stonefish_slam sourced):
   make_eval_bag.py SRC_BAG_DIR OUT_BAG_DIR [--topics T ...] \
       [--outage-start S --outage-length L | --outage-start-abs T --outage-length L] \
-      [--bias-mode {constant,deviation} [--bias-seed N]]
+      [--bias-mode {constant,deviation} [--bias-seed N] [--bias-scale K]]
   --outage-start      seconds after the header stamp of the first /bluerov2/dvl message of SRC
   --outage-start-abs  absolute header stamp [s] (what the live relay takes as argument)
   --bias-mode         the nav_bias mode; --bias-seed N picks realisation 0 of nav_bias.realisations(mode, 1, N)
+  --bias-scale        K times the datasheet magnitudes (default 1): a worse dead-reckoning condition; the same
+                      seed gives the same signs and phase at every K
 Writes OUT_BAG_DIR (sqlite3, must not exist) and OUT_BAG_DIR/README.md.
 """
 import argparse
@@ -142,6 +144,7 @@ def main(argv=None):
     ap.add_argument('--outage-length', type=float)
     ap.add_argument('--bias-mode', choices=MODES)
     ap.add_argument('--bias-seed', type=int)
+    ap.add_argument('--bias-scale', type=float, default=1.0)
     ap.add_argument('--note', help='extra line for the README (e.g. the rule that chose the window)')
     a = ap.parse_args(argv)
     outage = a.outage_length is not None
@@ -150,6 +153,10 @@ def main(argv=None):
         ap.error('give --outage-length with exactly one of --outage-start / --outage-start-abs')
     if (a.bias_mode is None) != (a.bias_seed is None):
         ap.error('give --bias-mode and --bias-seed together')
+    if a.bias_scale != 1.0 and a.bias_mode is None:
+        ap.error('--bias-scale needs --bias-mode')
+    if not a.bias_scale > 0:
+        ap.error('--bias-scale must be positive')
 
     reader = _reader(a.src, a.topics)
     metas = {t.name: t for t in reader.get_all_topics_and_types()}
@@ -162,7 +169,7 @@ def main(argv=None):
         for t in (DVL_TOPIC, IMU_TOPIC):
             if t not in a.topics:
                 sys.exit(f'--bias-mode needs {t} in --topics')
-        bias = realisations(a.bias_mode, 1, a.bias_seed)[0]
+        bias = realisations(a.bias_mode, 1, a.bias_seed, a.bias_scale)[0]
         t_ref, yaw_ref = bias_reference(a.src)
         sensor_bias = SensorBias(bias, t_ref, yaw_ref)
 
@@ -237,8 +244,9 @@ def main(argv=None):
              f'{" ".join(shlex.quote(x) for x in argv)}`']
     if bias is not None:
         lines += [
-            f'- sensor bias: stonefish_slam.eval.nav_bias mode `{a.bias_mode}`, seed {a.bias_seed}, realisation 0 '
-            f'(datasheet values: DVL scale 0.2 %, TRAX2 heading 0.25 deg, FI200P gyro bias 0.5 deg/h)',
+            f'- sensor bias: stonefish_slam.eval.nav_bias mode `{a.bias_mode}`, seed {a.bias_seed}, realisation 0, '
+            f'scale {a.bias_scale:g} x the datasheet values (DVL scale 0.2 %, TRAX2 heading 0.25 deg, '
+            f'FI200P gyro bias 0.5 deg/h)',
             f'- realised bias: {json.dumps(bias)} = DVL scale s {bias["s"]:+.4f}, heading offset b0 '
             f'{math.degrees(bias["b0"]):+.3f} deg, deviation a1 {math.degrees(bias["a1"]):.3f} deg at phase phi '
             f'{math.degrees(bias["phi"]):.1f} deg, drift d {math.degrees(bias["d"]) * 3600:+.2f} deg/h',
