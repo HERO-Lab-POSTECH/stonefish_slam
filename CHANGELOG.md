@@ -58,7 +58,8 @@ All notable changes to this project will be documented in this file.
       **가장 새 프레임**과만 견줘, 앞 판 끝의 프레임이 머리에 남으면 다음 판은 한 프레임도 안 나갔다(탐침 p1:
       0/1000), 한 시간 뒤 stamp 프레임 하나가 뒤를 다 막았다(p4: 100/1001). 고도계는 `stamp <= 본 것` 을 다 버려
       새 판 프레임이 앞 판 고도를 받았다(p2 의 5: 546/546). → `PoseBuffer` 와 같은 규칙(전체 기록보다 뒤의 stamp 가
-      둘 연속, 둘째가 더 새것)을 `StreamClock`(lignav.py) 으로 묶어 `NavInbox` 의 항법 자료 시각과 고도계에 씀;
+      둘 연속, 둘째가 더 새것 — 빈틈 없는 스트림에서 같고, 빈틈 뒤에는 PoseBuffer 는 남은 가장 오래된 표본 ·
+      StreamClock 은 30 s 시간 창으로 재서 갈릴 수 있음)을 `StreamClock`(lignav.py) 으로 묶어 `NavInbox` 의 항법 자료 시각과 고도계에 씀;
       되돌림이면 고도 이력을 비움. 항법이 되돌면 짝짓기 대기 프레임을 버림(`dropped_timeback`), 고도 대기 중
       항법 최신보다 지평 넘게 앞선 프레임도 버림(`alt_dropped_timeback`). 들어온 소나 stamp 와 지평 넘게 떨어진
       대기 프레임은 양방향으로 버림(`dropped_overflow`). 뒤: p1 999/1000(점프 전 첫 프레임은 항법 둘째 표본 앞이라
