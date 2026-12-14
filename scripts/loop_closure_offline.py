@@ -41,10 +41,13 @@ factor is dropped.
 --heading-bias state|consider rebuilds with the heading-bias state (core/heading_bias.py, the node's
 heading_bias.enable; sigmas --heading-bias-sigmas, default the specification of config/slam.yaml): state puts
 Theta in the graph — every unary heading prior of the dump (keyframes >= 1) becomes the two-key heading factor,
-Theta gets its prior at keyframe 0 — and the loop module gets the model (gate prior, joint guard); consider
+Theta gets its prior at keyframe 0, every sequential relative motion (a consecutive Between with a 2-D
+covariance: sonar ICP, camera VO) enters as translation only (HeadingBiasModel.translation_only, as the node) —
+and the loop module gets the model (gate prior, joint guard); consider
 keeps today's graph and gives the loop module the model with the prior fixed (the B1 comparison). A dump
 written with the state on (HeadingBiasFactor records) is rebuilt either way: without --heading-bias its
-heading factors become today's unary ones. --heading-bias-prior-k K multiplies the deviation and drift
+heading factors become today's unary ones; its sequential factors stay translation only (recorded with an
+infinite heading variance — their rotation is not in the dump). --heading-bias-prior-k K multiplies the deviation and drift
 sigmas (report-only runs). Experiments on top: --no-joint-guard, --sonar-tolerance M (the camera's precision
 requirement on sonar loops), --search-prior (search with the gate prior).
 --calibrate-loops CAL.json (with --heading-bias) fits the loop covariance scale by the cycle NIS of nearby
@@ -272,10 +275,16 @@ def main(argv=None):
         if a.calibrate_loops:
             lc.trace = []
 
-    def model_of(cov, robust):
-        # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma)
-        model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov)) if np.ndim(cov) == 1 else \
-            gtsam.noiseModel.Gaussian.Covariance(cov)
+    def model_of(cov, robust, translation_only=False):
+        # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma); translation_only or an
+        # infinite heading variance (a state-on dump's sequential factor) = HeadingBiasModel.translation_only
+        if np.ndim(cov) == 1:
+            model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov))
+        elif translation_only or not np.isfinite(cov[2][2]):
+            from stonefish_slam.core.heading_bias import HeadingBiasModel
+            model = HeadingBiasModel.translation_only(cov)
+        else:
+            model = gtsam.noiseModel.Gaussian.Covariance(cov)
         if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
             model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
         return model
@@ -311,7 +320,10 @@ def main(argv=None):
                 continue
             if kind == 'HeadingBiasFactor':     # a state-on dump rebuilt without it: today's unary factor
                 kind = 'PriorFactorPose2'
-            model = model_of(cov, robust)
+            # with the state a sequential relative motion (consecutive, 2-D covariance: sonar ICP, camera VO) enters
+            # as translation only, as FactorGraph.add_icp_factor (the navigation increment is 1-D: heading free)
+            model = model_of(cov, robust, translation_only=hb is not None and hb.state and kind == 'BetweenFactorPose2'
+                             and abs(keys[-1] - keys[0]) == 1 and np.ndim(cov) == 2)
             if bias_inc is not None and kind == 'PriorFactorPose2':
                 # start prior -> the biased start; heading-only priors -> the biased heading
                 meas = nav[keys[0]] if keys[0] == 0 else (meas[0], meas[1], meas[2] + bias_yaw(tk[keys[0]]))

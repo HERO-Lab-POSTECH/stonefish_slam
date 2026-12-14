@@ -197,9 +197,18 @@ class FactorGraph:
                     Should be True only for loop closure factors (core/loop_closure.py).
             robust_c: Cauchy constant for a sequential-matching factor
                     (ssm.icp_robust_c); takes precedence over `robust`.
+
+        With the heading-bias state (self.heading_bias.state) a sequential factor (not a loop's)
+        constrains the translation only, its rotation marginalised (HeadingBiasModel.translation_only):
+        Theta learns from its prior and the loops, not from the sequential rotations.
         """
         # Select noise model
-        if robust_c is not None:
+        hb = self.heading_bias
+        if hb is not None and hb.state and (robust_c is not None or not robust):
+            base = hb.translation_only(cov if cov is not None else self.icp_odom_model.covariance())
+            noise_model = base if robust_c is None else gtsam.noiseModel.Robust.Create(
+                gtsam.noiseModel.mEstimator.Cauchy.Create(robust_c), base)
+        elif robust_c is not None:
             # Sequential matching with its own Cauchy kernel (ssm.icp_robust_c);
             # also wraps the fixed model when no covariance is given.
             base = self.create_full_noise_model(cov) if cov is not None else self.icp_odom_model

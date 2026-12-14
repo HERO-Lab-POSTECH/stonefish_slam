@@ -471,8 +471,8 @@ def test_search_cov_theta_conditional(hb):
     """T28: on a navigation-only chain without loops nothing informs Theta (Theta-hat = 0), and every
     keyframe's stored covariance — the loop search's simplex and the published covariance — equals the off
     run's (relative <= 1e-9); after loops it is the Theta-conditional one, of the same size (recorded). The
-    node's graph also holds the ICP rotations, which inform Theta before any loop (code review R1): that case
-    is test_search_cov_with_icp_rotations."""
+    node's graph also holds the sequential ICP factors; with the state they enter as translation only, so
+    Theta-hat stays 0 there too (test_search_cov_with_icp_rotations, R1 reverted 12-15)."""
     p, psi, t, C = lawnmower(legs=2)
     off = node_like_run(hb, False, p, psi, t, C)
     on = node_like_run(hb, True, p, psi, t, C)
@@ -493,37 +493,80 @@ def test_search_cov_theta_conditional(hb):
     assert np.sqrt(on_l.heading_bias.P_theta[0, 0]) < SPEC['deviation_sigma']
 
 
+def _icp(p, psi, sig, turn_scale=1.0, seed=2):
+    """Sequential ICP measurements (truth relative pose, its rotation times turn_scale, plus noise sig) and
+    their sigmas, per keyframe, for node_like_run."""
+    rng = np.random.default_rng(seed)
+    out = [None]
+    for k in range(1, len(p)):
+        z = gtsam.Pose2(p[k - 1][0], p[k - 1][1], psi[k - 1]).between(gtsam.Pose2(p[k][0], p[k][1], psi[k]))
+        z = gtsam.Pose2(z.x(), z.y(), turn_scale * z.theta())
+        out.append((z.compose(gtsam.Pose2.Expmap(rng.normal(0.0, sig))), sig))
+    return out
+
+
+def _sequential_heading_info(fg):
+    """The heading row of each sequential (consecutive-key, robust) factor's information, at its measurement."""
+    fs = fg.isam.getFactorsUnsafe()
+    rows = []
+    for n in range(fs.size()):
+        f = fs.at(n)
+        if type(f).__name__ != 'BetweenFactorPose2' or not isinstance(f.noiseModel(), gtsam.noiseModel.Robust):
+            continue
+        k0, k1 = f.keys()
+        if abs(gtsam.Symbol(k1).index() - gtsam.Symbol(k0).index()) != 1:
+            continue
+        v = gtsam.Values()
+        v.insert(k0, gtsam.Pose2())
+        v.insert(k1, f.measured())
+        rows.append(np.asarray(f.linearize(v).information())[3:6, 3:6][2])
+    return np.array(rows)
+
+
 def test_search_cov_with_icp_rotations(hb):
-    """T28 with the node's ICP factors (code review R1): no loop, injected deviation (1 deg, the K = 4 size),
-    ICP relative poses with 0.2 deg rotation noise. On, the ICP rotations against the navigation heading
-    inform Theta before any loop: Theta-hat moves from 0 toward the injected value, its marginal narrows,
-    and the trajectory moves toward the truth; the stored covariance (the search simplex) is no longer the off
-    run's to 1e-9 but of the same size. Recorded: the ratios and Theta-hat."""
+    """T28 with the node's ICP factors, after the decision to revert code review R1 (krit cov-consistency.md
+    §4.8, 12-15): no loop, injected deviation (1 deg, the K = 4 size), ICP relative poses with 0.2 deg rotation
+    noise. On, the sequential ICP factors enter as translation only (zero heading information; off keeps the
+    full Pose2), so nothing but the prior informs Theta before a loop: Theta-hat = 0, its marginal is the prior,
+    and every keyframe heading is the navigation's. Recorded: the simplex ratio against off (off's headings
+    also take the ICP rotations)."""
     p, psi, t, C = lawnmower(legs=8, steps=24)
     theta = np.array([np.cos(np.radians(30)), np.sin(np.radians(30)), 0.0]) * D2R
     pm, psim = navigation(p, psi, t, theta)
-    rng = np.random.default_rng(2)
-    sig = np.array([0.19, 0.19, 0.2 * D2R])
-    icp = [None] + [(gtsam.Pose2(p[k - 1][0], p[k - 1][1], psi[k - 1]).between(gtsam.Pose2(p[k][0], p[k][1], psi[k]))
-                     .compose(gtsam.Pose2.Expmap(rng.normal(0.0, sig))), sig) for k in range(1, len(p))]
+    icp = _icp(p, psi, np.array([0.19, 0.19, 0.2 * D2R]))
     off = node_like_run(hb, False, pm, psim, t, C, icp=icp)
     on = node_like_run(hb, True, pm, psim, t, C, icp=icp)
     m = on.heading_bias
     th = on.isam.calculateEstimate().atVector(m.key)
     assert np.allclose(m.theta_hat, th)
-    shrink = np.sqrt(np.diag(m.P_theta)) / np.sqrt(np.diag(m.prior_cov))
-    err = lambda fg: np.mean([np.hypot(kf.pose.x() - p[k][0], kf.pose.y() - p[k][1])  # noqa: E731
-                              for k, kf in enumerate(fg.keyframes)])
     size = lambda c: np.sqrt(max(c[0, 0], c[1, 1]))  # noqa: E731
     ratio = np.array([size(b.cov) / size(a.cov) for a, b in zip(off.keyframes, on.keyframes)])
-    dev = max(frob(a.cov, b.cov) for a, b in zip(off.keyframes, on.keyframes))
-    print('T28-ICP Theta-hat', th, 'injected', theta, 'sigma post/prior', shrink, 'mean error off %.3f on %.3f m'
-          % (err(off), err(on)), 'simplex ratio %.4f-%.4f' % (ratio.min(), ratio.max()), 'max Frobenius %.2e' % dev)
-    assert np.linalg.norm(th[:2] - theta[:2]) < np.linalg.norm(theta[:2])   # moved toward the injected deviation
-    assert shrink[0] < 0.9 and shrink[1] < 0.9                             # informed without a loop
-    assert err(on) < err(off)
-    assert dev > 1e-9                                                       # not the off covariance any more ...
-    assert 0.9 < ratio.min() and ratio.max() < 1.1                          # ... but the same size
+    print('T28-ICP Theta-hat', th, 'simplex ratio on/off %.4f-%.4f' % (ratio.min(), ratio.max()))
+    h_on, h_off = _sequential_heading_info(on), _sequential_heading_info(off)
+    assert len(h_on) == len(h_off) == len(pm) - 1
+    assert np.all(h_on == 0.0) and np.all(h_off[:, 2] > 0.0)           # translation only, on only
+    assert np.allclose(th, 0.0, atol=1e-12)                             # nothing informs Theta before a loop
+    assert frob(m.prior_cov, m.P_theta) <= 1e-6
+    assert max(abs(wrap(kf.pose.theta() - psim[k])) for k, kf in enumerate(on.keyframes)) <= 1e-9
+
+
+def test_icp_rotation_bias_does_not_move_theta(hb):
+    """The invariant behind reverting R1 (krit cov-consistency.md §4.8): a navigation without deviation and a
+    sequential ICP that measures 88 % of every turn (the lawnmower dumps' sonar match: 88-90 %) with a stated
+    rotation sigma of 0.85 deg (theirs in the turns). Without a loop the state on stays at its prior mean and the
+    trajectory is the off run's up to small differences (off's headings take the ICP rotations, on's do not:
+    measured max 0.012 m; 5 cm allowed). Before the revert (508f72c) Theta-hat followed the ICP's turn error
+    (C -0.023 rad, 4.4 prior sigma) and moved the legs that differ from the start heading (on - off up to 3.46 m)."""
+    p, psi, t, C = lawnmower(legs=8, steps=24)
+    icp = _icp(p, psi, np.array([0.19, 0.19, 0.85 * D2R]), turn_scale=0.88)
+    off = node_like_run(hb, False, p, psi, t, C, icp=icp)
+    on = node_like_run(hb, True, p, psi, t, C, icp=icp)
+    th = on.isam.calculateEstimate().atVector(on.heading_bias.key)
+    dxy = np.array([np.hypot(a.pose.x() - b.pose.x(), a.pose.y() - b.pose.y())
+                    for a, b in zip(off.keyframes, on.keyframes)])
+    print('biased ICP: Theta-hat', th, 'on - off xy max %.4f mean %.4f m' % (dxy.max(), dxy.mean()))
+    assert np.all(np.abs(th[:2]) <= 0.01 * SPEC['deviation_sigma'])   # at the prior mean (to 1 % of its sigma)
+    assert dxy.max() <= 0.05
 
 
 def test_conditional_marginal_failure_falls_back_to_isam(hb):

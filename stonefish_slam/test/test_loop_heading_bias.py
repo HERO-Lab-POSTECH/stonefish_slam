@@ -25,6 +25,9 @@ GOLDEN = Path(__file__).resolve().parent / 'data' / 'heading_bias_off_golden.jso
 D2R = np.pi / 180.0
 SPEC = dict(deviation_sigma=0.3 * D2R, drift_sigma=0.5 * D2R / 3600.0, scale_sigma=0.002,
             heading_sigma=4.36e-3, start_heading_sigma=0.01)
+# a sequential ICP covariance of the r1 K = 1 dump (keyframe 1): x, y and heading correlated
+ICP_COV = np.array([[0.05307667, -0.03180044, 0.00422346], [-0.03180044, 0.0846697, -0.00692534],
+                    [0.00422346, -0.00692534, 0.00086592]])
 SONAR = dict(horizontal_fov=np.radians(130), vertical_fov=np.radians(20), tilt=np.radians(30),
              range_min=0.5, range_max=40.0)
 
@@ -85,10 +88,11 @@ def _in_frame(points, pose):
     return np.c_[c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]]
 
 
-def run_scene(m, on=False, dump_path='', guard=True, seed=7, bias=0.004):
+def run_scene(m, on=False, dump_path='', guard=True, seed=7, bias=0.004, icp=False):
     """Two-lane lawnmower over rock-like blobs, the node's factor layout: start prior, then a
     position-only navigation increment and the absolute-heading factor per keyframe; heading-biased
-    navigation (bias per step, rad). Returns (module, graph, truth, logs, simplex sizes)."""
+    navigation (bias per step, rad); icp: the sequential ICP factor first, as slam.py (truth increment with
+    88 % of its rotation, ICP_COV, Cauchy 2.3849). Returns (module, graph, truth, logs, simplex sizes)."""
     rng = np.random.default_rng(seed)
     world = _blobs(rng)
     h = 5.0
@@ -128,6 +132,9 @@ def run_scene(m, on=False, dump_path='', guard=True, seed=7, bias=0.004):
             fg.add_prior_factor(kf)
         else:
             kf = _KF(m.types.Keyframe, 2.0 * k, fg.keyframes[-1].pose.compose(dr_prev.between(dr)), dr, pts)
+            if icp:
+                z = truth[k - 1].between(p)
+                fg.add_icp_factor(k, k - 1, gtsam.Pose2(z.x(), z.y(), 0.88 * z.theta()), ICP_COV, robust_c=2.3849)
             fg.add_odometry_factor(kf, noise)
             fg.add_heading_factor(kf, SPEC['heading_sigma'], noise) if on else fg.add_heading_factor(kf, SPEC['heading_sigma'])
         dr_prev = dr
@@ -261,6 +268,70 @@ def test_dump_records_bias_factor(mods, tmp_path):
     fs = fg3.isam.getFactorsUnsafe()
     names = [type(fs.at(n)).__name__ for n in range(fs.size())]
     assert 'LinearContainerFactor' not in names and names.count('PriorFactorPose2') == len(fg3.keyframes)
+
+
+def _sequential(fg):
+    """(information block of the second key at the measurement, keys) of each consecutive robust Between."""
+    fs = fg.isam.getFactorsUnsafe()
+    out = []
+    for n in range(fs.size()):
+        f = fs.at(n)
+        if type(f).__name__ != 'BetweenFactorPose2' or not isinstance(f.noiseModel(), gtsam.noiseModel.Robust):
+            continue
+        k0, k1 = f.keys()
+        if abs(gtsam.Symbol(k1).index() - gtsam.Symbol(k0).index()) == 1:
+            v = gtsam.Values()
+            v.insert(k0, gtsam.Pose2())
+            v.insert(k1, f.measured())
+            out.append(np.asarray(f.linearize(v).information())[3:6, 3:6])
+    return out
+
+
+def test_sequential_factor_translation_only_dump_and_replay(mods, tmp_path):
+    """R1 reverted (krit cov-consistency.md §4.8, 12-15): with the state the node's sequential ICP factor is
+    translation only — information Sigma_tt^-1 on x, y, none on the heading — and keeps its Cauchy kernel. The
+    dump records it as [[Sigma_tt, 0], [0, inf]] with the kernel's constant; the replay rebuilds it from that,
+    and with --heading-bias state turns an off dump's full sequential factors into the same. Off is untouched."""
+    info_t = np.linalg.inv(ICP_COV[:2, :2])
+    on_path, off_path = tmp_path / 'on.pkl', tmp_path / 'off.pkl'
+    _, fg_on, _, _, _ = run_scene(mods, on=True, dump_path=str(on_path), icp=True)
+    _, fg_off, _, _, _ = run_scene(mods, on=False, dump_path=str(off_path), icp=True)
+    on_i, off_i = _sequential(fg_on), _sequential(fg_off)
+    assert len(on_i) == len(off_i) == len(fg_on.keyframes) - 1
+    assert all(np.allclose(I[:2, :2], info_t, rtol=1e-9) and not I[2].any() and not I[:, 2].any() for I in on_i)
+    assert all(np.allclose(I, np.linalg.inv(ICP_COV), rtol=1e-9) for I in off_i)
+
+    def seq_records(path):
+        recs = []
+        with open(path, 'rb') as fh:
+            while True:
+                try:
+                    r = pickle.load(fh)
+                except EOFError:
+                    break
+                if r[0] == 'factor' and r[1] == 'BetweenFactorPose2' and r[5] and abs(r[2][1] - r[2][0]) == 1:
+                    recs.append(r)
+        return recs
+    on_r, off_r = seq_records(on_path), seq_records(off_path)
+    assert len(on_r) == len(on_i) and len(off_r) == len(off_i)
+    assert all(np.isinf(r[4][2, 2]) and np.allclose(r[4][:2, :2], ICP_COV[:2, :2], rtol=1e-6)
+               and r[5] == pytest.approx(2.3849, rel=1e-6) for r in on_r)
+    assert all(np.allclose(r[4], ICP_COV, rtol=1e-6) and r[5] == pytest.approx(2.3849, rel=1e-6) for r in off_r)
+    lco = _load('lco3', '../scripts/loop_closure_offline.py')
+    common = ['--prior', '0.01,0.01,0.01', '--method', 'off']
+    for path, extra, translation_only in ((off_path, ['--heading-bias', 'state'], True),
+                                          (on_path, ['--heading-bias', 'state'], True),
+                                          (on_path, [], True),      # its rotation is not in the dump
+                                          (off_path, [], False)):
+        fg2, _ = lco.main([str(path), str(tmp_path / 'r.npz')] + common + extra)
+        got = _sequential(fg2)
+        assert len(got) == len(on_i)
+        if translation_only:
+            assert all(np.allclose(I[:2, :2], info_t, rtol=1e-6) and not I[2].any() for I in got)
+        else:
+            assert all(np.allclose(I, np.linalg.inv(ICP_COV), rtol=1e-6) for I in got)
+        if extra:   # no loop in the replay: nothing informs Theta
+            assert np.allclose(fg2.isam.calculateEstimate().atVector(fg2.heading_bias.key), 0.0, atol=1e-12)
 
 
 # ----------------------------------------------------------------------------- T27, T22, T23

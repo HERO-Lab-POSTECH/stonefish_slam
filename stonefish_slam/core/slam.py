@@ -1934,8 +1934,10 @@ class SLAMNode(Node):
 
             if self.camera_vo is not None:
                 key = self.fg.current_key
+                hb = self.fg.heading_bias   # with the state: translation only (HeadingBiasModel.translation_only)
                 f, info = self.camera_vo.factor(frame.time.sec + frame.time.nanosec * 1e-9,
-                                                key - 1 if self.fg.keyframes else None, key)
+                                                key - 1 if self.fg.keyframes else None, key,
+                                                hb.translation_only if hb is not None and hb.state else None)
                 if f is not None:
                     self.fg.graph.add(f)
                 self.get_logger().info(f"[INSTR] camvo key={key} added={f is not None} " +

@@ -264,6 +264,18 @@ def mahalanobis2(e: np.ndarray, cov: np.ndarray) -> float:
         return float('inf')
 
 
+def translation_only_record(info: np.ndarray) -> np.ndarray:
+    """The dump's covariance of a Pose2 factor whose information has a zero heading row and column (a
+    sequential relative motion with the heading-bias state): [[Sigma_tt, 0], [0, inf]], Sigma_tt the
+    inverse of the translation block. The offline replay rebuilds HeadingBiasModel.translation_only
+    from it (an infinite heading variance)."""
+    cov = np.zeros((3, 3))
+    St = np.linalg.inv(np.asarray(info, float)[:2, :2])
+    cov[:2, :2] = 0.5 * (St + St.T)
+    cov[2, 2] = np.inf
+    return cov
+
+
 def robust_parts(factor):
     """(base covariance, Cauchy constant) of a robust BetweenFactorPose2.
 
@@ -271,13 +283,24 @@ def robust_parts(factor):
     linearised at its own measurement the Cauchy weight is 1 and the information block of the
     second key is the base information; at a one-sigma offset error() = c^2/2 log(1 + e^2/c^2)
     is solved for c. Cauchy is the only kernel the SLAM node puts on pose factors.
+
+    A factor whose heading is left free (a sequential relative motion with the heading-bias state,
+    HeadingBiasModel.translation_only) gives [[Sigma_tt, 0], [0, inf]] — see translation_only_record.
     """
     k0, k1 = factor.keys()
     m = factor.measured()
     v = gtsam.Values()
     v.insert(k0, gtsam.Pose2())
     v.insert(k1, m)
-    cov = np.linalg.inv(np.asarray(factor.linearize(v).information())[3:6, 3:6])
+    info = np.asarray(factor.linearize(v).information())[3:6, 3:6]
+    if info[2, 2] == 0.0:
+        cov = translation_only_record(info)
+        v.update(k1, m.compose(gtsam.Pose2.Expmap(np.r_[np.sqrt(np.diag(cov[:2, :2])), 0.0])))
+        e = np.asarray(factor.unwhitenedError(v))[:2]
+        e2, err = float(e @ info[:2, :2] @ e), float(factor.error(v))
+        c = brentq(lambda c: 0.5 * c * c * np.log1p(e2 / (c * c)) - err, 1e-3, 1e3)
+        return cov, float(c)
+    cov = np.linalg.inv(info)
     cov = 0.5 * (cov + cov.T)
     v.update(k1, m.compose(gtsam.Pose2.Expmap(np.sqrt(np.diag(cov)))))
     e = np.asarray(factor.unwhitenedError(v))
@@ -1144,6 +1167,9 @@ class LoopClosure:
                     # a direction left free (zero precision, e.g. odom_heading_sigma's position-only
                     # increment and heading-only prior): covariance() is NaN, keep the precisions (1-D)
                     cov = np.asarray(nm.precisions())
+                elif not np.all(np.isfinite(cov)) and np.asarray(nm.information())[2, 2] == 0.0:
+                    # a translation-only sequential factor without a kernel (ssm.icp_robust_c 0, heading-bias state)
+                    cov = translation_only_record(nm.information())
             recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
         with open(self.dump_path, 'ab') as fh:
             for r in recs:

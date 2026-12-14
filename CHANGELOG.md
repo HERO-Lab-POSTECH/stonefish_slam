@@ -204,13 +204,29 @@ All notable changes to this project will be documented in this file.
     같다. 파이썬 ISAM2 에 결합 주변이 없어 ISAM2 선형화 지점에서 `gtsam.Marginals` 를 키프레임마다 한 번 푼다
     (`ponytail:` 주석 — O(N), 실제 409 키프레임 그래프에서 키프레임당 0.8 → 7.7 ms). 그 풀이가 실패하면 ISAM2 의
     주변(Θ 몫을 담아 보수 쪽)을 쓰고 센다(경고 줄, `[HBIAS] … fallback=`).
-  - **루프 전에도 Θ 를 배운다(코드 검토 R1, lead 결정 「받아들임」).** 노드 그래프에는 ICP 의 Pose2 인자(회전 포함)가
-    있어, 선회에서 ICP 회전과 추측항법 방위의 어긋남이 B · C 를 알린다 — 모형과 맞는 정보다. 그래서 「루프 전 Θ̂ = 0 ·
-    끔과 같음」 은 항법만 사슬에서만 성립한다(1e-9, T28). ICP 가 있으면 Θ̂ ≠ 0 이고 `kf.cov` 는 같은 크기다(합성
-    회전 σ 0.2°: Θ̂ 가 주입 쪽으로, 사후 σ 0.45 · 0.41 × 사전, 평균 오차 0.572 → 0.246 m, 단체 비 0.9996–1.0003 ·
-    Frobenius 9e-4 — T28-ICP; 검토의 실제 r3k4dh 그래프, 루프 모듈 끔: Frobenius ≤ 2e-3, 단체 비 0.9994–1.0008).
-    켬일 때만 키프레임마다 `[HBIAS] key= B= C= d= sB= sC= sd= fallback=` 한 줄(노드 · 재생 `--log`)로 루프 전 몫과
-    루프 몫을 가른다.
+  - **Θ 는 루프와 사전에서만 배운다 — 켬이면 연속 상대 운동 인자는 이동만(12-15, 코드 검토 R1 을 되돌림, lead 결정
+    krit `cov-consistency.md` §4.8).** 12-14 에는 노드 그래프의 연속 ICP Pose2 인자(회전 포함)가 선회마다 루프 전에도
+    B · C 를 알렸다(R1 「받아들임」). 진단에서 그 회전이 계통 오차를 가졌다: 잔디깎이 덤프 r1 · r2 K = 1, r1 K = 4 의 선회에서
+    소나 ICP 는 참 회전의 88–90 % 만 재고(오차/σ 중앙 1.2–1.3, 가우스 0.67 — 정답은 채점에만), 정답 없이 덤프만으로도
+    90° 남짓 선회마다 ICP 와 AHRS 방위 변화의 차가 중앙 9–10° 로 나침반 편차가 1σ 에서 설명할 수 있는 0.43° 의 20 배가
+    넘는다. 켬의 Θ̂ 가 그 오차를 따라 참 편향의 2–5 배로 가서 돌아오는 줄 전체를 0.5–0.9° 돌렸다(r1 K = 1 루프 없는 재생:
+    평균 위치 오차 끔 0.246 · 켬 0.546 m, 항법 0.256). 이제 켬이면 `FactorGraph.add_icp_factor` 의 순차 길(루프가 아닌
+    것)과 카메라 VO(`CameraVOInput.factor(..., base_noise=)`, 노드가 넘김)가 `HeadingBiasModel.translation_only` 를
+    쓴다 — 회전을 주변화한 이동 블록의 정밀도 Σ_tt⁻¹(x · y 상관 유지; 오도메트리의 `position_only_precisions` 는 대각만이라
+    다시 쓰지 않음), 방위 행 · 열 0, Cauchy 핵은 그대로. 같은 키프레임 틀에서 잰 상대 이동이라 방위를 알리지 못한다. 루프
+    인자는 회전을 그대로 둔다. 끔은 바뀌지 않는다(T1 골든). 그래서 「루프 전 Θ̂ = 0 · P_Θ = 사전」 이 노드 그래프에서도
+    다시 성립한다(r1 K = 1 · K = 4 덤프, 루프 모듈 끔: Θ̂ 1e-16 대, 키별 켬 − 끔 xy 최대 10 · 11 mm, 평균 위치 오차 켬 0.257
+    · 1.124 대 끔 0.246 · 1.114 m — K = 4 에서 R1 이 루프 전에 주던 0.733 m 는 이 경로 · 시드의 우연이라 버림).
+    `kf.cov` 는 끔과 1e-9 로 같지는 않으나(끔은 ICP 회전을 담음) 같은 크기다. `[HBIAS]` 줄은 그대로 — 이제 루프가 Θ̂ 를
+    옮기는 때를 보여 준다.
+    - 덤프: 방위가 빠진 인자는 `[[Σ_tt, 0], [0, inf]]` 로 적는다(`loop_closure.translation_only_record`; `robust_parts`
+      는 Cauchy 상수도 그대로 읽음). 재생(`scripts/loop_closure_offline.py`)은 무한 방위 분산을 보면 같은 인자를 다시
+      짓고, `--heading-bias state` 이면 끔 덤프의 연속 인자(연속 키, 2 차원 공분산: 소나 ICP · 카메라 VO)를 같은 꼴로
+      바꾼다. 켬 덤프를 `--heading-bias` 없이 재생해도 그 인자는 이동만이다(회전이 덤프에 없음).
+    - 시험: `test_search_cov_with_icp_rotations`(T28-ICP)는 이 결정을 단언하도록 바꿈 — 켬의 연속 ICP 인자의 방위 정보 0,
+      루프 없이 Θ̂ = 0 · P_Θ = 사전 · 키프레임 방위 = 항법 방위. 새 불변식 `test_icp_rotation_bias_does_not_move_theta`
+      (편차 없는 항법 + 선회를 88 % 만 재는 ICP: 켬의 Θ̂ 는 사전 평균, 자세는 끔과 작은 차 안 — 508f72c 에서는 실패),
+      `test_sequential_factor_translation_only_dump_and_replay`(노드 · 덤프 · 재생 네 길).
   - PCM 이 고른 클리크를 넣기 전 결합 χ² 지킴이: 새 루프 N 개의 예측 오차를 PCM 의 결합 주변(공유 Θ · 경로 교차항) +
     DVL 척도 블록 + 측정 공분산으로 χ²₃ₙ(`loop.confidence`) 검정. 못 지나면 PCM 순서의 다음 클리크, 다 못 지나면 이번엔
     넣지 않는다(lead 결정 4). 결합 주변이 실패하면 모듈의 블록 꼴(겹친 구간 오도메트리 · Θ · 척도 교차, 방위 사슬 교차는
@@ -232,9 +248,9 @@ All notable changes to this project will be documented in this file.
     명시적으로 주고, 노드는 켬일 때 시작 로그 한 줄 `[HBIAS] config … loop.covariance_scale=` 로 쓴 값을 남긴다(끔은
     새 줄 없음).
   - 시험(설계 §5 번호): `test_heading_bias.py`(T3 · T4 · T5 · T6 · T7 · T12 · T13 · T17 · T18 · T19 · T21 · T26 · T28 ·
-    T28-ICP · Marginals 실패 대체; T12 는 `core/` · `nodes/` 전부와 재생 스크립트의 `--nav-bias` 밖을 본다),
+    T28-ICP · ICP 회전 편향 불변식 · Marginals 실패 대체; T12 는 `core/` · `nodes/` 전부와 재생 스크립트의 `--nav-bias` 밖을 본다),
     `test_loop_heading_bias.py`(T1 — 09efee0 에서 뜬 끔 골든 `test/data/heading_bias_off_golden.json`, T15 · T22 · T23 ·
-    T24 · T25 · T27). 09efee0 에 시험만 얹으면 T1 · T12 · T19 만 통과하고 나머지는 실패한다.
+    T24 · T25 · T27 · 연속 인자 덤프 · 재생). 09efee0 에 시험만 얹으면 T1 · T12 · T19 만 통과하고 나머지는 실패한다.
   - 남은 것: T2(실제 덤프의 끔 재생 비트 같음)는 서버에서 따로, T9 · T14 · T16 · T20 · T29(덤프 재생 하네스)와
     `loop.covariance_scale` 맞춤은 코드 검토 뒤 lead 가 띄운다. 사전 불일치(규격보다 나쁜 센서)는 이 설계가 풀지 못한다
     — 적응 잡음 눈금은 다음 설계 거리.

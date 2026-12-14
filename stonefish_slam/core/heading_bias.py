@@ -12,7 +12,10 @@ paths and a loop's baseline bounds it) and enters the gate as a consider term si
 
 What it gives the graph (§4.2 (b), (c)): the per-keyframe absolute-heading factor becomes a two-key
 factor r_k = wrap(theta_k - psi^m_k) + g_k^T Theta on (X(k), Theta), sigma = odom_heading_sigma —
-linear in both, equal to today's unary factor at Theta = 0 — and Theta's prior.
+linear in both, equal to today's unary factor at Theta = 0 — and Theta's prior. The sequential
+relative-motion factors (sonar ICP, camera VO) enter as translation only (translation_only): Theta learns
+from its prior and the loops, not from the sequential rotations against the navigation heading (krit
+cov-consistency.md §4.8, 12-15 — code review R1 reverted).
 
 What it gives the loop module (§4.2 (e')): the navigation-alone relative covariance of keyframe i in
 j's frame, rotated into the gate's frame (the prediction's, i),
@@ -171,6 +174,26 @@ class HeadingBiasModel:
         lin.insert(self.key, np.zeros(3))
         return gtsam.LinearContainerFactor(jf, lin)
 
+    @staticmethod
+    def translation_only(cov) -> gtsam.noiseModel.Base:
+        """Noise model of a sequential relative-motion factor (sonar ICP, camera VO) with the state on:
+        the information of its translation's marginal, Sigma_tt^-1, on x and y; zero rows and columns on
+        the heading.
+
+        With its rotation, such a factor informs Theta before any loop: in a turn the heading factors put
+        theta_k - theta_(k-1) = dpsi^m - dg^T Theta. On the lawnmower dumps the sonar match measured 88-90 %
+        of the turns with a stated sigma about half its error there, and Theta-hat followed that error
+        (krit cov-consistency.md §4.8, 12-15). The translation, in the first key's frame like the
+        navigation increment's, carries nothing on the headings. odometry's position_only_precisions keeps
+        a diagonal only; this keeps Sigma_tt's correlation.
+
+        gtsam Gaussian.SqrtInformation with a zero last row (covariance() is NaN): LoopClosure.dump records
+        it as [[Sigma_tt, 0], [0, inf]] and the offline replay rebuilds it from that."""
+        c = np.asarray(cov, float)[:2, :2]
+        R = np.zeros((3, 3))
+        R[:2, :2] = np.linalg.cholesky(np.linalg.inv(0.5 * (c + c.T))).T
+        return gtsam.noiseModel.Gaussian.SqrtInformation(R)
+
     def dump_record(self, factor):
         """LoopClosure.dump's record of this module's factors, None for any other:
         ('factor', 'HeadingBiasFactor', [k], (0, 0, psi^m_k), precisions [0, 0, 1/sigma^2], False) — the
@@ -187,8 +210,8 @@ class HeadingBiasModel:
 
     def log_line(self, key: int) -> str:
         """One line per keyframe with the state on: Theta-hat (B, C rad, d rad/s) and the sigmas of its marginal
-        after that keyframe. The graph learns Theta before any loop too — the ICP (and camera VO) rotations
-        against the navigation heading (code review R1) — so this line tells that part from the loops'."""
+        after that keyframe. Before the first loop only the prior acts (the sequential relative motions enter
+        as translation only, translation_only), so the line shows what the loops move."""
         th, s = self.theta_hat, np.sqrt(np.diag(self.P_theta))
         return (f"[HBIAS] key={key} B={th[0]:.6e} C={th[1]:.6e} d={th[2]:.6e} "
                 f"sB={s[0]:.6e} sC={s[1]:.6e} sd={s[2]:.6e} fallback={self.marginal_fallback}")
