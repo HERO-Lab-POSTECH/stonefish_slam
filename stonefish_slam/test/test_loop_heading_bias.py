@@ -503,3 +503,29 @@ def test_loop_scale_identifiable(mods):
         cand.append((nu, H, P, P))
     s_cand = lc.fit_cov_scale(cand, box_k)[0]
     assert s_cand == pytest.approx(1e-6)
+
+
+def test_offline_replay_with_the_state_runs_end_to_end(mods, tmp_path):
+    """The replay paths the lead's harness runs (T14, T16, T29): the state on with loop closure, the B1
+    comparison, the counterfactuals, and --calibrate-loops writing its fit — on the synthetic scene's dump."""
+    dump = tmp_path / 'on.pkl'
+    run_scene(mods, on=True, dump_path=str(dump))
+    off_mod = _load('lco2', '../scripts/loop_closure_offline.py')
+    common = [str(dump), str(tmp_path / 'r.npz'), '--confidence', '0.95', '--source-frames', '3', '--pcm-window', '10',
+              '--min-pcm', '2', '--prior', '0.01,0.01,0.01']
+    fg, lc = off_mod.main(common + ['--heading-bias', 'state', '--log', str(tmp_path / 'a.log')])
+    assert lc.counters['error'] == 0 and lc.counters['attempted'] > 0 and 'guard_reject' in lc.counters
+    log = (tmp_path / 'a.log').read_text()
+    assert 'null_src=' in log
+    for extra in (['--heading-bias', 'consider'], ['--heading-bias', 'state', '--no-joint-guard', '--search-prior',
+                                                   '--sonar-tolerance', '1.0', '--heading-bias-prior-k', '4']):
+        fg, lc = off_mod.main(common + extra)
+        assert lc.counters['error'] == 0
+    cal = tmp_path / 'cal.json'
+    fg, lc = off_mod.main(common[:2] + ['--confidence', '0.95', '--source-frames', '3', '--pcm-window', '10',
+                                        '--heading-bias', 'state', '--calibrate-loops', str(cal), '--calibrate-boot', '5'])
+    res = json.loads(cal.read_text())
+    assert res['candidates'] >= 1 and 'check_short_baseline_scale' in res
+    assert lc.counters['inserted'] == 0
+    if res['pairs']:
+        assert 'scale' in res and len(res['interval']) == 2 and res['records'][0]['a']
