@@ -108,16 +108,52 @@ def test_second_and_third_signal_during_cleanup_do_not_skip_the_escalation(tmp_p
     assert not [p for p in victims if _alive(p)], "nodes left running:\n" + text
 
 
+def _drain_snippet():
+    """The drain loop of the script with the helpers it calls, taken from the script itself."""
+    text = SCRIPT.read_text()
+
+    def line_of(prefix):
+        i = text.index(prefix)
+        return text[i:text.index("\n", i) + 1]
+
+    def block_of(prefix):  # a function whose body ends at the first line that is a lone "}"
+        i = text.index(prefix)
+        return text[i:text.index("\n}\n", i) + 3]
+
+    start = text.index('DRAIN_QUIET="${DRAIN_QUIET:-15}"')
+    end = text.index("\n", text.index("stopping with keyframes queued")) + 1
+    return (line_of("die() {") + line_of("node_died() {") + block_of("group_alive() {")
+            + text[start:end])
+
+
+def test_the_drain_fails_at_once_when_a_node_dies(tmp_path):
+    """A node that dies with keyframes queued never logs kf_queue=0: the drain fails then and there
+    instead of waiting DRAIN_TIMEOUT (closure review of the spread fix, 12-14, minor 5)."""
+    (tmp_path / "drain.sh").write_text(_drain_snippet())
+    log = tmp_path / "launch.log"
+    log.write_text("[INSTR] sync t=1 kf_wait=0.1 kf_queue=3\n")
+    env = dict(os.environ, LAUNCH_LOG=str(log), DRAIN_QUIET="1", DRAIN_TIMEOUT="60",
+               LAUNCH_PGID=str(os.getpgrp()))
+    proc = subprocess.Popen(["bash", str(tmp_path / "drain.sh")], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    time.sleep(1.0)
+    assert proc.poll() is None, "stopped before the node died"
+    with open(log, "a") as fh:
+        fh.write("[ERROR] [slam_node-1]: process has died [pid 42, exit code -11]\n")
+    t0 = time.monotonic()
+    _, err = proc.communicate(timeout=10)
+    assert proc.returncode == 1 and "died while draining" in err, err
+    assert time.monotonic() - t0 < 5.0
+
+
 def test_the_stop_waits_until_the_keyframe_queue_is_empty(tmp_path):
     """The node drops the keyframes still queued when it stops, so the script waits for the last
     `kf_queue=` line to say 0 and for DRAIN_QUIET s without a new keyframe (rev-spread 12-09)."""
-    text = SCRIPT.read_text()
-    start = text.index('DRAIN_QUIET="${DRAIN_QUIET:-15}"')
-    end = text.index("\n", text.index("stopping with keyframes queued")) + 1
-    (tmp_path / "drain.sh").write_text(text[start:end])
+    (tmp_path / "drain.sh").write_text(_drain_snippet())
     log = tmp_path / "launch.log"
     log.write_text("[INSTR] sync t=1 kf_wait=0.1 kf_queue=1\n")
-    env = dict(os.environ, LAUNCH_LOG=str(log), DRAIN_QUIET="1", DRAIN_TIMEOUT="60")
+    env = dict(os.environ, LAUNCH_LOG=str(log), DRAIN_QUIET="1", DRAIN_TIMEOUT="60",
+               LAUNCH_PGID=str(os.getpgrp()))
     proc = subprocess.Popen(["bash", str(tmp_path / "drain.sh")], env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
     time.sleep(2.0)

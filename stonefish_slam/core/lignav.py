@@ -172,7 +172,9 @@ class StreamClock(object):
 
     For a stream kept as stamps only (the navigation inbox, the altimeter in slam.py). A stamp that
     is not newer than the newest — a repeat, a late message — is ignored. Time going back is told
-    as PoseBuffer tells it: a stamp behind the whole history (`horizon_ns` before the newest, or the
+    as PoseBuffer tells it on a stream without gaps (after a gap the two differ: PoseBuffer's history
+    is the oldest sample it still holds, this clock's is a time window — closure review 12-14,
+    minor 3): a stamp behind the whole history (`horizon_ns` before the newest, or the
     first stamp while less has come) is ignored once, and a second one in a row, newer than the
     first, means time jumped back (a bag played again, a simulator reset): the clock starts again
     from it and the caller clears what it kept.

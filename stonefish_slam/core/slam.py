@@ -1576,7 +1576,10 @@ class SLAMNode(Node):
         - the altimeter has been silent for navigation's whole history (`nav_pairer.horizon_ns`, the
           30 s the pairer keeps) — since its last message, or since navigation's first sample when
           none has come (start-up, or time went back): the frame goes with the last valid sample,
-          or none.
+          or none. When the altimeter speaks again after such a silence, its first sample trims
+          the history to 30 s before it, so frames still waiting then may get none instead (how
+          many depends on load: 0 light, up to 55 under heavy load in the closure-review probe;
+          42d61eb did the same).
         Nothing else: no cut-off by how late the altimeter usually is, nor by its interval (the
         newest stamp plus the shortest interval seen, tried in 42d61eb, is no bound on the next
         stamp — jittered stamps let thread timing choose again, rev-spread probes p2 case 1, p3).

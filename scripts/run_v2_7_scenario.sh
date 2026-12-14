@@ -251,6 +251,9 @@ echo "[run] draining: keyframe queue empty and ${DRAIN_QUIET}s without a new key
 last_n=-1
 quiet=0
 for ((i = 0; i < DRAIN_TIMEOUT * 2; i++)); do   # 0.5 s steps: bash runs a trap only between commands
+    # a node that dies with keyframes queued never logs kf_queue=0: fail now, not after DRAIN_TIMEOUT
+    node_died && die "a node of the launch died while draining — $LAUNCH_LOG"
+    group_alive "$LAUNCH_PGID" || die "the launch exited while draining — $LAUNCH_LOG"
     n=$(grep -c 'kf_queue=' "$LAUNCH_LOG")
     q=$(grep -o 'kf_queue=[0-9]*' "$LAUNCH_LOG" | tail -n 1)
     if [ "$n" = "$last_n" ]; then quiet=$((quiet + 1)); else quiet=0; last_n=$n; fi
