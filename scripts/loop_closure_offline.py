@@ -165,8 +165,9 @@ def main(argv=None):
                     help='dump = the run\'s own sequential factors; odometry = replace them by the '
                          'odometry increments with --odom sigmas (a graph without scan matching)')
     ap.add_argument('--heading-bias', default='off', choices=['off', 'state', 'consider'])
-    ap.add_argument('--heading-bias-sigmas', default='5.24e-3,2.42e-6,0.002',
-                    help='deviation rad, drift rad/s, DVL scale — config/slam.yaml heading_bias')
+    ap.add_argument('--heading-bias-sigmas', default='',
+                    help="deviation rad, drift rad/s, DVL scale ('' = the package's config/slam.yaml heading_bias, "
+                         "the node's values — one source)")
     ap.add_argument('--heading-bias-prior-k', type=float, default=1.0,
                     help='multiplies the deviation and drift sigmas (report-only runs; judging = 1)')
     ap.add_argument('--no-joint-guard', action='store_true')
@@ -236,7 +237,14 @@ def main(argv=None):
                    and np.ndim(f[4]) == 1]
         assert heading, 'the dump has no absolute-heading factor: the state needs odom_heading_sigma > 0'
         start = [f[4] for f in factors if f[1] == 'PriorFactorPose2' and list(f[2]) == [0] and np.ndim(f[4]) == 2]
-        dev, drift, scale = sig(a.heading_bias_sigmas)
+        if a.heading_bias_sigmas:
+            dev, drift, scale = sig(a.heading_bias_sigmas)
+        else:   # the node's values: one source (config/slam.yaml heading_bias, with its datasheet notes)
+            import yaml
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'slam.yaml')) as fh:
+                hbc = yaml.safe_load(fh)['/**']['ros__parameters']['heading_bias']
+            dev, drift, scale = (float(hbc[k]) for k in ('deviation_sigma', 'drift_sigma', 'scale_sigma'))
+        print('heading_bias', a.heading_bias, 'sigmas', dev, drift, scale, 'prior x', a.heading_bias_prior_k, flush=True)
         hb = HeadingBiasModel(dev * a.heading_bias_prior_k, drift * a.heading_bias_prior_k, scale,
                               1.0 / np.sqrt(heading[0][2]),
                               float(np.sqrt(start[0][2][2])) if start else float(sig(a.prior)[2]),
@@ -286,6 +294,9 @@ def main(argv=None):
                     fg.values.insert(hb.key, hb.initial_value())
                     fg.graph.add(hb.prior_factor())
             else:
+                # the first non-robust consecutive Between is the navigation increment while the sequential
+                # ICP factor is robust (ssm.icp_robust_c > 0: slam.yaml, sim_eval_fusion.yaml). A profile with
+                # icp_robust_c 0 would put the ICP factor first here (code review S5; not met today)
                 odo = [f for f in by_key.get(key, []) if f[1] == 'BetweenFactorPose2' and not f[5]
                        and abs(f[2][-1] - f[2][0]) == 1]
                 hb.observe_keyframe(key, kf.dr_pose, t, hb.position_cov(
@@ -322,6 +333,8 @@ def main(argv=None):
                 pr = lc.short_baseline(key, rng=np.random.default_rng(key))   # seeded: a rerun is identical
                 if pr is not None:
                     pairs.append((key,) + pr)
+        if hb is not None and hb.state and logf:   # as slam.py: Theta-hat after the keyframe (off: no line)
+            print(hb.log_line(key), file=logf, flush=True)
         p = fg.keyframes[-1].pose
         causal.append((p.x(), p.y(), p.theta()))
 
@@ -371,12 +384,16 @@ def calibrate_loops(path, lc, n_boot):
         return reg[(i, j)]
 
     ns = {c: SimpleNamespace(source_key=c[0], target_key=c[1], source='sonar') for c in cands}
-    recs = []
+    recs, seen, mutual = [], set(), 0
     for c in cands:
         others = [b for b in cands if b != c and lc.independent_count([ns[c], ns[b]]) == 2]
         if not others:
             continue
         b = min(others, key=lambda q: (abs(q[0] - c[0]) + abs(q[1] - c[1]), q))
+        if tuple(sorted((c, b))) in seen:   # mutual nearest: (b, a) is the inverse cycle of (a, b) — one pair
+            mutual += 1
+            continue
+        seen.add(tuple(sorted((c, b))))
         ra, rb = register(*c), register(*b)
         if ra is None or rb is None:
             continue
@@ -388,15 +405,16 @@ def calibrate_loops(path, lc, n_boot):
                          Ae=se2_adjoint(E.inverse()), As=se2_adjoint(path_s.inverse()),
                          At=se2_adjoint(za.compose(path_s).inverse()), Ha=Ha, Pa=Pa, Hb=Hb, Pb=Pb,
                          Sps=hb.relative_cov(ia, ib, path_s), Spt=hb.relative_cov(jb, ja, path_t)))
-    res = dict(candidates=len(cands), pairs=len(recs), null_distinct=lc.null_distinct(), null_min=lc.null_min,
+    res = dict(candidates=len(cands), pairs=len(recs), mutual_pairs_counted_once=mutual,
+               null_distinct=lc.null_distinct(), null_min=lc.null_min,
                path_keyframes_target=[abs(r['a'][1] - r['b'][1]) for r in recs],
                path_keyframes_source=[abs(r['a'][0] - r['b'][0]) for r in recs])
     if recs:
         s, med, info = fit_cycle_scale(recs, lc.box_k, grid=np.logspace(-4, 1, 26))
-        lo, hi = cycle_scale_interval(recs, lc.box_k, lc.confidence, n_boot=n_boot)
+        lo, hi, n_nan = cycle_scale_interval(recs, lc.box_k, lc.confidence, n_boot=n_boot)
         res.update(scale=s, median_u_at_scale=med, records_used=info['n'], curve=info['curve'],
-                   interval=[lo, hi], confidence=lc.confidence,
-                   identified=bool(lo > 1e-6 * (1 + 1e-9) and hi < 1e6 * (1 - 1e-9)),
+                   failed=info.get('failed', ''), interval=[lo, hi], bootstrap_failed=n_nan, confidence=lc.confidence,
+                   identified=bool(np.isfinite(s) and lo > 1e-6 * (1 + 1e-9) and hi < 1e6 * (1 - 1e-9)),
                    scale_chi2_3_median=fit_cycle_scale(recs, lc.box_k, pit=False)[0])
     # check (report only): the first design's candidate NIS — innovation of the moved-start registration
     # against the prediction with the gate prior — and the current short-baseline value

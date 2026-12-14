@@ -177,13 +177,13 @@ class SLAMNode(Node):
         self.declare_parameter('odom_noise_density', [1.12e-3, 1.0e-3, 6.17e-3])
         # Absolute heading of the navigation input, rad 1 sigma; 0 = off (config/slam.yaml).
         self.declare_parameter('odom_heading_sigma', 0.0)
-        # Heading-bias state = core/heading_bias.py (config/slam.yaml: heading_bias). Off by default; a
-        # sigma left at 0 here means not given — enabling then stops the node (deviation_sigma > 0 needed).
+        # Heading-bias state = core/heading_bias.py (config/slam.yaml: heading_bias). Off by default. A sigma
+        # no profile gives stays NaN — enabling then stops the node; 0 is a value (no drift / no scale term).
         self.declare_parameter('heading_bias.enable', False)
-        self.declare_parameter('heading_bias.deviation_sigma', 0.0)
-        self.declare_parameter('heading_bias.drift_sigma', 0.0)
-        self.declare_parameter('heading_bias.scale_sigma', 0.0)
-        default_icp_config =os.path.join(
+        self.declare_parameter('heading_bias.deviation_sigma', float('nan'))
+        self.declare_parameter('heading_bias.drift_sigma', float('nan'))
+        self.declare_parameter('heading_bias.scale_sigma', float('nan'))
+        default_icp_config = os.path.join(
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
 
@@ -1948,6 +1948,8 @@ class SLAMNode(Node):
             if self.loop_closure is not None and self.loop_closure.on_keyframe(
                     self.fg.current_key % self.loop_try_interval == 0, frame.altitude):
                 self.fg.update_graph()
+            if self.fg.heading_bias is not None and self.fg.heading_bias.state:   # off: no line
+                self.get_logger().info(self.fg.heading_bias.log_line(self.fg.current_key - 1))
         else:
             # mapping-only mode: use DR pose directly
             frame.pose = frame.dr_pose

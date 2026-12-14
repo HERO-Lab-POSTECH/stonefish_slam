@@ -499,12 +499,19 @@ def test_loop_scale_identifiable(mods):
     plain = _cycle_records(lc, rng, s_true, 400)
     s, med, info = lc.fit_cycle_scale(plain, box_k)
     assert 0.8 * s_true < s < 1.25 * s_true, s
-    lo, hi = lc.cycle_scale_interval(plain, box_k, 0.99, n_boot=60, seed=1)
-    assert lo < s_true < hi and lo > 1e-6 and hi < 1e6
+    assert info['n'] == len(plain) and 'failed' not in info   # counted at the fitted scale (S4)
+    lo, hi, n_nan = lc.cycle_scale_interval(plain, box_k, 0.99, n_boot=60, seed=1)
+    assert lo < s_true < hi and lo > 1e-6 and hi < 1e6 and n_nan == 0
     s_chi2 = lc.fit_cycle_scale(plain, box_k, pit=False)[0]
     assert s_chi2 == pytest.approx(s, rel=1e-6)            # d_k = 3 everywhere: the same rule
     rep = _cycle_records(lc, np.random.default_rng(5), s_true, 300, repeat=True)
-    assert lc.fit_cycle_scale(rep, box_k)[0] > 10 * s_true
+    s_rep, _, info_rep = lc.fit_cycle_scale(rep, box_k)
+    print('T25 start-repeating registrations:', s_rep, info_rep.get('failed', ''))
+    assert np.isnan(s_rep) or s_rep > 10 * s_true          # a large scale, or none before every record is capped
+    # S4: a population with no free direction at any scale is reported as such, not as a crossing
+    flat = [dict(r, Ha=np.eye(3) * 1e-12, Hb=np.eye(3) * 1e-12) for r in plain[:20]]
+    s_flat, m_flat, info_flat = lc.fit_cycle_scale(flat, box_k)
+    assert np.isnan(s_flat) and info_flat['failed'] and info_flat['n'] == 0
     cap = _cycle_records(lc, np.random.default_rng(6), s_true, 400, capped=True)
     s_pit = lc.fit_cycle_scale(cap, box_k)[0]
     s_c3 = lc.fit_cycle_scale(cap, box_k, pit=False)[0]
@@ -534,6 +541,11 @@ def test_offline_replay_with_the_state_runs_end_to_end(mods, tmp_path):
     assert lc.counters['error'] == 0 and lc.counters['attempted'] > 0 and 'guard_reject' in lc.counters
     log = (tmp_path / 'a.log').read_text()
     assert 'null_src=' in log
+    assert [s.split()[1] for s in log.splitlines() if s.startswith('[HBIAS]')] == \
+        [f'key={k}' for k in range(len(fg.keyframes))]               # one line per keyframe (code review R1)
+    off_log = tmp_path / 'off.log'
+    off_mod.main(common + ['--log', str(off_log)])
+    assert '[HBIAS]' not in off_log.read_text() and 'null_src=' not in off_log.read_text()
     for extra in (['--heading-bias', 'consider'], ['--heading-bias', 'state', '--no-joint-guard', '--search-prior',
                                                    '--sonar-tolerance', '1.0', '--heading-bias-prior-k', '4']):
         fg, lc = off_mod.main(common + extra)
@@ -544,5 +556,7 @@ def test_offline_replay_with_the_state_runs_end_to_end(mods, tmp_path):
     res = json.loads(cal.read_text())
     assert res['candidates'] >= 1 and 'check_short_baseline_scale' in res
     assert lc.counters['inserted'] == 0
+    pairs = [tuple(sorted((tuple(r['a']), tuple(r['b'])))) for r in res['records']]
+    assert len(pairs) == len(set(pairs)) and 'mutual_pairs_counted_once' in res   # S3: an unordered pair once
     if res['pairs']:
         assert 'scale' in res and len(res['interval']) == 2 and res['records'][0]['a']

@@ -436,8 +436,9 @@ class _KF:
             self.cov = new_cov
 
 
-def node_like_run(hb, on, pm, psim, t, C, loops_at=None, truth=None):
-    """Keyframes as slam.py adds them: start prior, then position-only increment + heading factor."""
+def node_like_run(hb, on, pm, psim, t, C, loops_at=None, truth=None, icp=None):
+    """Keyframes as slam.py adds them: start prior, then (icp: the sequential ICP factor, full Pose2 with its
+    Cauchy kernel, a list of (measurement, sigmas) per keyframe) position-only increment + heading factor."""
     fg = hb.fg_mod.FactorGraph()
     prior = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.1, 0.1, SPEC['start_heading_sigma']]))
     fg.set_noise_models(prior, prior, prior)
@@ -450,6 +451,8 @@ def node_like_run(hb, on, pm, psim, t, C, loops_at=None, truth=None):
             fg.add_prior_factor(kf)
         else:
             kf.pose = fg.keyframes[-1].pose.compose(fg.keyframes[-1].dr_pose.between(kf.dr_pose))
+            if icp is not None:   # slam.py: the ICP factor, then the navigation increment fused with it
+                fg.add_icp_factor(k, k - 1, icp[k][0], np.diag(icp[k][1] ** 2), robust_c=2.3849)
             noise = gtsam.noiseModel.Diagonal.Precisions(np.array([1 / C[k][0], 1 / C[k][1], 0.0]))
             fg.add_odometry_factor(kf, noise)
             fg.add_heading_factor(kf, SPEC['heading_sigma'], noise)
@@ -465,9 +468,11 @@ def node_like_run(hb, on, pm, psim, t, C, loops_at=None, truth=None):
 
 
 def test_search_cov_theta_conditional(hb):
-    """T28: on, without loops (Theta-hat = 0), every keyframe's stored covariance — the loop search's
-    simplex and the published covariance — equals the off run's (relative <= 1e-9); after loops it is
-    the Theta-conditional one, of the same size (recorded)."""
+    """T28: on a navigation-only chain without loops nothing informs Theta (Theta-hat = 0), and every
+    keyframe's stored covariance — the loop search's simplex and the published covariance — equals the off
+    run's (relative <= 1e-9); after loops it is the Theta-conditional one, of the same size (recorded). The
+    node's graph also holds the ICP rotations, which inform Theta before any loop (code review R1): that case
+    is test_search_cov_with_icp_rotations."""
     p, psi, t, C = lawnmower(legs=2)
     off = node_like_run(hb, False, p, psi, t, C)
     on = node_like_run(hb, True, p, psi, t, C)
@@ -486,6 +491,67 @@ def test_search_cov_theta_conditional(hb):
     ratio = np.sqrt(on_l.keyframes[-1].cov[0, 0] / off_l.keyframes[-1].cov[0, 0])
     assert 0.3 < ratio < 3.0, ratio
     assert np.sqrt(on_l.heading_bias.P_theta[0, 0]) < SPEC['deviation_sigma']
+
+
+def test_search_cov_with_icp_rotations(hb):
+    """T28 with the node's ICP factors (code review R1): no loop, injected deviation (1 deg, the K = 4 size),
+    ICP relative poses with 0.2 deg rotation noise. On, the ICP rotations against the navigation heading
+    inform Theta before any loop: Theta-hat moves from 0 toward the injected value, its marginal narrows,
+    and the trajectory moves toward the truth; the stored covariance (the search simplex) is no longer the off
+    run's to 1e-9 but of the same size. Recorded: the ratios and Theta-hat."""
+    p, psi, t, C = lawnmower(legs=8, steps=24)
+    theta = np.array([np.cos(np.radians(30)), np.sin(np.radians(30)), 0.0]) * D2R
+    pm, psim = navigation(p, psi, t, theta)
+    rng = np.random.default_rng(2)
+    sig = np.array([0.19, 0.19, 0.2 * D2R])
+    icp = [None] + [(gtsam.Pose2(p[k - 1][0], p[k - 1][1], psi[k - 1]).between(gtsam.Pose2(p[k][0], p[k][1], psi[k]))
+                     .compose(gtsam.Pose2.Expmap(rng.normal(0.0, sig))), sig) for k in range(1, len(p))]
+    off = node_like_run(hb, False, pm, psim, t, C, icp=icp)
+    on = node_like_run(hb, True, pm, psim, t, C, icp=icp)
+    m = on.heading_bias
+    th = on.isam.calculateEstimate().atVector(m.key)
+    assert np.allclose(m.theta_hat, th)
+    shrink = np.sqrt(np.diag(m.P_theta)) / np.sqrt(np.diag(m.prior_cov))
+    err = lambda fg: np.mean([np.hypot(kf.pose.x() - p[k][0], kf.pose.y() - p[k][1])  # noqa: E731
+                              for k, kf in enumerate(fg.keyframes)])
+    size = lambda c: np.sqrt(max(c[0, 0], c[1, 1]))  # noqa: E731
+    ratio = np.array([size(b.cov) / size(a.cov) for a, b in zip(off.keyframes, on.keyframes)])
+    dev = max(frob(a.cov, b.cov) for a, b in zip(off.keyframes, on.keyframes))
+    print('T28-ICP Theta-hat', th, 'injected', theta, 'sigma post/prior', shrink, 'mean error off %.3f on %.3f m'
+          % (err(off), err(on)), 'simplex ratio %.4f-%.4f' % (ratio.min(), ratio.max()), 'max Frobenius %.2e' % dev)
+    assert np.linalg.norm(th[:2] - theta[:2]) < np.linalg.norm(theta[:2])   # moved toward the injected deviation
+    assert shrink[0] < 0.9 and shrink[1] < 0.9                             # informed without a loop
+    assert err(on) < err(off)
+    assert dev > 1e-9                                                       # not the off covariance any more ...
+    assert 0.9 < ratio.min() and ratio.max() < 1.1                          # ... but the same size
+
+
+def test_conditional_marginal_failure_falls_back_to_isam(hb):
+    """S8: on, when the batch solve of the Theta-conditional marginal fails, the keyframe takes ISAM2's own
+    marginal (it holds the bias part — the conservative side), P_Theta keeps its last value, and the
+    failure is counted and shown on the [HBIAS] line."""
+    p, psi, t, C = lawnmower(legs=1, steps=6)
+    fg = node_like_run(hb, True, p, psi, t, C)
+    m = fg.heading_bias
+    P_before = m.P_theta.copy()
+
+    def boom(isam, key):
+        raise RuntimeError('indeterminate (test)')
+    m.conditional_marginal = boom
+    kf = _KF(t[-1] + 1.0, gtsam.Pose2(p[-1][0] + 0.66, p[-1][1], psi[-1]))
+    kf.pose = fg.keyframes[-1].pose.compose(fg.keyframes[-1].dr_pose.between(kf.dr_pose))
+    noise = gtsam.noiseModel.Diagonal.Precisions(np.array([1 / 4e-6, 1 / 2e-6, 0.0]))
+    fg.add_odometry_factor(kf, noise)
+    fg.add_heading_factor(kf, SPEC['heading_sigma'], noise)
+    fg.update_graph(kf)
+    n = len(fg.keyframes) - 1
+    assert m.marginal_fallback == 1
+    assert np.allclose(kf.cov, fg.isam.marginalCovariance(X(n)))
+    assert np.array_equal(m.P_theta, P_before)
+    line = m.log_line(n)
+    assert line.startswith(f'[HBIAS] key={n} B=') and line.endswith('fallback=1')
+    for f in ('C=', 'd=', 'sB=', 'sC=', 'sd='):
+        assert f in line
 
 
 def test_nav_rate_output_uses_corrected_heading(hb):
@@ -512,25 +578,50 @@ def test_nav_rate_output_uses_corrected_heading(hb):
 
 
 # ----------------------------------------------------------------------------- T12, T13
+def _eval_imports(tree):
+    """Import nodes of stonefish_slam.eval (import / from-import / importlib with a literal name)."""
+    out = []
+    for n in ast.walk(tree):
+        names = [a.name for a in n.names] if isinstance(n, ast.Import) else \
+            [n.module or ''] + [f"{n.module}.{a.name}" for a in n.names] if isinstance(n, ast.ImportFrom) else \
+            [a.value for a in n.args if isinstance(a, ast.Constant) and isinstance(a.value, str)] \
+            if isinstance(n, ast.Call) and getattr(n.func, 'attr', getattr(n.func, 'id', '')) in (
+                'import_module', '__import__', 'spec_from_file_location') else []
+        if any(x.startswith('stonefish_slam.eval') or x == 'eval' or '/eval/' in x for x in names if x):
+            out.append(n)
+    return out
+
+
 def test_estimator_does_not_import_eval():
-    """T12: no estimation module imports stonefish_slam.eval (the bias injection's values are not priors)."""
-    for rel in ('core/heading_bias.py', 'core/loop_closure.py', 'core/factor_graph.py', 'core/slam.py'):
-        if not (ROOT / rel).exists():   # before the module was added (the guard passes before and after)
-            continue
-        tree = ast.parse((ROOT / rel).read_text(encoding='utf-8'))
-        for n in ast.walk(tree):
-            names = [a.name for a in n.names] if isinstance(n, ast.Import) else \
-                [n.module or ''] if isinstance(n, ast.ImportFrom) else []
-            assert not any('eval' in (x or '').split('.') for x in names), (rel, names)
+    """T12: no estimation module imports stonefish_slam.eval — the bias injection's values are not priors.
+    Every core/ module and node (code review S2), and the replay script outside its --nav-bias branch (the
+    evaluation input that puts a bias realisation into a dump's navigation)."""
+    rels = sorted(str(f.relative_to(ROOT)) for d in ('core', 'nodes') for f in (ROOT / d).glob('*.py'))
+    assert 'core/slam.py' in rels and 'core/loop_closure.py' in rels
+    for rel in rels:
+        bad = _eval_imports(ast.parse((ROOT / rel).read_text(encoding='utf-8')))
+        assert not bad, (rel, [ast.dump(n)[:80] for n in bad])
+    script = ROOT.parent / 'scripts' / 'loop_closure_offline.py'
+    tree = ast.parse(script.read_text(encoding='utf-8'))
+    allowed = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.If) and 'nav_bias' in ast.unparse(n.test):
+            allowed |= {id(x) for x in ast.walk(n)}
+    bad = [n for n in _eval_imports(tree) if id(n) not in allowed]
+    assert not bad, [ast.unparse(n) for n in bad]
 
 
 def test_heading_bias_config_guards(hb):
     """T13: enabled without its sigmas or with odom_heading_sigma == 0, the node stops at start-up —
-    the model refuses, and slam.py builds it from the declared parameters when enabled."""
+    the model refuses, and slam.py builds it from the declared parameters when enabled. A sigma no profile
+    gives is NaN and refused; 0 drift or scale is a value (code review S1)."""
+    nan = float('nan')
     for bad in (dict(heading_sigma=0.0), dict(deviation_sigma=0.0), dict(drift_sigma=-1.0),
-                dict(scale_sigma=-0.1), dict(start_heading_sigma=0.0)):
+                dict(scale_sigma=-0.1), dict(start_heading_sigma=0.0), dict(deviation_sigma=nan),
+                dict(drift_sigma=nan), dict(scale_sigma=nan), dict(heading_sigma=nan)):
         with pytest.raises(ValueError):
             hb.HeadingBiasModel(**{**SPEC, **bad})
+    hb.HeadingBiasModel(**{**SPEC, 'drift_sigma': 0.0, 'scale_sigma': 0.0})   # a magnetic heading, no scale term
     tree = ast.parse((ROOT / 'core' / 'slam.py').read_text(encoding='utf-8'))
     declared = {n.args[0].value: n.args[1] for n in ast.walk(tree) if isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Attribute) and n.func.attr == 'declare_parameter'
@@ -540,7 +631,8 @@ def test_heading_bias_config_guards(hb):
         assert name in declared, name
     assert declared['heading_bias.enable'].value is False
     for name in ('heading_bias.deviation_sigma', 'heading_bias.drift_sigma', 'heading_bias.scale_sigma'):
-        assert declared[name].value == 0.0, name   # undeclared in a profile = missing = refused when enabled
+        d = declared[name]   # float('nan'): not given by a profile = refused when enabled
+        assert isinstance(d, ast.Call) and getattr(d.func, 'id', '') == 'float' and d.args[0].value == 'nan', name
     assert any(isinstance(n, ast.Call) and getattr(n.func, 'id', getattr(n.func, 'attr', '')) == 'HeadingBiasModel'
                for n in ast.walk(tree))
     import yaml

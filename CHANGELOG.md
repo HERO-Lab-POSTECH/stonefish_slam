@@ -201,8 +201,16 @@ All notable changes to this project will be documented in this file.
     이 사전은 χ² 문 · E[ov] · 측정 공분산의 상자 상한에만 쓰고, 정합 탐색 단체와 귀무 탐색은 지금의 독립 합 그대로다
     (검토 F2: 기제는 「탐색이 못 갔다」 가 아니라 「갔는데 문이 막았다」).
   - 켬에서 `kf.cov` 는 Θ 로 조건부한 주변(Σ_xx − Σ_xΘ Σ_ΘΘ⁻¹ Σ_Θx)이라 단체 · 귀무 탐색 · 발행 공분산의 뜻이 오늘과
-    같다(루프 전에는 끔과 상대 1e-9 안, T28). 파이썬 ISAM2 에 결합 주변이 없어 ISAM2 선형화 지점에서
-    `gtsam.Marginals` 를 키프레임마다 한 번 푼다(`ponytail:` 주석 — O(N), PCM 이 이미 시도마다 하는 계산).
+    같다. 파이썬 ISAM2 에 결합 주변이 없어 ISAM2 선형화 지점에서 `gtsam.Marginals` 를 키프레임마다 한 번 푼다
+    (`ponytail:` 주석 — O(N), 실제 409 키프레임 그래프에서 키프레임당 0.8 → 7.7 ms). 그 풀이가 실패하면 ISAM2 의
+    주변(Θ 몫을 담아 보수 쪽)을 쓰고 센다(경고 줄, `[HBIAS] … fallback=`).
+  - **루프 전에도 Θ 를 배운다(코드 검토 R1, lead 결정 「받아들임」).** 노드 그래프에는 ICP 의 Pose2 인자(회전 포함)가
+    있어, 선회에서 ICP 회전과 추측항법 방위의 어긋남이 B · C 를 알린다 — 모형과 맞는 정보다. 그래서 「루프 전 Θ̂ = 0 ·
+    끔과 같음」 은 항법만 사슬에서만 성립한다(1e-9, T28). ICP 가 있으면 Θ̂ ≠ 0 이고 `kf.cov` 는 같은 크기다(합성
+    회전 σ 0.2°: Θ̂ 가 주입 쪽으로, 사후 σ 0.45 · 0.41 × 사전, 평균 오차 0.572 → 0.246 m, 단체 비 0.9996–1.0003 ·
+    Frobenius 9e-4 — T28-ICP; 검토의 실제 r3k4dh 그래프, 루프 모듈 끔: Frobenius ≤ 2e-3, 단체 비 0.9994–1.0008).
+    켬일 때만 키프레임마다 `[HBIAS] key= B= C= d= sB= sC= sd= fallback=` 한 줄(노드 · 재생 `--log`)로 루프 전 몫과
+    루프 몫을 가른다.
   - PCM 이 고른 클리크를 넣기 전 결합 χ² 지킴이: 새 루프 N 개의 예측 오차를 PCM 의 결합 주변(공유 Θ · 경로 교차항) +
     DVL 척도 블록 + 측정 공분산으로 χ²₃ₙ(`loop.confidence`) 검정. 못 지나면 PCM 순서의 다음 클리크, 다 못 지나면 이번엔
     넣지 않는다(lead 결정 4). 결합 주변이 실패하면 모듈의 블록 꼴(겹친 구간 오도메트리 · Θ · 척도 교차, 방위 사슬 교차는
@@ -212,12 +220,17 @@ All notable changes to this project will be documented in this file.
   - `scripts/loop_closure_offline.py`: `--heading-bias state|consider`(consider = 사전 고정 B1 비교), 끔 덤프의 방위
     단항을 두 키 인자로 바꿔 짓기, `--heading-bias-prior-k`(K 배 사전, 보고만), 반사실 `--no-joint-guard` ·
     `--sonar-tolerance` · `--search-prior`, `--calibrate-loops`(데이터를 공유하지 않는 가장 가까운 소나 후보 짝의 순환
-    NIS — 상자 상한에 걸린 방향의 소멸자 부분공간에서 PIT 중앙 0.5, 부트스트랩 구간, 처음 판 후보 NIS 는 점검으로만).
+    NIS — 상자 상한에 걸린 방향의 소멸자 부분공간에서 PIT 중앙 0.5, 부트스트랩 구간, 처음 판 후보 NIS 는 점검으로만;
+    상호 최근접 짝은 한 번만 세고, 맞춘 배율에서 쓴 기록 수를 적고, 모든 기록이 상한에 걸려 0.5 를 가로지르지 못하면
+    배율 NaN · 「식별 안 됨」 으로 적는다). 사전 σ 기본값은 `config/slam.yaml` 에서 읽는다(출처 한 곳).
     `main(argv)` 가 (그래프, 루프 모듈)을 돌려준다. 기본 인자의 동작은 그대로다.
   - 설정: `config/slam.yaml` 에 `heading_bias` 블록(enable false, 사전 σ 셋과 출처 — TRAX2 제품 안내서 0.3° rms(A),
-    FI200P < 0.5°/h(C, 과제 문서), Pathfinder ±0.2 %(A)), 켬 프로파일 `config/heading_bias_spec.yaml`. 그 안의
-    `loop.covariance_scale` 은 아직 0.041 — r1 · r2 덤프의 `--calibrate-loops` 로 맞출 때까지 지금 값.
-  - 시험(설계 §5 번호): `test_heading_bias.py`(T3 · T4 · T5 · T6 · T7 · T12 · T13 · T17 · T18 · T19 · T21 · T26 · T28),
+    FI200P < 0.5°/h(C, 과제 문서), Pathfinder ±0.2 %(A)). 노드의 선언 기본값은 NaN 이라 어느 프로파일도 주지 않은 σ 는
+    켤 때 멈추고, 0 은 값이다(표류 없음 · 척도 항 없음). 켬 프로파일 `config/heading_bias_spec.yaml` 은 기능만 켠다 —
+    `loop.covariance_scale` 을 싣지 않아 다른 프로파일(예: `real_bag_overrides.yaml`)의 값을 덮지 않는다. 이 상태의
+    배율은 r1 · r2 덤프의 `--calibrate-loops` 로 맞춘 뒤 판에 명시적으로 준다.
+  - 시험(설계 §5 번호): `test_heading_bias.py`(T3 · T4 · T5 · T6 · T7 · T12 · T13 · T17 · T18 · T19 · T21 · T26 · T28 ·
+    T28-ICP · Marginals 실패 대체; T12 는 `core/` · `nodes/` 전부와 재생 스크립트의 `--nav-bias` 밖을 본다),
     `test_loop_heading_bias.py`(T1 — 09efee0 에서 뜬 끔 골든 `test/data/heading_bias_off_golden.json`, T15 · T22 · T23 ·
     T24 · T25 · T27). 09efee0 에 시험만 얹으면 T1 · T12 · T19 만 통과하고 나머지는 실패한다.
   - 남은 것: T2(실제 덤프의 끔 재생 비트 같음)는 서버에서 따로, T9 · T14 · T16 · T20 · T29(덤프 재생 하네스)와

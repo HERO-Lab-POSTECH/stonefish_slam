@@ -75,9 +75,10 @@ class HeadingBiasModel:
 
     def __init__(self, deviation_sigma: float, drift_sigma: float, scale_sigma: float,
                  heading_sigma: float, start_heading_sigma: float, state: bool = True):
+        # NaN (a sigma no profile gave) fails every comparison and is refused; 0 is a value for drift and scale
         if not (deviation_sigma > 0.0 and drift_sigma >= 0.0 and scale_sigma >= 0.0):
             raise ValueError(f"heading_bias sigmas: deviation {deviation_sigma} must be > 0, drift "
-                             f"{drift_sigma} and scale {scale_sigma} >= 0")
+                             f"{drift_sigma} and scale {scale_sigma} >= 0 (nan = not given)")
         if not heading_sigma > 0.0:
             raise ValueError(f"heading_bias needs odom_heading_sigma > 0 (the per-keyframe heading factor "
                              f"carries Theta), got {heading_sigma}")
@@ -92,6 +93,8 @@ class HeadingBiasModel:
         self.state = bool(state)
         self.key = Theta()
         self.P_theta = self.prior_cov.copy()   # Theta's marginal after the last update (the prior until then)
+        self.theta_hat = np.zeros(3)           # Theta's estimate after the last update (state True)
+        self.marginal_fallback = 0             # conditional marginals that failed (FactorGraph.update_graph)
         self._psi, self._t, self._p = [], [], []
         # prefix sums over increments l <= n (entry n = keyframe n; entry 0 = zeros)
         self._S1, self._Smid, self._Sstart, self._W, self._Q = [], [], [], [], []
@@ -181,6 +184,14 @@ class HeadingBiasModel:
         k = gtsam.Symbol([q for q in keys if q != self.key][0]).index()
         return ('factor', 'HeadingBiasFactor', [int(k)], (0.0, 0.0, self._psi[k]),
                 np.array([0.0, 0.0, 1.0 / self.sigma_psi ** 2]), False)
+
+    def log_line(self, key: int) -> str:
+        """One line per keyframe with the state on: Theta-hat (B, C rad, d rad/s) and the sigmas of its marginal
+        after that keyframe. The graph learns Theta before any loop too — the ICP (and camera VO) rotations
+        against the navigation heading (code review R1) — so this line tells that part from the loops'."""
+        th, s = self.theta_hat, np.sqrt(np.diag(self.P_theta))
+        return (f"[HBIAS] key={key} B={th[0]:.6e} C={th[1]:.6e} d={th[2]:.6e} "
+                f"sB={s[0]:.6e} sC={s[1]:.6e} sd={s[2]:.6e} fallback={self.marginal_fallback}")
 
     def heading_residual(self, k: int, theta_k: float, Theta_value: np.ndarray) -> float:
         """The factor's residual (unwhitened), for checks."""

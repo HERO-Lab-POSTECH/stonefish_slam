@@ -173,7 +173,7 @@ class FactorGraph:
             if hb.state:
                 self.graph.add(hb.heading_factor(self.current_key))
                 return
-        model =gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
+        model = gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
         self.graph.add(gtsam.PriorFactorPose2(
             X(self.current_key), gtsam.Pose2(0.0, 0.0, keyframe.dr_pose.theta()), model))
 
@@ -395,10 +395,21 @@ class FactorGraph:
         # the update above succeeded; leaving cov as None then breaks the loop
         # module's covariance algebra later, so substitute the odometry noise
         # model's own covariance rather than propagating a None.
+        hb = self.heading_bias
         try:
-            if self.heading_bias is not None and self.heading_bias.state:
-                # the pose's spread given Theta (today's meaning) and Theta's marginal (the gate's P_Theta)
-                cov, self.heading_bias.P_theta = self.heading_bias.conditional_marginal(self.isam, X(n - 1))
+            if hb is not None and hb.state:
+                if values.exists(hb.key):
+                    hb.theta_hat = np.asarray(values.atVector(hb.key), dtype=np.float64)
+                try:
+                    # the pose's spread given Theta (today's meaning) and Theta's marginal (the gate's P_Theta)
+                    cov, hb.P_theta = hb.conditional_marginal(self.isam, X(n - 1))
+                except (RuntimeError, IndexError) as e:
+                    # the batch solve failed where ISAM2's own marginal may not: that one (it holds the
+                    # bias part — the conservative side); P_Theta keeps its last value; counted
+                    hb.marginal_fallback += 1
+                    logging.warning("[FactorGraph] Theta-conditional marginal of X(%d) failed (%d so far), "
+                                    "using ISAM2's marginal: %s", n - 1, hb.marginal_fallback, e)
+                    cov = self.isam.marginalCovariance(X(n - 1))
             else:
                 cov = self.isam.marginalCovariance(X(n - 1))
         except (RuntimeError, IndexError) as e:

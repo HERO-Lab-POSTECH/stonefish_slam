@@ -386,8 +386,11 @@ def fit_cycle_scale(records, box_k: float, lo: float = 1e-6, hi: float = 1e6, pi
     no information on s and its share of the NIS is near 0 — counted in a chi2_3 it pulls s low; so the
     NIS is taken on the annihilator of the capped directions (mapped into the cycle) with its own degrees
     of freedom, through its chi-square CDF (PIT). With nothing capped this is median NIS = median chi2_3.
-    Log-bisection as fit_cov_scale. Returns (s, median u at s, info): info n (records with d > 0) and,
-    with ``grid``, the median-u curve (the capped set changes with s: monotonicity is not guaranteed)."""
+    Log-bisection as fit_cov_scale. Returns (s, median u at s, info): info n (records with d > 0 at the
+    returned s) and, with ``grid``, the median-u curve (the capped set changes with s: monotonicity is not
+    guaranteed). Where every record is capped the median is undefined (NaN); the bisection then looks lower,
+    and if it ends on that boundary rather than on a crossing of 0.5 the scale is not identified: s = NaN and
+    info['failed'] says why (code review S4)."""
     recs = [r if isinstance(r, _CycleRecord) else _CycleRecord(r, box_k) for r in records]
 
     def med(s):
@@ -397,33 +400,44 @@ def fit_cycle_scale(records, box_k: float, lo: float = 1e-6, hi: float = 1e6, pi
     info = {}
     if grid is not None:
         info['curve'] = [(float(g), *med(g)) for g in grid]
-    m_lo, n = med(lo)
-    info['n'] = n
-    if not n:
+    m_lo, n_lo = med(lo)
+    info['n'] = n_lo
+    if not n_lo:
+        info['failed'] = f'every record capped already at s = {lo:g}'
         return float('nan'), float('nan'), info
     if m_lo <= 0.5:
         return lo, m_lo, info
-    m_hi, _ = med(hi)
-    if m_hi > 0.5:
+    m_hi, n_hi = med(hi)
+    if m_hi > 0.5:   # NaN compares false: an all-capped hi goes to the bisection
+        info['n'] = n_hi
         return hi, m_hi, info
     a, b = np.log(lo), np.log(hi)
     for _ in range(50):
         m = 0.5 * (a + b)
-        a, b = (m, b) if med(np.exp(m))[0] > 0.5 else (a, m)
+        a, b = (m, b) if med(np.exp(m))[0] > 0.5 else (a, m)   # NaN (all capped): look lower
+    if np.isnan(med(np.exp(b))[0]):
+        info['n'] = med(np.exp(a))[1]
+        info['failed'] = (f'no crossing of 0.5: the median stays above it up to s = {np.exp(a):.4g}, where every '
+                          f'record becomes capped')
+        return float('nan'), float('nan'), info
     s = float(np.exp(0.5 * (a + b)))
-    return s, med(s)[0], info
+    m_s, info['n'] = med(s)
+    return s, m_s, info
 
 
 def cycle_scale_interval(records, box_k: float, confidence: float, n_boot: int = 200, seed: int = 0,
                          lo: float = 1e-6, hi: float = 1e6, pit: bool = True):
-    """Bootstrap interval (pairs resampled) of fit_cycle_scale at ``confidence``. An end at lo or hi means
-    the scale is not identified by these pairs."""
+    """Bootstrap interval (pairs resampled) of fit_cycle_scale at ``confidence``, and how many resamples
+    found no crossing. Those count as an unbounded scale (+inf), so an end at lo, hi or inf means the scale is
+    not identified by these pairs."""
     recs = [_CycleRecord(r, box_k) for r in records]
     rng = np.random.default_rng(seed)
-    fits = [fit_cycle_scale([recs[k] for k in rng.integers(0, len(recs), len(recs))], box_k, lo, hi, pit)[0]
-            for _ in range(n_boot)]
-    a = (1.0 - confidence) / 2.0
-    return float(np.quantile(fits, a)), float(np.quantile(fits, 1.0 - a))
+    fits = np.array([fit_cycle_scale([recs[k] for k in rng.integers(0, len(recs), len(recs))], box_k, lo, hi, pit)[0]
+                     for _ in range(n_boot)])
+    n_nan = int(np.sum(np.isnan(fits)))
+    fits = np.sort(np.where(np.isnan(fits), np.inf, fits))
+    a = (1.0 - confidence) / 2.0   # order statistics (an interpolated quantile is undefined next to inf)
+    return float(fits[int(np.floor(a * (n_boot - 1)))]), float(fits[int(np.ceil((1.0 - a) * (n_boot - 1)))]), n_nan
 
 
 def _stamp(t) -> float:
@@ -737,7 +751,7 @@ class LoopClosure:
             mus.append([rel.x(), rel.y(), rel.theta()])
             covs.append(self._prior_cov(j, i, rel, cov_i))
         mus, covs = np.asarray(mus), np.asarray(covs)
-        bands =np.asarray([self.band[j] for j in eligible])
+        bands = np.asarray([self.band[j] for j in eligible])
         eov = expected_overlap(self.samples[i], mus, covs, bands, self.half_fov)
         k = int(np.argmax(eov))
         if eov[k] <= 0.0:

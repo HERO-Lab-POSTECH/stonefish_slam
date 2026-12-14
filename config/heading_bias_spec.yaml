@@ -3,19 +3,17 @@
 # slam.yaml (and after sim_eval_fusion.yaml where that is stacked):
 #   ros2 launch stonefish_slam slam.launch.py ... override_config:=<share>/config/heading_bias_spec.yaml
 #
-# The three prior sigmas are slam.yaml's heading_bias block (sources there): B, C 0.3 deg, d 0.5 deg/h,
-# DVL scale 0.2 % (consider term). odom_heading_sigma (the white part, 0.25 deg) stays slam.yaml's — the
-# heading factor needs it > 0.
+# It only switches the state on. The three prior sigmas are slam.yaml's heading_bias block (sources there):
+# B, C 0.3 deg, d 0.5 deg/h, DVL scale 0.2 % (consider term). odom_heading_sigma (the white part, 0.25 deg)
+# stays slam.yaml's — the heading factor needs it > 0.
 #
-# loop.covariance_scale: the sonar loop covariance scale is to be refitted inside this profile with the
-# cycle-NIS estimator (scripts/loop_closure_offline.py --heading-bias --calibrate-loops) on the lawnmower
-# r1 and r2 dumps (lead decision 4). Not fitted yet: the value below is slam.yaml's short-baseline value
-# (eval-a-r1 0.038, eval-a-r2 0.038, eval-b-r1 0.059, pooled 0.041). Replace it, with the run, the key
-# range, the pair count and the bootstrap interval, once fitted; if the interval reaches the fit's range
-# ends (not identified), keep 0.041 and say so (lead decision, design §7.3 2).
+# loop.covariance_scale is not set here, so this file cannot overwrite another profile's value (e.g.
+# real_bag_overrides.yaml's; code review S6). The scale for this state is to be fitted with the cycle-NIS
+# estimator (scripts/loop_closure_offline.py --heading-bias state --calibrate-loops) on the lawnmower r1 and
+# r2 dumps (lead decision 4) and then given explicitly to the run (its own line or profile, with the run, the
+# key range, the pair count and the bootstrap interval). If the interval reaches the fit's range ends (not
+# identified), the short-baseline value stays (design §7.3 2).
 /**:
   ros__parameters:
     heading_bias:
       enable: true
-    loop:
-      covariance_scale: 0.041
