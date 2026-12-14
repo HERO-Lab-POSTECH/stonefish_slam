@@ -21,6 +21,15 @@ from stonefish_slam.core.types import Keyframe
 from stonefish_slam.utils.conversions import L, X
 
 
+def _seconds(t) -> float:
+    """Seconds from a builtin_interfaces Time, an rclpy Time or a number."""
+    if hasattr(t, 'sec'):
+        return t.sec + t.nanosec * 1e-9
+    if hasattr(t, 'nanoseconds'):
+        return t.nanoseconds * 1e-9
+    return float(t)
+
+
 class FactorGraph:
     """Manages GTSAM factor graph and keyframes."""
 
@@ -48,6 +57,10 @@ class FactorGraph:
         # 계측 (I7) — PCM 이 실제로 그래프에 넣은 루프 팩터 수(core/loop_closure.py 가 센다).
         # 판정에 쓰이지 않는다.
         self.pcm_inserted_count = 0
+
+        # Heading-bias state (core/heading_bias.py), set by the node when heading_bias.enable; None = off,
+        # every method below then runs as before.
+        self.heading_bias = None
 
         # Robust cost parameter for loop closure factors only.
         # Cauchy kernel: c=3.0 means "down-weight at ~3σ" (conservative).
@@ -111,6 +124,12 @@ class FactorGraph:
         factor = gtsam.PriorFactorPose2(X(0), pose, self.prior_model)
         self.graph.add(factor)
         self.values.insert(X(0), pose)
+        hb = self.heading_bias
+        if hb is not None:   # the bias variable starts with the first keyframe: its value 0 and its prior
+            hb.observe_keyframe(0, keyframe.dr_pose, _seconds(keyframe.time))
+            if hb.state:
+                self.values.insert(hb.key, hb.initial_value())
+                self.graph.add(hb.prior_factor())
 
     def add_odometry_factor(self, keyframe: Keyframe, noise_model=None,
                             insert_value: bool = True) -> None:
@@ -138,11 +157,23 @@ class FactorGraph:
         if insert_value:
             self.values.insert(X(self.current_key), keyframe.pose)
 
-    def add_heading_factor(self, keyframe: Keyframe, sigma: float) -> None:
+    def add_heading_factor(self, keyframe: Keyframe, sigma: float, odometry_noise=None) -> None:
         """Unary factor on the heading of the newest keyframe at the navigation's absolute
         heading (keyframe.dr_pose), standard deviation `sigma` rad; position left free
-        (zero precision on x and y)."""
-        model = gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
+        (zero precision on x and y).
+
+        With the heading-bias state (self.heading_bias) the keyframe is first handed to it with the
+        increment factor's noise model just added (``odometry_noise``, None = the fixed odom_model), and
+        the factor becomes its two-key heading factor on (X(k), Theta) — the same factor at Theta = 0.
+        """
+        hb = self.heading_bias
+        if hb is not None:
+            hb.observe_keyframe(self.current_key, keyframe.dr_pose, _seconds(keyframe.time),
+                                hb.position_cov(self.odom_model if odometry_noise is None else odometry_noise))
+            if hb.state:
+                self.graph.add(hb.heading_factor(self.current_key))
+                return
+        model =gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
         self.graph.add(gtsam.PriorFactorPose2(
             X(self.current_key), gtsam.Pose2(0.0, 0.0, keyframe.dr_pose.theta()), model))
 
@@ -365,7 +396,11 @@ class FactorGraph:
         # module's covariance algebra later, so substitute the odometry noise
         # model's own covariance rather than propagating a None.
         try:
-            cov = self.isam.marginalCovariance(X(n - 1))
+            if self.heading_bias is not None and self.heading_bias.state:
+                # the pose's spread given Theta (today's meaning) and Theta's marginal (the gate's P_Theta)
+                cov, self.heading_bias.P_theta = self.heading_bias.conditional_marginal(self.isam, X(n - 1))
+            else:
+                cov = self.isam.marginalCovariance(X(n - 1))
         except (RuntimeError, IndexError) as e:
             # IndexError is not redundant: after a failed update the variable is
             # in theta_ but may never have been eliminated, and GTSAM then

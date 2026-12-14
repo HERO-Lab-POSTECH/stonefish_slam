@@ -30,6 +30,7 @@ from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, NavInbox, SonarNavPairer, StreamClock, lignav_local_pose3
 from stonefish_slam.core.localization import Localization, is_keyframe
 from stonefish_slam.core.loop_closure import LoopClosure
+from stonefish_slam.core.heading_bias import HeadingBiasModel
 from scipy.stats import chi2
 from stonefish_slam.core.nav_covariance import agreement_d2, increment_position_covariance
 from stonefish_slam.core.nav_rate_output import NavRateOutput
@@ -176,7 +177,13 @@ class SLAMNode(Node):
         self.declare_parameter('odom_noise_density', [1.12e-3, 1.0e-3, 6.17e-3])
         # Absolute heading of the navigation input, rad 1 sigma; 0 = off (config/slam.yaml).
         self.declare_parameter('odom_heading_sigma', 0.0)
-        default_icp_config = os.path.join(
+        # Heading-bias state = core/heading_bias.py (config/slam.yaml: heading_bias). Off by default; a
+        # sigma left at 0 here means not given — enabling then stops the node (deviation_sigma > 0 needed).
+        self.declare_parameter('heading_bias.enable', False)
+        self.declare_parameter('heading_bias.deviation_sigma', 0.0)
+        self.declare_parameter('heading_bias.drift_sigma', 0.0)
+        self.declare_parameter('heading_bias.scale_sigma', 0.0)
+        default_icp_config =os.path.join(
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
 
@@ -510,6 +517,17 @@ class SLAMNode(Node):
             f"x{self.ssm_icp_covariance_scale} robust_c={self.ssm_icp_robust_c} "
             f"odom_noise_density={self.odom_noise_density} "
             f"odom_heading_sigma={self.odom_heading_sigma}")
+        # Off: nothing is built and the graph, the loop gate and the published covariance run as before.
+        if self.get_parameter('heading_bias.enable').value:
+            self.fg.heading_bias = HeadingBiasModel(
+                deviation_sigma=float(self.get_parameter('heading_bias.deviation_sigma').value),
+                drift_sigma=float(self.get_parameter('heading_bias.drift_sigma').value),
+                scale_sigma=float(self.get_parameter('heading_bias.scale_sigma').value),
+                heading_sigma=self.odom_heading_sigma,
+                start_heading_sigma=float(self.prior_sigmas[2]))
+            self.get_logger().info(
+                f"Heading bias state: prior sigma B, C, d = {np.sqrt(np.diag(self.fg.heading_bias.prior_cov))}, "
+                f"DVL scale consider sigma = {self.fg.heading_bias.sigma_s}")
 
         self.fg.pose_refresh_window = self.get_parameter('pose_refresh_window').value
 
@@ -530,7 +548,8 @@ class SLAMNode(Node):
                 null_per_attempt=self.get_parameter('loop.null_per_attempt').value,
                 cov_scale=self.get_parameter('loop.covariance_scale').value,
                 dump_path=self.get_parameter('loop.dump_path').value,
-                log=self.get_logger().info)
+                log=self.get_logger().info,
+                heading_bias=self.fg.heading_bias)
         self.get_logger().info(f"Loop closure: {self.loop_closure is not None}")
 
     def _init_mappers(self) -> None:
@@ -2219,8 +2238,9 @@ class SLAMNode(Node):
             # 내지 않으면 I1(ssm_disabled_count)이 정확히 그 상황에서 침묵한다 —
             # 계측의 출발점이 자기가 답해야 할 질문에서만 안 보이는 셈이 된다.
             self.instr['ssm_init_failed'] += 1
-            self.fg.add_odometry_factor(keyframe, self._odometry_noise_model(keyframe))
-            self._add_heading_factor(keyframe)
+            odom_model = self._odometry_noise_model(keyframe)
+            self.fg.add_odometry_factor(keyframe, odom_model)
+            self._add_heading_factor(keyframe, odom_model)
             self._log_instrumentation()
             return
 
@@ -2415,7 +2435,7 @@ class SLAMNode(Node):
             )
             self.fg.add_odometry_factor(keyframe, odom_model)
 
-        self._add_heading_factor(keyframe)
+        self._add_heading_factor(keyframe, odom_model)
         self._log_instrumentation()
 
     def _altitude_callback(self, msg: Range) -> None:
@@ -2492,8 +2512,11 @@ class SLAMNode(Node):
             return gtsam.noiseModel.Diagonal.Precisions(position_only_precisions(cov))
         return gtsam.noiseModel.Gaussian.Covariance(cov)
 
-    def _add_heading_factor(self, keyframe: Keyframe) -> None:
+    def _add_heading_factor(self, keyframe: Keyframe, odom_model=None) -> None:
         """Unary factor at the navigation's absolute heading, when odom_heading_sigma > 0.
+
+        ``odom_model``: the increment factor's noise model just added (None = the fixed slam_odom_noise
+        model) — the heading-bias state reads its position covariance (core/heading_bias.py, Sigma_odo).
 
         An AHRS or INS reports heading against a fixed reference with a bounded, white
         error, unlike the integrated position: the heading difference of two keyframes has
@@ -2503,7 +2526,7 @@ class SLAMNode(Node):
         error as bounded as the sensor's.
         """
         if self.odom_heading_sigma > 0.0:
-            self.fg.add_heading_factor(keyframe, self.odom_heading_sigma)
+            self.fg.add_heading_factor(keyframe, self.odom_heading_sigma, odom_model)
 
     def _log_keyframe_record(self, keyframe: Keyframe, ret2: ICPResult, icp_converged: bool,
                              fft_seeded: bool, seed_is_dr: bool, hess) -> None:

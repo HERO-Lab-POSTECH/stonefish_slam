@@ -188,6 +188,42 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **방위 편향 상태와 루프 문의 정직한 사전 (`feat/heading-bias-cov`, 12-14, krit `tracks/cov-consistency-design.md`
+  §4 · §5)**. 추측항법이 규격의 4 배로 나쁜 판(`st3-r3k4`)에서 틀린 소나 루프 둘(1.83 · 2.23 m)이 χ² 문을 지났다. 문의
+  사전이 계통 방위 편향을 모르고, 그 폭 0.16 m 의 대부분이 첫 자세 사전을 두 번 센 값이었다(결합 상대 0.055–0.066 m).
+  `heading_bias.enable`(기본 false — 끄면 모듈을 만들지 않고 모든 길이 전과 같다) 하나로 켠다.
+  - 새 모듈 `core/heading_bias.py`(편향을 다루는 유일한 곳): Θ = [B, C, d](나침반 편차 1 차 조화 + 방위 표류)를
+    그래프 변수 하나(`b0`)로 두고 데이터시트 사전을 단다. 키프레임마다의 절대 방위 단항은 (X(k), Θ) 두 키 인자
+    r = wrap(θ_k − ψ^m_k) + g_kᵀΘ 로 바뀐다(`LinearContainerFactor`, 파이썬 되부름 없음; Θ = 0 이면 지금 인자와 같다).
+    DVL 척도는 상태가 아니라 문의 consider 항이다.
+  - 루프 문의 사전 Σ_rel = T(Σ_odo + Σ_chain + Σ_s + G P_Θ Gᵀ)Tᵀ(i 틀): 노드가 넣은 증분 공분산 · 방위 사슬 · DVL 척도 ·
+    편향을 키프레임 접두 합으로 쌍마다 O(1). 항법만 그래프의 `gtsam.Marginals` 결합 상대와 Frobenius 1e-4 안(T18).
+    이 사전은 χ² 문 · E[ov] · 측정 공분산의 상자 상한에만 쓰고, 정합 탐색 단체와 귀무 탐색은 지금의 독립 합 그대로다
+    (검토 F2: 기제는 「탐색이 못 갔다」 가 아니라 「갔는데 문이 막았다」).
+  - 켬에서 `kf.cov` 는 Θ 로 조건부한 주변(Σ_xx − Σ_xΘ Σ_ΘΘ⁻¹ Σ_Θx)이라 단체 · 귀무 탐색 · 발행 공분산의 뜻이 오늘과
+    같다(루프 전에는 끔과 상대 1e-9 안, T28). 파이썬 ISAM2 에 결합 주변이 없어 ISAM2 선형화 지점에서
+    `gtsam.Marginals` 를 키프레임마다 한 번 푼다(`ponytail:` 주석 — O(N), PCM 이 이미 시도마다 하는 계산).
+  - PCM 이 고른 클리크를 넣기 전 결합 χ² 지킴이: 새 루프 N 개의 예측 오차를 PCM 의 결합 주변(공유 Θ · 경로 교차항) +
+    DVL 척도 블록 + 측정 공분산으로 χ²₃ₙ(`loop.confidence`) 검정. 못 지나면 PCM 순서의 다음 클리크, 다 못 지나면 이번엔
+    넣지 않는다(lead 결정 4). 결합 주변이 실패하면 모듈의 블록 꼴(겹친 구간 오도메트리 · Θ · 척도 교차, 방위 사슬 교차는
+    뺌 — 맞는 묶음을 떨어뜨리는 쪽)으로. 계수 `guard_reject` · `guard_blocked`, 줄 `[LOOP] guard`.
+  - 켬일 때만 `[LOOP]` 줄에 `ss=`(탐색 단체의 σ) · `null_src=`(귀무 원천 수)를 더한다. 덤프는 `HeadingBiasPrior` ·
+    `HeadingBiasFactor` 기록을 남긴다.
+  - `scripts/loop_closure_offline.py`: `--heading-bias state|consider`(consider = 사전 고정 B1 비교), 끔 덤프의 방위
+    단항을 두 키 인자로 바꿔 짓기, `--heading-bias-prior-k`(K 배 사전, 보고만), 반사실 `--no-joint-guard` ·
+    `--sonar-tolerance` · `--search-prior`, `--calibrate-loops`(데이터를 공유하지 않는 가장 가까운 소나 후보 짝의 순환
+    NIS — 상자 상한에 걸린 방향의 소멸자 부분공간에서 PIT 중앙 0.5, 부트스트랩 구간, 처음 판 후보 NIS 는 점검으로만).
+    `main(argv)` 가 (그래프, 루프 모듈)을 돌려준다. 기본 인자의 동작은 그대로다.
+  - 설정: `config/slam.yaml` 에 `heading_bias` 블록(enable false, 사전 σ 셋과 출처 — TRAX2 제품 안내서 0.3° rms(A),
+    FI200P < 0.5°/h(C, 과제 문서), Pathfinder ±0.2 %(A)), 켬 프로파일 `config/heading_bias_spec.yaml`. 그 안의
+    `loop.covariance_scale` 은 아직 0.041 — r1 · r2 덤프의 `--calibrate-loops` 로 맞출 때까지 지금 값.
+  - 시험(설계 §5 번호): `test_heading_bias.py`(T3 · T4 · T5 · T6 · T7 · T12 · T13 · T17 · T18 · T19 · T21 · T26 · T28),
+    `test_loop_heading_bias.py`(T1 — 09efee0 에서 뜬 끔 골든 `test/data/heading_bias_off_golden.json`, T15 · T22 · T23 ·
+    T24 · T25 · T27). 09efee0 에 시험만 얹으면 T1 · T12 · T19 만 통과하고 나머지는 실패한다.
+  - 남은 것: T2(실제 덤프의 끔 재생 비트 같음)는 서버에서 따로, T9 · T14 · T16 · T20 · T29(덤프 재생 하네스)와
+    `loop.covariance_scale` 맞춤은 코드 검토 뒤 lead 가 띄운다. 사전 불일치(규격보다 나쁜 센서)는 이 설계가 풀지 못한다
+    — 적응 잡음 눈금은 다음 설계 거리.
+
 - **카메라를 루프 모듈의 둘째 원천으로 (12-08, 운영자 「카메라도 중요함」)**. 평평한 바닥에서 소나가 점을 다시 보지
   못해 닫지 못하는 재방문을 카메라가 바닥 무늬로 닫는다(`core/camera_place_recognition.py`, ROS 연결
   `core/camera_loop_input.py`). 따로 켜는 스위치는 없다 — 루프 모듈이 만들어지고(`loop.enable`, slam 모드) 항법이
