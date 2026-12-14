@@ -47,6 +47,12 @@ from stonefish_slam.core.evidence_grid import (EvidenceGrid, SignedDistanceGrid,
                                                prior_from_ranges)
 from stonefish_slam.core.stereo_depth import StereoDepth, body_motion, transform
 
+# Map representation of `build` when --channels is not given (tracks/map-m1.md 14.5): signed-distance (TSDF) is the
+# default; log-odds (the earlier default) stays selectable with --representation logodds.
+DEFAULT_REPRESENTATION = 'tsdf'
+CHANNEL_PRESETS = {'tsdf': 'camera_sdf,sonar_sdf,deployed',
+                   'logodds': 'camera,sonar,deployed,sonar_seq,fused_seq'}
+
 # ----------------------------------------------------------------------------- inputs
 
 
@@ -674,8 +680,11 @@ def main(argv=None):
     b.add_argument('--slam-yaml', required=True)
     b.add_argument('--method-yaml', required=True, help='config/mapping/method_<update_method>.yaml')
     b.add_argument('--poses', choices=('slam', 'dr', 'gt'), required=True)
-    b.add_argument('--channels', default='camera,sonar,deployed,sonar_seq,fused_seq',
-                   help='camera, sonar (p0 arcs), deployed (SonarMapping3D), sonar_seq / fused_seq '
+    b.add_argument('--representation', choices=sorted(CHANNEL_PRESETS), default=DEFAULT_REPRESENTATION,
+                   help='channel set used when --channels is not given: tsdf = ' + CHANNEL_PRESETS['tsdf']
+                        + '; logodds = ' + CHANNEL_PRESETS['logodds'])
+    b.add_argument('--channels', default=None,
+                   help='overrides --representation. camera, sonar (p0 arcs), deployed (SonarMapping3D), sonar_seq / fused_seq '
                         '(arcs shared by the sonar-only / integrated posterior), camera_sdf / sonar_sdf '
                         '(signed-distance votes; evaluate scores camera_sdf and fused_sdf = both pooled)')
     b.add_argument('--frames', default='keyframes',
@@ -719,7 +728,7 @@ def main(argv=None):
     s.add_argument('--out', required=True)
     args = p.parse_args(argv)
     if args.cmd == 'build':
-        args.channels = set(args.channels.split(','))
+        args.channels = set((args.channels or CHANNEL_PRESETS[args.representation]).split(','))
         build(args)
     elif args.cmd == 'scene':
         scene(args)

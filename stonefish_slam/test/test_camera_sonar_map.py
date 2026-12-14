@@ -599,3 +599,24 @@ def test_mask_scores(mods):
     s = ref.mask_scores(a, b)
     assert s["precision"] == pytest.approx(0.5) and s["recall"] == pytest.approx(0.5)
     assert s["iou"] == pytest.approx(1 / 3) and s["area_accuracy"] == pytest.approx(1.0)
+
+
+# ----------------------------------------------------------------------------- default representation
+
+
+def test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable():
+    """`build` without --channels maps the signed-distance channels; log-odds stays one flag away.
+
+    The script imports the ROS-bound package, so its two module-level constants are read from the source.
+    """
+    import ast
+    from pathlib import Path
+    tree = ast.parse((Path(__file__).parents[2] / "scripts" / "camera_sonar_map.py").read_text())
+    consts = {t.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+              for t in n.targets if isinstance(t, ast.Name) and t.id in ("DEFAULT_REPRESENTATION", "CHANNEL_PRESETS")}
+    assert consts["DEFAULT_REPRESENTATION"] == "tsdf"
+    default = set(consts["CHANNEL_PRESETS"][consts["DEFAULT_REPRESENTATION"]].split(","))
+    assert {"camera_sdf", "sonar_sdf"} <= default
+    assert not default & {"camera", "sonar", "sonar_seq", "fused_seq"}
+    old = set(consts["CHANNEL_PRESETS"]["logodds"].split(","))
+    assert old == {"camera", "sonar", "deployed", "sonar_seq", "fused_seq"}

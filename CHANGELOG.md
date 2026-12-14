@@ -416,6 +416,23 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **지도 오프라인 도구의 기본 표현을 부호 거리(TSDF)로 바꿈 — 로그 오즈는 `--representation logodds` 로 고른다
+  (12-14, `tracks/map-m1.md` §14.5)**. `scripts/camera_sonar_map.py build` 는 `--channels` 를 주지 않으면 이제
+  `camera_sdf,sonar_sdf,deployed` 를 짓는다(옛 기본 `camera,sonar,deployed,sonar_seq,fused_seq` 는
+  `--representation logodds`). `--channels` 를 직접 주면 그대로 따른다. 표 · 정의 · 채점 코드는 바뀌지 않았고
+  기본 선택만 바뀐다. 배포 SLAM 노드의 3D 지도(`mapping_3d`)는 이 도구와 별개라 건드리지 않았다.
+  - **근거(융합 SLAM 자세 다섯 칸, 굴림공 해저면 같은 채점, fused M1b 로그 오즈 → TSDF / T1 F@0.6 로그 오즈 → TSDF)**:
+    A-r1 fuse1 0.646 → 0.616 / 0.633 → 0.984, B-r1 fuse1 0.707 → 0.723 / 0.798 → 0.988, A-r2 fuseoff 0.616 → 0.662 /
+    0.624 → 0.990, A-r2 arm1 0.622 → 0.646 / 0.625 → 0.990, B-r1 arm2 0.731 → 0.778 / 0.796 → 0.991. 덮음은 모두 1.00.
+    TSDF 가 M1b 에서 높은 칸 4/5, 가장 큰 하락 −0.029, T1 은 5/5 칸에서 높다.
+  - **단서**: (1) 다섯 칸 모두 이미 본 칸이다(새 hold-out 아님). 앞 세 칸의 TSDF 는 v1 표 + v3 정의로 채점한 지도이고,
+    이것이 이 코드와 같다는 것은 표 코드가 바이트까지 같다는 확인(§13.1)에 의존한다. (2) M1b 이득은 작고(0.62–0.78, 목표
+    0.8 미달) 오차 상쇄에 기댄다: 로그 오즈는 손실이 A 녹화에서 해저면 몫(≈ −0.5), B 녹화에서 꼭대기 몫(≈ −0.4)이었고
+    TSDF 는 해저면 몫을 +0.23 ~ +0.28 로 뒤집는 대신 꼭대기가 모든 칸에서 낮다(Σ −0.59 ~ −0.70). 합이 거의 같다.
+    (3) A-r2 arm1 의 +0.024 는 box_flat 에서 온 것이고, box_flat 을 빼면 −0.002 다(모든 칸에서 빼면 TSDF 가 높은 칸은 3/5).
+    (4) 바꿈의 주된 근거는 T1(표면 위치)이다.
+  - **시험**: `test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable`.
+
 - **루프 PCM 의 최소 개수 `loop.min_pcm` 4 를 확률 상한에서 유도 (기본 동작 변경, 통합 판 12-08)** — 파라미터 `loop.min_pcm` 삭제.
   자료를 공유하지 않는 루프의 최소 개수 k 는 C(W, k)·α^k ≤ α 를 만족하는 가장 작은 수다(W = PCM 창, α = 1 − `loop.confidence`;
   틀린 루프 k 개가 창 안에서 각각 유의성을 우연히 통과해 서로 일관일 확률의 보수적 상한 — 신뢰수준 · 창에서 값이 나오고 손으로 고른 수가
