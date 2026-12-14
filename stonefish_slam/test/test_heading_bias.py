@@ -635,6 +635,10 @@ def test_heading_bias_config_guards(hb):
         assert isinstance(d, ast.Call) and getattr(d.func, 'id', '') == 'float' and d.args[0].value == 'nan', name
     assert any(isinstance(n, ast.Call) and getattr(n.func, 'id', getattr(n.func, 'attr', '')) == 'HeadingBiasModel'
                for n in ast.walk(tree))
+    # the start-up line naming the on run's loop scale (code review C1) exists only inside the enabled branch
+    on = [n for n in ast.walk(tree) if isinstance(n, ast.If) and 'heading_bias.enable' in ast.unparse(n.test)]
+    assert len(on) == 1 and 'loop.covariance_scale=' in ast.unparse(on[0]) and '[HBIAS] config' in ast.unparse(on[0])
+    assert ast.unparse(tree).count('loop.covariance_scale=') == 1
     import yaml
     cfg = yaml.safe_load((ROOT.parent / 'config' / 'slam.yaml').read_text())['/**']['ros__parameters']
     assert cfg['heading_bias']['enable'] is False

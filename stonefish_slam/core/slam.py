@@ -525,9 +525,15 @@ class SLAMNode(Node):
                 scale_sigma=float(self.get_parameter('heading_bias.scale_sigma').value),
                 heading_sigma=self.odom_heading_sigma,
                 start_heading_sigma=float(self.prior_sigmas[2]))
+            # one line with everything the on run's loop gate depends on, the loop scale included: it is not in
+            # config/heading_bias_spec.yaml (code review C1), so the run's log must say which value it ran with
             self.get_logger().info(
-                f"Heading bias state: prior sigma B, C, d = {np.sqrt(np.diag(self.fg.heading_bias.prior_cov))}, "
-                f"DVL scale consider sigma = {self.fg.heading_bias.sigma_s}")
+                f"[HBIAS] config heading_bias.enable=True "
+                f"deviation_sigma={self.get_parameter('heading_bias.deviation_sigma').value} "
+                f"drift_sigma={self.get_parameter('heading_bias.drift_sigma').value} "
+                f"scale_sigma={self.get_parameter('heading_bias.scale_sigma').value} "
+                f"odom_heading_sigma={self.odom_heading_sigma} "
+                f"loop.covariance_scale={self.get_parameter('loop.covariance_scale').value}")
 
         self.fg.pose_refresh_window = self.get_parameter('pose_refresh_window').value
 

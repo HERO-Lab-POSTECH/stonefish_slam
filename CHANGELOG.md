@@ -228,7 +228,9 @@ All notable changes to this project will be documented in this file.
     FI200P < 0.5°/h(C, 과제 문서), Pathfinder ±0.2 %(A)). 노드의 선언 기본값은 NaN 이라 어느 프로파일도 주지 않은 σ 는
     켤 때 멈추고, 0 은 값이다(표류 없음 · 척도 항 없음). 켬 프로파일 `config/heading_bias_spec.yaml` 은 기능만 켠다 —
     `loop.covariance_scale` 을 싣지 않아 다른 프로파일(예: `real_bag_overrides.yaml`)의 값을 덮지 않는다. 이 상태의
-    배율은 r1 · r2 덤프의 `--calibrate-loops` 로 맞춘 뒤 판에 명시적으로 준다.
+    배율은 r1 · r2 덤프의 `--calibrate-loops`(부트스트랩 기본 2000 — 0.99 에서 꼬리마다 약 10 표본)로 맞춘 뒤 판에
+    명시적으로 주고, 노드는 켬일 때 시작 로그 한 줄 `[HBIAS] config … loop.covariance_scale=` 로 쓴 값을 남긴다(끔은
+    새 줄 없음).
   - 시험(설계 §5 번호): `test_heading_bias.py`(T3 · T4 · T5 · T6 · T7 · T12 · T13 · T17 · T18 · T19 · T21 · T26 · T28 ·
     T28-ICP · Marginals 실패 대체; T12 는 `core/` · `nodes/` 전부와 재생 스크립트의 `--nav-bias` 밖을 본다),
     `test_loop_heading_bias.py`(T1 — 09efee0 에서 뜬 끔 골든 `test/data/heading_bias_off_golden.json`, T15 · T22 · T23 ·

@@ -174,7 +174,8 @@ def main(argv=None):
     ap.add_argument('--sonar-tolerance', type=float, default=None)
     ap.add_argument('--search-prior', action='store_true')
     ap.add_argument('--calibrate-loops', default='', help='CAL.json: cycle-NIS fit of the loop covariance scale')
-    ap.add_argument('--calibrate-boot', type=int, default=200)
+    # 2000: about ten resamples beyond each end at loop.confidence 0.99 (an order-statistic end; code review C2)
+    ap.add_argument('--calibrate-boot', type=int, default=2000)
     a = ap.parse_args(argv)
     assert not (a.calibrate or a.camera_calibrate or a.calibrate_loops) or (
         a.method == 'probabilistic' and not a.nav_bias and a.base == 'dump'), \
