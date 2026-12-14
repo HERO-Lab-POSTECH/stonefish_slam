@@ -313,14 +313,14 @@ def test_signed_distance_puts_the_top_on_a_plane_seen_with_noise_wider_than_a_vo
     assert np.nanmedian(old.top_surface()[centre]) <= 10.05 - 0.3   # the log-odds slab: a voxel or more high
 
 
+@pytest.mark.parametrize("plane", [9.92, 10.08])    # 10.08: the next voxel centre (10.05) is past a 3 sigma ray end
 @pytest.mark.parametrize("sigma", [0.02, 0.05])
-def test_signed_distance_covers_the_plane_when_three_sigma_is_narrower_than_a_voxel(mods, sigma):
+def test_signed_distance_covers_the_plane_when_three_sigma_is_narrower_than_a_voxel(mods, sigma, plane):
     """Range noise so small that 3 sigma < the 0.3 m voxel: the voxel just behind the surface has its centre
     farther than 3 sigma behind the measured range, so a null region of 3 sigma alone gives it no vote and the
     column has no zero crossing. The vote region reaches at least one voxel behind the surface (the grid's own
     spacing, not a tuned value), so every observed column keeps its surface."""
     G, cam = mods["grid"], mods["cam"]
-    plane = 9.92
     g = G.SignedDistanceGrid((-6, -6, -1), (6, 6, 13), 0.3)
     rng = np.random.RandomState(7)
     for k in range(30):
