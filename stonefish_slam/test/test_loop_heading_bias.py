@@ -173,7 +173,8 @@ def _close(a, b, path='', rel=1e-9):
 
 
 def y_close(a, b, rel):
-    return a == b or abs(a - b) <= rel * max(abs(a), abs(b), 1e-12)
+    # 1e-15 absolute: an exact 0 on one machine is a round-off of 1e-18 on another (CI, 12-14)
+    return a == b or abs(a - b) <= rel * max(abs(a), abs(b)) + 1e-15
 
 
 # ----------------------------------------------------------------------------- T1
