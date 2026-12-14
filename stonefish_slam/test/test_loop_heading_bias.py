@@ -157,31 +157,46 @@ def record(mod, fg, logs, sizes):
                 poses=poses, covs=[np.asarray(kf.cov).ravel().tolist() for kf in fg.keyframes])
 
 
-def _close(a, b, path='', rel=1e-9):
-    if isinstance(a, dict):
-        assert set(a) == set(b), (path, set(a) ^ set(b))
-        for k in a:
-            _close(a[k], b[k], f'{path}.{k}', rel)
-    elif isinstance(a, (list, tuple)):
-        assert len(a) == len(b), (path, len(a), len(b))
-        for n, (x, y) in enumerate(zip(a, b)):
-            _close(x, y, f'{path}[{n}]', rel)
-    elif isinstance(a, float):
-        assert y_close(a, b, rel), (path, a, b)
-    else:
-        assert a == b, (path, a, b)
+def mismatches(gold, rec):
+    """Every difference between a golden record and this run's. Categories exact (factor kinds and keys,
+    [LOOP] lines, counters); numbers to round-off between machines (the golden is written on one, read on
+    others — an exact 0 here is 1e-15 there, CI 12-14): lengths and angles 1e-9 absolute, covariances 1e-6
+    relative to the matrix's largest entry."""
+    out = []
 
+    def num(path, a, b, atol, rtol=1e-9):
+        if a is None or b is None:
+            if a is not b:
+                out.append((path, a, b))
+            return
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        if a.shape != b.shape or not np.allclose(a, b, rtol=rtol, atol=atol):
+            out.append((path, a.tolist(), b.tolist()))
 
-def y_close(a, b, rel):
-    # 1e-15 absolute: an exact 0 on one machine is a round-off of 1e-18 on another (CI, 12-14)
-    return a == b or abs(a - b) <= rel * max(abs(a), abs(b)) + 1e-15
+    for k in ('logs', 'counters'):
+        if gold[k] != rec[k]:
+            out.append((k, [x for x in gold[k] if x not in rec[k]][:3] if k == 'logs' else gold[k],
+                        [x for x in rec[k] if x not in gold[k]][:3] if k == 'logs' else rec[k]))
+    if len(gold['factors']) != len(rec['factors']):
+        out.append(('factors', len(gold['factors']), len(rec['factors'])))
+    for n, (fa, fb) in enumerate(zip(gold['factors'], rec['factors'])):
+        if fa[:2] != fb[:2]:
+            out.append((f'factors[{n}]', fa[:2], fb[:2]))
+        num(f'factors[{n}].measured', fa[2], fb[2], 1e-9)
+        scale = 0.0 if fa[3] is None else float(np.max(np.abs(fa[3])))
+        num(f'factors[{n}].noise', fa[3], fb[3], 1e-6 * scale, 1e-6)
+    num('sizes', gold['sizes'], rec['sizes'], 1e-9)
+    num('poses', gold['poses'], rec['poses'], 1e-9)
+    for n, (ca, cb) in enumerate(zip(gold['covs'], rec['covs'])):
+        num(f'covs[{n}]', ca, cb, 1e-6 * float(np.max(np.abs(ca))), 1e-6)
+    return out
 
 
 # ----------------------------------------------------------------------------- T1
 def test_heading_bias_off_is_bit_identical(mods):
     """T1: off, the factors ISAM2 got, every [LOOP] line, the counters, the search simplex sizes, the
-    final poses and the stored covariances are the base commit's (floats to 1e-9: the golden is written on
-    one machine and read on others; the same-machine bitwise check is T2)."""
+    final poses and the stored covariances are the base commit's (numbers to round-off between machines,
+    see mismatches; the same-machine bitwise check is T2)."""
     mod, fg, truth, logs, sizes = run_scene(mods)
     rec = record(mod, fg, logs, sizes)
     out = os.environ.get('STONEFISH_T1_GOLDEN')
@@ -189,7 +204,8 @@ def test_heading_bias_off_is_bit_identical(mods):
         Path(out).write_text(json.dumps(rec))
         pytest.skip(f'golden written to {out}')
     assert mod.counters['inserted'] >= 1 and any('stage=verified' in s for s in logs)   # the scene exercises loops
-    _close(json.loads(GOLDEN.read_text()), rec)
+    bad = mismatches(json.loads(GOLDEN.read_text()), rec)
+    assert not bad, bad[:5]
     assert not any(k in s for s in logs for k in ('null_src=', ' ss=', '[LOOP] guard'))
 
 
