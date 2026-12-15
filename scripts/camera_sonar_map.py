@@ -572,10 +572,13 @@ def evaluate(args):
     xs, ys = base.column_centers()
     region = ((xs[:, None] >= region_lo[0]) & (xs[:, None] <= region_hi[0])
               & (ys[None, :] >= region_lo[1]) & (ys[None, :] <= region_hi[1]))
+    object_top = None
     if object_tris:     # M1 truth = the listed volumes over the listed footprints
         labels = ref.footprint_labels(object_tris, key_min[:2], shape[:2], res, args.sample_density)
         count = len(object_tris)
         truths = np.array([float(o['volume']) for o in spec['objects']])
+        # 2D obstacle truth of a navigation map: every cell an object touches (tracks/map-m1.md 15.27)
+        object_top = ref.object_column_top(object_tris, key_min[:2], shape[:2], res, args.sample_density)
     else:               # M1 truth = structures split from the height field (4.1)
         labels, count, _ = ref.structures(gt_top, gt_seabed, args.min_height, region)
         truths = ref.true_volumes(gt_top, gt_seabed, labels, count, res)
@@ -610,6 +613,8 @@ def evaluate(args):
                 '2D_height_rmse': float(np.sqrt(np.mean((top[both] - gt_top[both]) ** 2))) if both.any() else None,
                 '2D_coverage': float(both.sum() / region.sum()),
             }
+            if object_top is not None:      # map top above the TRUE seabed vs touched cells (15.27; scoring only)
+                entry['2D_structure_seabed'] = ref.seabed_structure_scores(top, gt_seabed, object_top, res, region)
             if kind != 'gt' and 'gt' in maps and name in maps['gt']:
                 ref_map = (np.argwhere(maps['gt'][name]) + key_min + 0.5) * res
                 entry['T2'] = compare_maps(in_region(pts), in_region(ref_map), res, taus)

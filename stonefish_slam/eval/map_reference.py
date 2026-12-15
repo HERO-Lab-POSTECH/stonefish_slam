@@ -46,6 +46,8 @@ Caveats of the volume estimate M1b (`height_volumes`)
                its known position and shape choose the columns, the map is not
                segmented. Ground-truth heights are never read by the estimate.
 """
+import warnings
+
 import numpy as np
 from scipy import ndimage
 
@@ -325,3 +327,63 @@ def mask_scores(est, ref):
     iou = tp / (tp + fp + fn) if tp + fp + fn else float('nan')
     area_acc = 1.0 - abs(est.sum() - ref.sum()) / ref.sum() if ref.sum() else float('nan')
     return {'precision': p, 'recall': r, 'f1': f1, 'iou': iou, 'area_accuracy': float(area_acc)}
+
+
+# --- 2D obstacle mask against the true seabed (tracks/map-m1.md 15.27) -------------------------------------------
+# The mask `2D_structure` above folds a map against its own rolling-ball seabed and scores it on centre-rule
+# footprints. On the evaluation world a perfect map overflows that mask 2.67x (15.24): the ball cannot follow the
+# seabed relief, and the centre rule leaves out the cells an object only partly covers. The navigation map (15.12)
+# asks instead: does the map show something above the real seabed, on every cell an object touches?
+
+def object_column_top(objects, key_min_xy, shape_xy, resolution, density):
+    """Smallest z (NED, the top) per column of the known objects' surface samples; NaN where no object reaches.
+
+    A finite entry is a cell the object touches, partial overlap included: an obstacle cell of a navigation map."""
+    if not objects:
+        return np.full(tuple(shape_xy), np.nan)
+    return column_top(sample_surface(np.concatenate(objects), density), key_min_xy, shape_xy, resolution)
+
+
+def height_noise(top, region):
+    """Robust height noise of a map top: 1.4826 x MAD of h - median3x3(h) over observed columns in `region`.
+
+    h = -top (up-positive); the 3 x 3 median is taken over the observed neighbours only."""
+    h = -np.asarray(top, dtype=float)
+    pad = np.pad(h, 1, constant_values=np.nan)
+    windows = np.stack([pad[i:i + h.shape[0], j:j + h.shape[1]] for i in range(3) for j in range(3)])
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)          # all-NaN windows of unobserved areas
+        med = np.nanmedian(windows, axis=0)
+    r = (h - med)[np.isfinite(h) & np.isfinite(med) & np.asarray(region, dtype=bool)]
+    if r.size == 0:
+        return 0.0
+    return float(1.4826 * np.median(np.abs(r - np.median(r))))
+
+
+def structure_mask_seabed(map_top, gt_seabed, resolution, region):
+    """2D obstacle mask scored against the true seabed (evaluation only, ground truth never on the map's path).
+
+    A column is an obstacle when the map top stands more than dh0 above the true seabed, with
+    dh0 = max(resolution, 3 sigma_n): one voxel is the smallest height a voxel map resolves, and 3 sigma_n bounds the
+    map's own height noise (height_noise) as TAIL_SIGMAS = 3 bounds the camera range error (core/camera_ism.py).
+
+    Returns:
+        (mask, dh0, sigma_n)
+    """
+    sigma_n = height_noise(map_top, region)
+    dh0 = max(float(resolution), 3.0 * sigma_n)
+    with np.errstate(invalid='ignore'):
+        stand = np.asarray(gt_seabed, dtype=float) - np.asarray(map_top, dtype=float)      # NED: up-positive height
+        mask = np.nan_to_num(stand > dh0, nan=False).astype(bool) & np.asarray(region, dtype=bool)
+    return mask, dh0, sigma_n
+
+
+def seabed_structure_scores(map_top, gt_seabed, object_top, resolution, region):
+    """`2D_structure_seabed`: mask_scores of structure_mask_seabed against the touched cells in `region`, with dh0,
+    sigma_n and the touched cells whose object stands no more than dh0 above the seabed (no map can reach them)."""
+    mask, dh0, sigma_n = structure_mask_seabed(map_top, gt_seabed, resolution, region)
+    touched = np.isfinite(object_top) & np.asarray(region, dtype=bool)
+    with np.errstate(invalid='ignore'):
+        low = touched & ~np.nan_to_num(np.asarray(gt_seabed) - np.asarray(object_top) > dh0, nan=False).astype(bool)
+    return {**mask_scores(mask, touched), 'dh0': dh0, 'sigma_n': sigma_n, 'touched_cells': int(touched.sum()),
+            'cells_below_dh0': int(low.sum())}

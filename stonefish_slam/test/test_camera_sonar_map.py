@@ -618,6 +618,45 @@ def test_mask_scores(mods):
     assert s["iou"] == pytest.approx(1 / 3) and s["area_accuracy"] == pytest.approx(1.0)
 
 
+def test_seabed_obstacle_mask_scores_a_perfect_map_one_where_the_ball_fold_overflows(mods):
+    """2D_structure_seabed (tracks/map-m1.md 15.27): a perfect map — the column tops of the same terrain and object
+    samples the truth is made of — scores F1 = area accuracy = 1 against the cells the objects touch, on a seabed whose
+    relief is short enough that the rolling-ball fold of 2D_structure counts it as structure (as on the evaluation
+    world, where a perfect map overflows that mask 2.67x)."""
+    ref = mods["ref"]
+    res = 0.3
+    sea = lambda x, y: 10.0 + 0.45 * np.sin(2 * np.pi * x / 6.0) * np.cos(2 * np.pi * y / 5.0)
+    g = np.arange(-12.0, 12.0 + 1e-9, 0.2)
+    X, Y = np.meshgrid(g, g, indexing='ij')
+    V = np.c_[X.ravel(), Y.ravel(), sea(X, Y).ravel()]
+    idx = np.arange(len(g) ** 2).reshape(len(g), len(g))
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
+    terrain = V[np.r_[np.c_[a, b, c], np.c_[a, c, d]]]
+    objects = []
+    for dims, xy in (((2.0, 1.0, 1.0), (-6.0, -6.0)), ((1.2, 1.2, 1.5), (-1.0, 2.0)), ((0.5, 0.5, 2.0), (5.0, 4.0))):
+        v, f = ref.box_mesh(dims)
+        T = np.eye(4)
+        T[:3, :3] = _rot(0.35)
+        T[:3, 3] = (xy[0], xy[1], sea(*xy) - dims[2] / 2)          # resting on the seabed at its centre
+        objects.append(ref.place_mesh(v, f, 1.0, T))
+    key_min, shape = np.array([-40, -40]), (80, 80)
+    terrain_samples = ref.sample_surface(terrain, 100.0)
+    gt_seabed = ref.column_top(terrain_samples, key_min, shape, res)
+    object_top = ref.object_column_top(objects, key_min, shape, res, 100.0)
+    perfect = ref.column_top(np.concatenate([terrain_samples, ref.sample_surface(np.concatenate(objects), 100.0)]),
+                             key_min, shape, res)
+    centres = (np.arange(80) - 40 + 0.5) * res
+    region = (np.abs(centres)[:, None] <= 10.0) & (np.abs(centres)[None, :] <= 10.0)
+    new = ref.seabed_structure_scores(perfect, gt_seabed, object_top, res, region)
+    assert new["dh0"] == pytest.approx(res)                       # sigma_n of a perfect map is far below a voxel
+    assert new["cells_below_dh0"] == 0
+    assert new["f1"] == pytest.approx(1.0) and new["area_accuracy"] == pytest.approx(1.0)
+    labels = ref.footprint_labels(objects, key_min, shape, res)
+    stand = np.nan_to_num(ref.seabed_from_top(perfect, 7.5, res) - perfect, nan=0.0)
+    old = ref.mask_scores((stand > 0.6) & region, labels > 0)
+    assert old["f1"] < new["f1"] and old["area_accuracy"] < new["area_accuracy"]   # relief and partial cells
+
+
 # ----------------------------------------------------------------------------- default representation
 
 
