@@ -264,6 +264,18 @@ def mahalanobis2(e: np.ndarray, cov: np.ndarray) -> float:
         return float('inf')
 
 
+def translation_only_record(info: np.ndarray) -> np.ndarray:
+    """The dump's covariance of a Pose2 factor whose information has a zero heading row and column (a
+    sequential relative motion with the heading-bias state): [[Sigma_tt, 0], [0, inf]], Sigma_tt the
+    inverse of the translation block. The offline replay rebuilds HeadingBiasModel.translation_only
+    from it (an infinite heading variance)."""
+    cov = np.zeros((3, 3))
+    St = np.linalg.inv(np.asarray(info, float)[:2, :2])
+    cov[:2, :2] = 0.5 * (St + St.T)
+    cov[2, 2] = np.inf
+    return cov
+
+
 def robust_parts(factor):
     """(base covariance, Cauchy constant) of a robust BetweenFactorPose2.
 
@@ -271,13 +283,24 @@ def robust_parts(factor):
     linearised at its own measurement the Cauchy weight is 1 and the information block of the
     second key is the base information; at a one-sigma offset error() = c^2/2 log(1 + e^2/c^2)
     is solved for c. Cauchy is the only kernel the SLAM node puts on pose factors.
+
+    A factor whose heading is left free (a sequential relative motion with the heading-bias state,
+    HeadingBiasModel.translation_only) gives [[Sigma_tt, 0], [0, inf]] — see translation_only_record.
     """
     k0, k1 = factor.keys()
     m = factor.measured()
     v = gtsam.Values()
     v.insert(k0, gtsam.Pose2())
     v.insert(k1, m)
-    cov = np.linalg.inv(np.asarray(factor.linearize(v).information())[3:6, 3:6])
+    info = np.asarray(factor.linearize(v).information())[3:6, 3:6]
+    if info[2, 2] == 0.0:
+        cov = translation_only_record(info)
+        v.update(k1, m.compose(gtsam.Pose2.Expmap(np.r_[np.sqrt(np.diag(cov[:2, :2])), 0.0])))
+        e = np.asarray(factor.unwhitenedError(v))[:2]
+        e2, err = float(e @ info[:2, :2] @ e), float(factor.error(v))
+        c = brentq(lambda c: 0.5 * c * c * np.log1p(e2 / (c * c)) - err, 1e-3, 1e3)
+        return cov, float(c)
+    cov = np.linalg.inv(info)
     cov = 0.5 * (cov + cov.T)
     v.update(k1, m.compose(gtsam.Pose2.Expmap(np.sqrt(np.diag(cov)))))
     e = np.asarray(factor.unwhitenedError(v))
@@ -329,6 +352,115 @@ def fit_cov_scale(records, box_k: float, lo: float = 1e-6, hi: float = 1e6):
         a, b = (m, b) if nis(np.exp(m)) > target else (a, m)
     s = float(np.exp(0.5 * (a + b)))
     return s, nis(s), pred_only
+
+
+class _CycleRecord:
+    """One cycle record of fit_cycle_scale, its s-free parts computed once: each loop's information
+    eigen-decomposition and box floor (measurement_cov's), and the path part of the cycle covariance."""
+
+    def __init__(self, rec, box_k: float):
+        self.e = np.asarray(rec['e'], float)
+        self.Ae, self.As = np.asarray(rec['Ae'], float), np.asarray(rec['As'], float)
+        At = np.asarray(rec['At'], float)
+        self.S0 = np.asarray(rec['Sps'], float) + At @ np.asarray(rec['Spt'], float) @ At.T
+        self.parts = []
+        for H, P, A in ((rec['Hb'], rec['Pb'], self.Ae), (rec['Ha'], rec['Pa'], self.As)):
+            w, V = np.linalg.eigh(np.asarray(H, float))
+            box = box_k ** 2 * np.asarray(P, float)
+            floor = np.array([1.0 / max(float(v @ box @ v), 1e-12) for v in V.T])
+            self.parts.append((w, V, floor, A))
+        self._U = {}
+
+    def u(self, s: float, pit: bool = True):
+        """F_chi2_d(NIS) of the cycle error at scale s on the annihilator of the box-capped directions
+        (d = 3 - their rank; None when d = 0); pit False: all three directions, d = 3."""
+        S = self.S0.copy()
+        flags, capped = [], []
+        for w, V, floor, A in self.parts:
+            ws = w / s
+            cap = ws < floor
+            Sz = V @ np.diag(1.0 / np.maximum(ws, floor)) @ V.T
+            S += A @ Sz @ A.T
+            flags.append(tuple(cap))
+            capped += [A @ V[:, k] for k in np.flatnonzero(cap)]
+        if not pit or not capped:
+            return float(chi2.cdf(mahalanobis2(self.e, S), 3))
+        key = tuple(flags)
+        if key not in self._U:
+            C = np.array(capped)
+            _, sv, Vt = np.linalg.svd(C)
+            rank = int(np.sum(sv > 1e-9 * max(sv[0], 1e-300)))
+            self._U[key] = Vt[rank:].T          # 3 x d: U^T c = 0 for every capped direction c
+        U = self._U[key]
+        if U.shape[1] == 0:
+            return None
+        y = U.T @ self.e
+        return float(chi2.cdf(mahalanobis2(y, U.T @ S @ U), U.shape[1]))
+
+
+def fit_cycle_scale(records, box_k: float, lo: float = 1e-6, hi: float = 1e6, pit: bool = True, grid=None):
+    """Loop covariance scale from the cycle errors of nearby loop pairs sharing no data (krit
+    tracks/cov-consistency-design.md §4.4): median_k F_chi2_dk(NIS_k(s)) = 0.5.
+
+    Each record is a pair a, b: e = Log(z_b^-1 path_t z_a path_s) and PCM's first-order covariance
+    S(s) = Ae Sigma_zb(s) Ae^T + As Sigma_za(s) As^T + Sigma_path_s + At Sigma_path_t At^T with
+    Sigma_z(s) = measurement_cov(H, Sigma_prior, s, box_k) (record keys e, Ae, As, At, Ha, Pa, Hb, Pb, Sps,
+    Spt). A direction capped at the box (no curvature: its variance is the prior's box whatever s) carries
+    no information on s and its share of the NIS is near 0 — counted in a chi2_3 it pulls s low; so the
+    NIS is taken on the annihilator of the capped directions (mapped into the cycle) with its own degrees
+    of freedom, through its chi-square CDF (PIT). With nothing capped this is median NIS = median chi2_3.
+    Log-bisection as fit_cov_scale. Returns (s, median u at s, info): info n (records with d > 0 at the
+    returned s) and, with ``grid``, the median-u curve (the capped set changes with s: monotonicity is not
+    guaranteed). Where every record is capped the median is undefined (NaN); the bisection then looks lower,
+    and if it ends on that boundary rather than on a crossing of 0.5 the scale is not identified: s = NaN and
+    info['failed'] says why (code review S4)."""
+    recs = [r if isinstance(r, _CycleRecord) else _CycleRecord(r, box_k) for r in records]
+
+    def med(s):
+        us = [u for u in (r.u(s, pit) for r in recs) if u is not None]
+        return (float(np.median(us)) if us else float('nan')), len(us)
+
+    info = {}
+    if grid is not None:
+        info['curve'] = [(float(g), *med(g)) for g in grid]
+    m_lo, n_lo = med(lo)
+    info['n'] = n_lo
+    if not n_lo:
+        info['failed'] = f'every record capped already at s = {lo:g}'
+        return float('nan'), float('nan'), info
+    if m_lo <= 0.5:
+        return lo, m_lo, info
+    m_hi, n_hi = med(hi)
+    if m_hi > 0.5:   # NaN compares false: an all-capped hi goes to the bisection
+        info['n'] = n_hi
+        return hi, m_hi, info
+    a, b = np.log(lo), np.log(hi)
+    for _ in range(50):
+        m = 0.5 * (a + b)
+        a, b = (m, b) if med(np.exp(m))[0] > 0.5 else (a, m)   # NaN (all capped): look lower
+    if np.isnan(med(np.exp(b))[0]):
+        info['n'] = med(np.exp(a))[1]
+        info['failed'] = (f'no crossing of 0.5: the median stays above it up to s = {np.exp(a):.4g}, where every '
+                          f'record becomes capped')
+        return float('nan'), float('nan'), info
+    s = float(np.exp(0.5 * (a + b)))
+    m_s, info['n'] = med(s)
+    return s, m_s, info
+
+
+def cycle_scale_interval(records, box_k: float, confidence: float, n_boot: int = 200, seed: int = 0,
+                         lo: float = 1e-6, hi: float = 1e6, pit: bool = True):
+    """Bootstrap interval (pairs resampled) of fit_cycle_scale at ``confidence``, and how many resamples
+    found no crossing. Those count as an unbounded scale (+inf), so an end at lo, hi or inf means the scale is
+    not identified by these pairs."""
+    recs = [_CycleRecord(r, box_k) for r in records]
+    rng = np.random.default_rng(seed)
+    fits = np.array([fit_cycle_scale([recs[k] for k in rng.integers(0, len(recs), len(recs))], box_k, lo, hi, pit)[0]
+                     for _ in range(n_boot)])
+    n_nan = int(np.sum(np.isnan(fits)))
+    fits = np.sort(np.where(np.isnan(fits), np.inf, fits))
+    a = (1.0 - confidence) / 2.0   # order statistics (an interpolated quantile is undefined next to inf)
+    return float(fits[int(np.floor(a * (n_boot - 1)))]), float(fits[int(np.ceil((1.0 - a) * (n_boot - 1)))]), n_nan
 
 
 def _stamp(t) -> float:
@@ -416,14 +548,34 @@ class LoopClosure:
             and every factor pushed to ISAM2 is appended to this file (pickle records), so the
             graph can be rebuilt offline and loop-closure variants compared on identical input
             (scripts/loop_closure_offline.py).
+        heading_bias: core/heading_bias.HeadingBiasModel (the node's ``heading_bias.enable``) or None
+            (off: every path below as before). On, the prediction's covariance splits in two
+            (krit tracks/cov-consistency-design.md §4.3): the gate prior Sigma_rel — the navigation
+            model's relative covariance with the heading bias and the DVL scale — sets the chi-square
+            gate (6), E[ov] (2) and the measurement covariance's box (5); the search (3) and the null
+            draws (4) keep today's independent sum of the keyframe marginals (which hold no bias part:
+            FactorGraph stores the Theta-conditional marginal). Before a PCM clique goes in, its new
+            loops take a joint chi-square test against the graph's joint marginals (shared Theta and
+            path), the DVL scale term and their measurement covariances, chi2_{3N}(confidence); a clique
+            that fails gives way to the next in PCM's order, and with none left nothing goes in this time.
+        joint_guard, sonar_tolerance, search_prior: offline experiments (scripts/loop_closure_offline.py).
+            joint_guard False drops that test; sonar_tolerance (m) adds the camera's precision
+            requirement to sonar loops; search_prior True searches with Sigma_rel.
     """
 
     def __init__(self, fg, localization, sonar: dict, confidence: float = 0.99,
                  min_pcm: Optional[int] = None, pcm_window: int = 20, source_frames: int = 5,
                  null_per_attempt: int = 5, cov_scale: float = 1.0,
                  log: Optional[Callable[[str], None]] = None,
-                 dump_path: str = '', camera=None):
+                 dump_path: str = '', camera=None, heading_bias=None, joint_guard: bool = True,
+                 sonar_tolerance: Optional[float] = None, search_prior: bool = False):
         self.fg = fg
+        self.heading_bias = heading_bias
+        self.joint_guard = bool(joint_guard)
+        self.sonar_tolerance = sonar_tolerance
+        self.search_prior = bool(search_prior)
+        self._pcm_jm, self._pcm_ranked = None, []
+        self.trace = None   # a list: every sonar attempt's (i, j, ov) (scripts/loop_closure_offline.py --calibrate-loops)
         self.camera = camera
         self.cam_sector, self.cam_samples, self.cam_pending, self.cam_left = {}, {}, [], []
         self.loc = localization
@@ -459,6 +611,10 @@ class LoopClosure:
             'error', 'dump_error',
             'cam_no_candidate', 'cam_none', 'cam_null_warmup', 'cam_no_structure', 'cam_gate_reject',
             'cam_imprecise', 'cam_verified', 'cam_inserted')}
+        if heading_bias is not None:   # off keeps today's counters (and [INSTR] line) unchanged
+            self.counters.update(guard_reject=0, guard_blocked=0)
+        if sonar_tolerance is not None:
+            self.counters.update(imprecise=0)
 
     @property
     def min_pcm(self) -> int:
@@ -556,7 +712,7 @@ class LoopClosure:
         for j in eligible:
             rel = kfs[j].pose.between(pose_i)
             mus.append([rel.x(), rel.y(), rel.theta()])
-            covs.append(between_cov(rel, self._cov(j), cov_i))
+            covs.append(self._prior_cov(j, i, rel, cov_i))
         mus, covs = np.asarray(mus), np.asarray(covs)
         eov = expected_sector_overlap(self.cam_samples[i], mus, covs, [self.cam_sector[j] for j in eligible])
         return eligible, eov, covs
@@ -592,6 +748,13 @@ class LoopClosure:
         cov = self.fg.keyframes[key].cov
         return np.asarray(cov) if cov is not None else self.fg._default_covariance()
 
+    def _prior_cov(self, j: int, i: int, rel: gtsam.Pose2, cov_i: np.ndarray) -> np.ndarray:
+        """The gate prior of rel = x_j^-1 x_i: today's independent sum, or with the heading-bias state the
+        navigation model's relative covariance (core/heading_bias.py)."""
+        if self.heading_bias is not None:
+            return self.heading_bias.relative_cov(j, i, rel)
+        return between_cov(rel, self._cov(j), cov_i)
+
     def select_candidate(self, i: int):
         """Eligible j with the largest expected footprint overlap, or None.
 
@@ -609,7 +772,7 @@ class LoopClosure:
         for j in eligible:
             rel = kfs[j].pose.between(pose_i)
             mus.append([rel.x(), rel.y(), rel.theta()])
-            covs.append(between_cov(rel, self._cov(j), cov_i))
+            covs.append(self._prior_cov(j, i, rel, cov_i))
         mus, covs = np.asarray(mus), np.asarray(covs)
         bands = np.asarray([self.band[j] for j in eligible])
         eov = expected_overlap(self.samples[i], mus, covs, bands, self.half_fov)
@@ -742,7 +905,10 @@ class LoopClosure:
         if j < 0 or i >= len(kfs):
             return None
         rel = kfs[j].pose.between(kfs[i].pose)
-        cov_rel = between_cov(rel, self._cov(j), self._cov(i))
+        cov_search = between_cov(rel, self._cov(j), self._cov(i))
+        # with the heading-bias state the start is drawn from, and the box set by, the gate prior; the
+        # search keeps the independent sum (as a loop attempt's, design §4.3)
+        cov_rel = cov_search if self.heading_bias is None else self._prior_cov(j, i, rel, self._cov(i))
         source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
         target, tree = self._target(j)
         if len(source) < 3 or len(target) < 3:
@@ -751,7 +917,7 @@ class LoopClosure:
             rel = rel.compose(gtsam.Pose2.Expmap(rng.multivariate_normal(np.zeros(3), cov_rel)))
         start = np.array([rel.x(), rel.y(), rel.theta()])
         f = overlap_fn(source, target, self.rho, tree)
-        x, ov = self.local_max(f, start, cov_rel)
+        x, ov = self.local_max(f, start, cov_rel if self.search_prior else cov_search)
         return j, x, ov, self.laplace_information(f, x, source), cov_rel, start
 
     # ----------------------------------------------------------------- PCM
@@ -769,6 +935,7 @@ class LoopClosure:
         except (RuntimeError, IndexError) as e:  # indeterminate system / missing key
             self.counters['marginals_fallback'] += 1
             _log.warning('joint marginals failed, using independent bound: %s', e)
+        self._pcm_jm = jm   # the joint guard reads the same joint marginal
 
         def fn(a: int, b: int):
             rel = kfs[a].pose.between(kfs[b].pose)
@@ -776,6 +943,8 @@ class LoopClosure:
                 return rel, np.zeros((3, 3))
             if jm is not None:
                 return rel, between_cov(rel, jm.at(X(a), X(a)), jm.at(X(b), X(b)), jm.at(X(a), X(b)))
+            if self.heading_bias is not None:   # the navigation model's relative covariance (intended)
+                return rel, self.heading_bias.relative_cov(a, b, rel)
             return rel, between_cov(rel, self._cov(a), self._cov(b))
         return fn
 
@@ -799,6 +968,7 @@ class LoopClosure:
 
         Candidates still waiting for their sensor's null pool (the warm-up) take no part."""
         self.counters['pcm_runs'] += 1
+        self._pcm_ranked = []
         win = self.window()
         idx = [k for k, r in enumerate(win) if self.tested(r)]
         q = [win[k] for k in idx]
@@ -819,9 +989,62 @@ class LoopClosure:
         cliques = list(self.fg.find_cliques(G)) if G else []
         if not cliques:
             return [], 0
+        if self._guarded():
+            # every clique PCM would accept, in its order (a stable sort: the first is max's choice)
+            scored = [((self.independent_count([q[k] for k in c]), len(c)), c) for c in cliques]
+            self._pcm_ranked = [([idx[k] for k in c], s[0]) for s, c in sorted(scored, key=lambda x: x[0], reverse=True)
+                                if s[0] >= self.min_pcm]
         best = max(cliques, key=lambda c: (self.independent_count([q[k] for k in c]), len(c)))
         n = self.independent_count([q[k] for k in best])
         return ([idx[k] for k in best] if n >= self.min_pcm else []), n
+
+    def _guarded(self) -> bool:
+        return self.heading_bias is not None and self.joint_guard
+
+    def joint_test(self, loops):
+        """Joint chi-square of loops not yet in the graph (records with source_key, target_key,
+        estimated_transform, cov): e = [Log(pred_k^-1 z_k)], Sigma_e = A Sigma_X A^T + the DVL scale term
+        (cross blocks included: one scale for all) + blkdiag(Sigma_z,k), with Sigma_X the graph's joint
+        marginal of their keyframes (PCM's, so Theta's and the shared path's cross terms are in it) and
+        A_k = [-Ad(pred_k^-1) on the target, I on the source]. Without the joint marginal: the model's
+        block form (core/heading_bias.joint_block_cov). Returns (d2, dof, passes, joint marginal used)."""
+        kfs = self.fg.keyframes
+        hb = self.heading_bias
+        trip = [(r.target_key, r.source_key, kfs[r.target_key].pose.between(kfs[r.source_key].pose)) for r in loops]
+        e = np.concatenate([gtsam.Pose2.Logmap(pred.between(r.estimated_transform)) for (_, _, pred), r in zip(trip, loops)])
+        n = len(loops)
+        jm = self._pcm_jm
+        if jm is not None:
+            keys = sorted({k for j, i, _ in trip for k in (j, i)})
+            at = {k: m for m, k in enumerate(keys)}
+            SX = np.block([[np.asarray(jm.at(X(a), X(b))) for b in keys] for a in keys])
+            A = np.zeros((3 * n, 3 * len(keys)))
+            for m, (j, i, pred) in enumerate(trip):
+                A[3 * m:3 * m + 3, 3 * at[j]:3 * at[j] + 3] = -se2_adjoint(pred.inverse())
+                A[3 * m:3 * m + 3, 3 * at[i]:3 * at[i] + 3] += np.eye(3)
+            S = A @ SX @ A.T + hb.scale_block(trip)
+        else:
+            S = hb.joint_block_cov(trip)
+        for m, r in enumerate(loops):
+            S[3 * m:3 * m + 3, 3 * m:3 * m + 3] += np.asarray(r.cov, float)
+        d2 = mahalanobis2(e, 0.5 * (S + S.T))
+        return d2, 3 * n, d2 <= float(chi2.ppf(self.confidence, 3 * n)), jm is not None
+
+    def _guarded_clique(self, clique, size):
+        """The first clique in PCM's order whose new loops pass the joint test; none: ([], 0)."""
+        win = self.window()
+        for idxs, n in self._pcm_ranked:
+            new = [win[k] for k in idxs if not win[k].inserted]
+            if not new:
+                return idxs, n
+            d2, dof, ok, joint = self.joint_test(new)
+            self.log(f"[LOOP] guard loops={[(r.source_key, r.target_key) for r in new]} d2={d2:.2f} dof={dof} "
+                     f"crit={chi2.ppf(self.confidence, dof):.2f} pass={ok} joint_marginals={joint}")
+            if ok:
+                return idxs, n
+            self.counters['guard_reject'] += 1
+        self.counters['guard_blocked'] += 1
+        return [], 0
 
     def independent_count(self, loops) -> int:
         """How many of these loops share no sensor data (greedy, so a lower bound).
@@ -916,6 +1139,11 @@ class LoopClosure:
             f = factors.at(n)
             if f is None:
                 continue
+            if self.heading_bias is not None:   # the bias variable's prior and heading factors
+                rec = self.heading_bias.dump_record(f)
+                if rec is not None:
+                    recs.append(rec)
+                    continue
             if hasattr(f, 'measured'):    # BetweenFactor
                 m = f.measured()
             elif hasattr(f, 'prior'):     # PriorFactor
@@ -939,6 +1167,9 @@ class LoopClosure:
                     # a direction left free (zero precision, e.g. odom_heading_sigma's position-only
                     # increment and heading-only prior): covariance() is NaN, keep the precisions (1-D)
                     cov = np.asarray(nm.precisions())
+                elif not np.all(np.isfinite(cov)) and np.asarray(nm.information())[2, 2] == 0.0:
+                    # a translation-only sequential factor without a kernel (ssm.icp_robust_c 0, heading-bias state)
+                    cov = translation_only_record(nm.information())
             recs.append(('factor', type(f).__name__, keys, (m.x(), m.y(), m.theta()), cov, robust))
         with open(self.dump_path, 'ab') as fh:
             for r in recs:
@@ -990,7 +1221,13 @@ class LoopClosure:
         pr = f"pred={prior.x():.3f},{prior.y():.3f},{prior.theta():.4f} " \
              f"sp={np.sqrt(cov_rel[0, 0]):.3f},{np.sqrt(cov_rel[1, 1]):.3f},{np.sqrt(cov_rel[2, 2]):.4f}"
         head = f"key={i} tgt={j} src_t={src_t:.3f} tgt_t={tgt_t:.3f} eov={eov:.3f}"
-        return SimpleNamespace(i=i, j=j, prior=prior, cov_rel=cov_rel, head=head, pr=pr, src_t=src_t, tgt_t=tgt_t)
+        cov_search = cov_rel
+        if self.heading_bias is not None:   # the search keeps today's independent sum (design §4.3, F2)
+            if not self.search_prior:
+                cov_search = between_cov(prior, self._cov(j), self._cov(i))
+            pr += f" ss={np.sqrt(cov_search[0, 0]):.3f},{np.sqrt(cov_search[1, 1]):.3f},{np.sqrt(cov_search[2, 2]):.4f}"
+        return SimpleNamespace(i=i, j=j, prior=prior, cov_rel=cov_rel, cov_search=cov_search, head=head, pr=pr,
+                               src_t=src_t, tgt_t=tgt_t)
 
     def _gate(self, ctx, z: gtsam.Pose2, cov: np.ndarray):
         """d^2 of a measurement against the graph prediction and whether it passes chi2_3."""
@@ -1039,6 +1276,8 @@ class LoopClosure:
 
     def _sonar_candidate(self, ctx, unseen) -> bool:
         i, j, head, pr = ctx.i, ctx.j, '[LOOP] ' + ctx.head, ctx.pr
+        if self.heading_bias is not None:   # the null's source count per attempt (design §4.5, T24)
+            pr += f" null_src={len(unseen)}"
         mu = np.array([ctx.prior.x(), ctx.prior.y(), ctx.prior.theta()])
         source = self.cloud(i, range(i - self.source_frames + 1, i + 1))
         target, tree = self._target(j)
@@ -1047,10 +1286,12 @@ class LoopClosure:
             self.log(f"{head} stage=few_points src={len(source)} tgt={len(target)} {pr}")
             return False
         f = overlap_fn(source, target, self.rho, tree)
-        x, ov = self.local_max(f, mu, ctx.cov_rel)
+        x, ov = self.local_max(f, mu, ctx.cov_search)
         z = gtsam.Pose2(*x)
-        self.add_null(source, mu, ctx.cov_rel, unseen, seed=i * 100003 + j)
+        self.add_null(source, mu, ctx.cov_search, unseen, seed=i * 100003 + j)
         null = np.asarray(self.null)
+        if self.trace is not None:   # offline calibration: every sonar attempt, tested afterwards
+            self.trace.append((i, j, float(ov)))
         zs = f"z={z.x():.3f},{z.y():.3f},{z.theta():.4f} ov={ov:.3f}"
         warm = self.null_distinct() < self.null_min   # tested later, against the ready pool
         if warm:
@@ -1070,6 +1311,12 @@ class LoopClosure:
             self.counters['gate_reject'] += 1
             self.log(f"{head} stage=gate_reject d2={d2:.2f} {st} {zs} {pr}")
             return False
+        if self.sonar_tolerance is not None:   # offline experiment: the camera's precision requirement
+            from stonefish_slam.core.camera_place_recognition import meets_tolerance
+            if not meets_tolerance(cov[:2, :2], self.sonar_tolerance, self.confidence):
+                self.counters['imprecise'] += 1
+                self.log(f"{head} stage=imprecise d2={d2:.2f} {st} {zs} {pr}")
+                return False
         stage = 'deferred' if warm else 'verified'
         self.counters['null_warmup' if warm else 'verified'] += 1
         self.log(f"{head} stage={stage} d2={d2:.2f} {st} {zs} {pr}")
@@ -1092,6 +1339,8 @@ class LoopClosure:
             return deque(kept, maxlen=q.maxlen)
         self.queue, self.cam_queue = retest(self.queue), retest(self.cam_queue)
         clique, size = self.run_pcm()
+        if clique and self._guarded():
+            clique, size = self._guarded_clique(clique, size)
         kfs = self.fg.keyframes
         win = self.window()
         new = [win[idx] for idx in clique if not win[idx].inserted]

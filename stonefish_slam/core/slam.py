@@ -16,7 +16,7 @@ from tf2_ros import TransformBroadcaster
 import cv_bridge
 from nav_msgs.msg import Odometry
 from message_filters import Subscriber
-from sensor_msgs.msg import PointCloud2, Image, CompressedImage, Range
+from sensor_msgs.msg import PointCloud2, Image, CompressedImage, Imu, Range
 from visualization_msgs.msg import Marker
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from octomap_msgs.msg import Octomap
@@ -30,6 +30,7 @@ from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, NavInbox, SonarNavPairer, StreamClock, lignav_local_pose3
 from stonefish_slam.core.localization import Localization, is_keyframe
 from stonefish_slam.core.loop_closure import LoopClosure
+from stonefish_slam.core.heading_bias import HeadingBiasModel
 from scipy.stats import chi2
 from stonefish_slam.core.nav_covariance import agreement_d2, increment_position_covariance
 from stonefish_slam.core.nav_rate_output import NavRateOutput
@@ -176,6 +177,15 @@ class SLAMNode(Node):
         self.declare_parameter('odom_noise_density', [1.12e-3, 1.0e-3, 6.17e-3])
         # Absolute heading of the navigation input, rad 1 sigma; 0 = off (config/slam.yaml).
         self.declare_parameter('odom_heading_sigma', 0.0)
+        # Heading-bias state = core/heading_bias.py (config/slam.yaml: heading_bias). Off by default. A sigma
+        # no profile gives stays NaN — enabling then stops the node; 0 is a value (no drift / no scale term).
+        self.declare_parameter('heading_bias.enable', False)
+        self.declare_parameter('heading_bias.deviation_sigma', float('nan'))
+        self.declare_parameter('heading_bias.drift_sigma', float('nan'))
+        self.declare_parameter('heading_bias.scale_sigma', float('nan'))
+        # Gyro compass swing (core/gyro_swing.py): learns B, C from /{vehicle_name}/imu's angular_velocity before
+        # any loop. Needs heading_bias.enable. Off: no subscription, nothing built, every result as before.
+        self.declare_parameter('heading_bias.gyro', False)
         default_icp_config = os.path.join(
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
@@ -510,6 +520,34 @@ class SLAMNode(Node):
             f"x{self.ssm_icp_covariance_scale} robust_c={self.ssm_icp_robust_c} "
             f"odom_noise_density={self.odom_noise_density} "
             f"odom_heading_sigma={self.odom_heading_sigma}")
+        # Off: nothing is built and the graph, the loop gate and the published covariance run as before.
+        if self.get_parameter('heading_bias.enable').value:
+            self.fg.heading_bias = HeadingBiasModel(
+                deviation_sigma=float(self.get_parameter('heading_bias.deviation_sigma').value),
+                drift_sigma=float(self.get_parameter('heading_bias.drift_sigma').value),
+                scale_sigma=float(self.get_parameter('heading_bias.scale_sigma').value),
+                heading_sigma=self.odom_heading_sigma,
+                start_heading_sigma=float(self.prior_sigmas[2]))
+            # one line with everything the on run's loop gate depends on, the loop scale included: it is not in
+            # config/heading_bias_spec.yaml (code review C1), so the run's log must say which value it ran with
+            self.get_logger().info(
+                f"[HBIAS] config heading_bias.enable=True "
+                f"deviation_sigma={self.get_parameter('heading_bias.deviation_sigma').value} "
+                f"drift_sigma={self.get_parameter('heading_bias.drift_sigma').value} "
+                f"scale_sigma={self.get_parameter('heading_bias.scale_sigma').value} "
+                f"odom_heading_sigma={self.odom_heading_sigma} "
+                f"loop.covariance_scale={self.get_parameter('loop.covariance_scale').value}")
+        self._gyro = None
+        if self.get_parameter('heading_bias.gyro').value:
+            if self.fg.heading_bias is None:
+                raise ValueError("heading_bias.gyro needs heading_bias.enable (the filter feeds Theta)")
+            from stonefish_slam.core.gyro_swing import GyroKeyframeFeed
+            self._gyro = GyroKeyframeFeed(
+                self.fg.heading_bias.key,
+                deviation_sigma=float(self.get_parameter('heading_bias.deviation_sigma').value),
+                drift_sigma=float(self.get_parameter('heading_bias.drift_sigma').value),
+                heading_sigma=self.odom_heading_sigma)
+            self.get_logger().info("[GYRO] config heading_bias.gyro=True")
 
         self.fg.pose_refresh_window = self.get_parameter('pose_refresh_window').value
 
@@ -530,7 +568,8 @@ class SLAMNode(Node):
                 null_per_attempt=self.get_parameter('loop.null_per_attempt').value,
                 cov_scale=self.get_parameter('loop.covariance_scale').value,
                 dump_path=self.get_parameter('loop.dump_path').value,
-                log=self.get_logger().info)
+                log=self.get_logger().info,
+                heading_bias=self.fg.heading_bias)
         self.get_logger().info(f"Loop closure: {self.loop_closure is not None}")
 
     def _init_mappers(self) -> None:
@@ -832,6 +871,14 @@ class SLAMNode(Node):
         self._input_topics = [('sonar', sonar_image_topic, input_qos_profile),
                               ('navigation', odom_topic, input_qos_profile),
                               ('altitude', altitude_topic, input_qos_profile)]
+        # The IMU the dead reckoning already reads (core/gyro_swing.py): read only with heading_bias.gyro, in the
+        # navigation group — a keyframe waits for its IMU samples in the keyframe group's thread.
+        if self._gyro is not None:
+            imu_topic = f'/{vehicle_name}/imu'
+            self.imu_sub = self.create_subscription(
+                Imu, imu_topic, self._gyro.add_imu, input_qos_profile, callback_group=navigation_group)
+            self._input_topics.append(('imu', imu_topic, input_qos_profile))
+            self.get_logger().info(f"Subscribing to IMU (gyro compass swing): {imu_topic}")
 
         # Keyframe processing (FFT, scan matching, graph, loop closure, maps, publishing) runs in a
         # callback group of its own: the sonar callback queues a chosen keyframe and triggers this
@@ -1909,12 +1956,24 @@ class SLAMNode(Node):
 
             if self.camera_vo is not None:
                 key = self.fg.current_key
+                hb = self.fg.heading_bias   # with the state: translation only (HeadingBiasModel.translation_only)
                 f, info = self.camera_vo.factor(frame.time.sec + frame.time.nanosec * 1e-9,
-                                                key - 1 if self.fg.keyframes else None, key)
+                                                key - 1 if self.fg.keyframes else None, key,
+                                                hb.translation_only if hb is not None and hb.state else None)
                 if f is not None:
                     self.fg.graph.add(f)
                 self.get_logger().info(f"[INSTR] camvo key={key} added={f is not None} " +
                                        ' '.join(f'{k}={v}' for k, v in info.items()))
+
+            # Gyro compass swing: the filter's (B, C) increment on Theta, before this keyframe's loop try
+            # (the offline replay's place too). The navigation's first stamp is where dead reckoning zeroes its heading.
+            if self._gyro is not None and self._nav_inbox.first_ns is not None:
+                line = self._gyro.add_keyframe(self.fg.graph, self.fg.current_key, frame.time.sec + frame.time.nanosec * 1e-9,
+                                              self._nav_inbox.first_ns * 1e-9)
+                if line is None:
+                    self.get_logger().warn(f"[GYRO] key={self.fg.current_key}: no gyro increment (IMU samples missing)")
+                else:
+                    self.get_logger().info(line)
 
             # Update factor graph
             self.fg.update_graph(frame)
@@ -1929,6 +1988,8 @@ class SLAMNode(Node):
             if self.loop_closure is not None and self.loop_closure.on_keyframe(
                     self.fg.current_key % self.loop_try_interval == 0, frame.altitude):
                 self.fg.update_graph()
+            if self.fg.heading_bias is not None and self.fg.heading_bias.state:   # off: no line
+                self.get_logger().info(self.fg.heading_bias.log_line(self.fg.current_key - 1))
         else:
             # mapping-only mode: use DR pose directly
             frame.pose = frame.dr_pose
@@ -2219,8 +2280,9 @@ class SLAMNode(Node):
             # 내지 않으면 I1(ssm_disabled_count)이 정확히 그 상황에서 침묵한다 —
             # 계측의 출발점이 자기가 답해야 할 질문에서만 안 보이는 셈이 된다.
             self.instr['ssm_init_failed'] += 1
-            self.fg.add_odometry_factor(keyframe, self._odometry_noise_model(keyframe))
-            self._add_heading_factor(keyframe)
+            odom_model = self._odometry_noise_model(keyframe)
+            self.fg.add_odometry_factor(keyframe, odom_model)
+            self._add_heading_factor(keyframe, odom_model)
             self._log_instrumentation()
             return
 
@@ -2415,7 +2477,7 @@ class SLAMNode(Node):
             )
             self.fg.add_odometry_factor(keyframe, odom_model)
 
-        self._add_heading_factor(keyframe)
+        self._add_heading_factor(keyframe, odom_model)
         self._log_instrumentation()
 
     def _altitude_callback(self, msg: Range) -> None:
@@ -2492,8 +2554,11 @@ class SLAMNode(Node):
             return gtsam.noiseModel.Diagonal.Precisions(position_only_precisions(cov))
         return gtsam.noiseModel.Gaussian.Covariance(cov)
 
-    def _add_heading_factor(self, keyframe: Keyframe) -> None:
+    def _add_heading_factor(self, keyframe: Keyframe, odom_model=None) -> None:
         """Unary factor at the navigation's absolute heading, when odom_heading_sigma > 0.
+
+        ``odom_model``: the increment factor's noise model just added (None = the fixed slam_odom_noise
+        model) — the heading-bias state reads its position covariance (core/heading_bias.py, Sigma_odo).
 
         An AHRS or INS reports heading against a fixed reference with a bounded, white
         error, unlike the integrated position: the heading difference of two keyframes has
@@ -2503,7 +2568,7 @@ class SLAMNode(Node):
         error as bounded as the sensor's.
         """
         if self.odom_heading_sigma > 0.0:
-            self.fg.add_heading_factor(keyframe, self.odom_heading_sigma)
+            self.fg.add_heading_factor(keyframe, self.odom_heading_sigma, odom_model)
 
     def _log_keyframe_record(self, keyframe: Keyframe, ret2: ICPResult, icp_converged: bool,
                              fft_seeded: bool, seed_is_dr: bool, hess) -> None:

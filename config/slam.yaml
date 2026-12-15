@@ -131,6 +131,28 @@
     # Default: TRAX2 heading accuracy 0.25 deg = 4.36e-3 rad (the 0.5 deg/h drift adds 0.07 deg
     # over a 500 s run and is left out).
     odom_heading_sigma: 4.36e-3
+    # Heading-bias state (core/heading_bias.py; krit tracks/cov-consistency-design.md): the navigation
+    # heading's first-harmonic compass deviation B, C and drift d as one graph variable with the datasheet
+    # prior, the per-keyframe heading factor carrying it, and the loop gate's prior from the navigation
+    # model plus that bias (and the DVL scale as a consider term). false = not built, everything as
+    # before. Turned on by config/heading_bias_spec.yaml. Values = sensor specification (grade A: the
+    # maker's document opened; C: through the project's performance-verification document only):
+    heading_bias:
+      enable: false
+      deviation_sigma: 5.24e-3  # rad (0.3 deg rms) per B and C. PNI TRAX2 Product Sheet (4-1-2020) Digital
+                                # Compass 0.3 deg rms (A); the User Manual V2.0 table 3-1 says 0.25 deg rms
+                                # (A) — the larger of the two (lead decision 1, 12-14)
+      drift_sigma: 2.42e-6      # rad/s (0.5 deg/h). FI200P gyro bias < 0.5 deg/h (C, the project document;
+                                # "<" read as 1 sigma — an assumption). 0 = a heading bound to the magnetic
+                                # field (no drift term)
+      scale_sigma: 0.002        # DVL scale factor, consider term only (not a state). Teledyne Pathfinder
+                                # High Accuracy BT long-term accuracy +-0.2 % above 4 m altitude (A; "+-"
+                                # read as 1 sigma — an assumption)
+      gyro: false               # gyro compass swing (core/gyro_swing.py; krit tracks/cov-consistency-v2.md §22):
+                                # a filter on the IMU's angular_velocity (/<vehicle>/imu, the topic dead
+                                # reckoning reads) learns B, C before any loop and adds its information to
+                                # Theta each keyframe. Needs enable: true. false = no IMU subscription, nothing
+                                # built, every result as before. Hardware conditions are open (CHANGELOG).
     slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure factors only
     point_downsample_resolution: 0.5    # voxel leaf size (m) for ICP / publishing
 

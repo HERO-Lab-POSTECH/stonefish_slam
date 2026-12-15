@@ -11,6 +11,7 @@ import struct
 __all__ = [
     'X',
     'L',
+    'Theta',
     'pose322',
     'n2g',
     'g2n',
@@ -55,6 +56,11 @@ def L(j: int) -> gtsam.symbol:
     """
 
     return gtsam.symbol("l", j)
+
+
+def Theta() -> gtsam.symbol:
+    """The heading-bias variable of core/heading_bias.py — one per graph, 'b'0."""
+    return gtsam.symbol("b", 0)
 
 def pose322(pose:gtsam.Pose3) -> gtsam.Pose2:
     """Convert a gtsam.Pose3 to a gtsam.Pose2

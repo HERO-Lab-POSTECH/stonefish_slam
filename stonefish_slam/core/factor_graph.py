@@ -21,6 +21,15 @@ from stonefish_slam.core.types import Keyframe
 from stonefish_slam.utils.conversions import L, X
 
 
+def _seconds(t) -> float:
+    """Seconds from a builtin_interfaces Time, an rclpy Time or a number."""
+    if hasattr(t, 'sec'):
+        return t.sec + t.nanosec * 1e-9
+    if hasattr(t, 'nanoseconds'):
+        return t.nanoseconds * 1e-9
+    return float(t)
+
+
 class FactorGraph:
     """Manages GTSAM factor graph and keyframes."""
 
@@ -48,6 +57,10 @@ class FactorGraph:
         # 계측 (I7) — PCM 이 실제로 그래프에 넣은 루프 팩터 수(core/loop_closure.py 가 센다).
         # 판정에 쓰이지 않는다.
         self.pcm_inserted_count = 0
+
+        # Heading-bias state (core/heading_bias.py), set by the node when heading_bias.enable; None = off,
+        # every method below then runs as before.
+        self.heading_bias = None
 
         # Robust cost parameter for loop closure factors only.
         # Cauchy kernel: c=3.0 means "down-weight at ~3σ" (conservative).
@@ -111,6 +124,12 @@ class FactorGraph:
         factor = gtsam.PriorFactorPose2(X(0), pose, self.prior_model)
         self.graph.add(factor)
         self.values.insert(X(0), pose)
+        hb = self.heading_bias
+        if hb is not None:   # the bias variable starts with the first keyframe: its value 0 and its prior
+            hb.observe_keyframe(0, keyframe.dr_pose, _seconds(keyframe.time))
+            if hb.state:
+                self.values.insert(hb.key, hb.initial_value())
+                self.graph.add(hb.prior_factor())
 
     def add_odometry_factor(self, keyframe: Keyframe, noise_model=None,
                             insert_value: bool = True) -> None:
@@ -138,10 +157,22 @@ class FactorGraph:
         if insert_value:
             self.values.insert(X(self.current_key), keyframe.pose)
 
-    def add_heading_factor(self, keyframe: Keyframe, sigma: float) -> None:
+    def add_heading_factor(self, keyframe: Keyframe, sigma: float, odometry_noise=None) -> None:
         """Unary factor on the heading of the newest keyframe at the navigation's absolute
         heading (keyframe.dr_pose), standard deviation `sigma` rad; position left free
-        (zero precision on x and y)."""
+        (zero precision on x and y).
+
+        With the heading-bias state (self.heading_bias) the keyframe is first handed to it with the
+        increment factor's noise model just added (``odometry_noise``, None = the fixed odom_model), and
+        the factor becomes its two-key heading factor on (X(k), Theta) — the same factor at Theta = 0.
+        """
+        hb = self.heading_bias
+        if hb is not None:
+            hb.observe_keyframe(self.current_key, keyframe.dr_pose, _seconds(keyframe.time),
+                                hb.position_cov(self.odom_model if odometry_noise is None else odometry_noise))
+            if hb.state:
+                self.graph.add(hb.heading_factor(self.current_key))
+                return
         model = gtsam.noiseModel.Diagonal.Precisions(np.array([0.0, 0.0, 1.0 / sigma ** 2]))
         self.graph.add(gtsam.PriorFactorPose2(
             X(self.current_key), gtsam.Pose2(0.0, 0.0, keyframe.dr_pose.theta()), model))
@@ -166,9 +197,18 @@ class FactorGraph:
                     Should be True only for loop closure factors (core/loop_closure.py).
             robust_c: Cauchy constant for a sequential-matching factor
                     (ssm.icp_robust_c); takes precedence over `robust`.
+
+        With the heading-bias state (self.heading_bias.state) a sequential factor (not a loop's)
+        constrains the translation only, its rotation marginalised (HeadingBiasModel.translation_only):
+        Theta learns from its prior and the loops, not from the sequential rotations.
         """
         # Select noise model
-        if robust_c is not None:
+        hb = self.heading_bias
+        if hb is not None and hb.state and (robust_c is not None or not robust):
+            base = hb.translation_only(cov if cov is not None else self.icp_odom_model.covariance())
+            noise_model = base if robust_c is None else gtsam.noiseModel.Robust.Create(
+                gtsam.noiseModel.mEstimator.Cauchy.Create(robust_c), base)
+        elif robust_c is not None:
             # Sequential matching with its own Cauchy kernel (ssm.icp_robust_c);
             # also wraps the fixed model when no covariance is given.
             base = self.create_full_noise_model(cov) if cov is not None else self.icp_odom_model
@@ -364,8 +404,23 @@ class FactorGraph:
         # the update above succeeded; leaving cov as None then breaks the loop
         # module's covariance algebra later, so substitute the odometry noise
         # model's own covariance rather than propagating a None.
+        hb = self.heading_bias
         try:
-            cov = self.isam.marginalCovariance(X(n - 1))
+            if hb is not None and hb.state:
+                if values.exists(hb.key):
+                    hb.theta_hat = np.asarray(values.atVector(hb.key), dtype=np.float64)
+                try:
+                    # the pose's spread given Theta (today's meaning) and Theta's marginal (the gate's P_Theta)
+                    cov, hb.P_theta = hb.conditional_marginal(self.isam, X(n - 1))
+                except (RuntimeError, IndexError) as e:
+                    # the batch solve failed where ISAM2's own marginal may not: that one (it holds the
+                    # bias part — the conservative side); P_Theta keeps its last value; counted
+                    hb.marginal_fallback += 1
+                    logging.warning("[FactorGraph] Theta-conditional marginal of X(%d) failed (%d so far), "
+                                    "using ISAM2's marginal: %s", n - 1, hb.marginal_fallback, e)
+                    cov = self.isam.marginalCovariance(X(n - 1))
+            else:
+                cov = self.isam.marginalCovariance(X(n - 1))
         except (RuntimeError, IndexError) as e:
             # IndexError is not redundant: after a failed update the variable is
             # in theta_ but may never have been eliminated, and GTSAM then

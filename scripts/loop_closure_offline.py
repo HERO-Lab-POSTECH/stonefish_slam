@@ -38,6 +38,26 @@ loop closure. A robust sequential factor (ssm.icp_robust_c) is rebuilt with its 
 written before the kernel was recorded kept no covariance for robust factors, so there every robust
 factor is dropped.
 
+--heading-bias state|consider rebuilds with the heading-bias state (core/heading_bias.py, the node's
+heading_bias.enable; sigmas --heading-bias-sigmas, default the specification of config/slam.yaml): state puts
+Theta in the graph — every unary heading prior of the dump (keyframes >= 1) becomes the two-key heading factor,
+Theta gets its prior at keyframe 0, every sequential relative motion (a consecutive Between with a 2-D
+covariance: sonar ICP, camera VO) enters as translation only (HeadingBiasModel.translation_only, as the node) —
+and the loop module gets the model (gate prior, joint guard); consider
+keeps today's graph and gives the loop module the model with the prior fixed (the B1 comparison). A dump
+written with the state on (HeadingBiasFactor records) is rebuilt either way: without --heading-bias its
+heading factors become today's unary ones; its sequential factors stay translation only (recorded with an
+infinite heading variance — their rotation is not in the dump). --heading-bias-prior-k K multiplies the deviation and drift
+sigmas (report-only runs). Experiments on top: --no-joint-guard, --sonar-tolerance M (the camera's precision
+requirement on sonar loops), --search-prior (search with the gate prior).
+--calibrate-loops CAL.json (with --heading-bias) fits the loop covariance scale by the cycle NIS of nearby
+loop pairs sharing no data (LoopClosure.fit_cycle_scale, krit tracks/cov-consistency-design.md §4.4): as
+--calibrate, nothing is inserted; every sonar candidate passing the run's null is re-registered from a start
+moved by a draw from its gate prior (seed = keys), paired with its nearest candidate sharing no data, and the
+pair's cycle error is taken against PCM's covariance with the navigation model's path covariances. CAL.json
+holds the fit, its bootstrap interval (loop.confidence), the median curve, and as checks the first design's
+candidate-NIS fit; no ground truth.
+
 Where the rebuild can differ from the run: every robust factor is read back as Cauchy (both
 branches use Cauchy only — another kernel would be rebuilt wrongly without notice); landmark
 factors are not dumped (a run with the semantic map on is a different graph); a non-robust
@@ -56,7 +76,9 @@ from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.localization import Localization
 from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, em_sigma,
                                                            fit_camera_covariance, ground_residuals, load_null_prior)
-from stonefish_slam.core.loop_closure import LoopClosure, between_cov, fit_cov_scale
+from stonefish_slam.core.loop_closure import (LoopClosure, between_cov, cycle_scale_interval, fit_cov_scale,
+                                              fit_cycle_scale, overlap_fn, pcm_error, se2_adjoint)
+from stonefish_slam.core.gyro_swing import FI200P_BIAS_SIGMA, GyroSwing, log_line, theta_increment_factor
 from stonefish_slam.core.scan_match_covariance import random_walk_covariance
 from stonefish_slam.core.visual_odometry import CameraRig
 from stonefish_slam.utils.conversions import X
@@ -98,7 +120,7 @@ def load(path):
     return kfs, factors
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('dump')
     ap.add_argument('out')
@@ -146,11 +168,29 @@ def main():
     ap.add_argument('--base', default='dump', choices=['dump', 'odometry'],
                     help='dump = the run\'s own sequential factors; odometry = replace them by the '
                          'odometry increments with --odom sigmas (a graph without scan matching)')
-    a = ap.parse_args()
-    assert not (a.calibrate or a.camera_calibrate) or (a.method == 'probabilistic' and not a.nav_bias
-                                                       and a.base == 'dump'), \
+    ap.add_argument('--heading-bias', default='off', choices=['off', 'state', 'consider'])
+    ap.add_argument('--heading-bias-sigmas', default='',
+                    help="deviation rad, drift rad/s, DVL scale ('' = the package's config/slam.yaml heading_bias, "
+                         "the node's values — one source)")
+    ap.add_argument('--heading-bias-prior-k', type=float, default=1.0,
+                    help='multiplies the deviation and drift sigmas (report-only runs; judging = 1)')
+    ap.add_argument('--no-joint-guard', action='store_true')
+    ap.add_argument('--gyro', default='',
+                    help='per-keyframe gyro table (scripts/gyro_keyframes_offline.py): the compass-swing filter '
+                         '(core/gyro_swing.py) adds its (B, C) information increments to Theta (needs --heading-bias state)')
+    ap.add_argument('--gyro-bias-sigma', type=float, default=FI200P_BIAS_SIGMA,
+                    help='gyro bias bound, rad/s (FI200P < 0.5 deg/h, project document, C)')
+    ap.add_argument('--sonar-tolerance', type=float, default=None)
+    ap.add_argument('--search-prior', action='store_true')
+    ap.add_argument('--calibrate-loops', default='', help='CAL.json: cycle-NIS fit of the loop covariance scale')
+    # 2000: about ten resamples beyond each end at loop.confidence 0.99 (an order-statistic end; code review C2)
+    ap.add_argument('--calibrate-boot', type=int, default=2000)
+    a = ap.parse_args(argv)
+    assert not (a.calibrate or a.camera_calibrate or a.calibrate_loops) or (
+        a.method == 'probabilistic' and not a.nav_bias and a.base == 'dump'), \
         '--calibrate fits on the recorded navigation and the dumped graph'
     assert not a.camera_calibrate or a.camera, '--camera-calibrate needs --camera'
+    assert not a.calibrate_loops or a.heading_bias != 'off', '--calibrate-loops needs --heading-bias (path covariances)'
 
     kfs, factors = load(a.dump)
     by_key, dropped = {}, 0
@@ -200,6 +240,34 @@ def main():
     loc.icp_odom_sigmas = list(sig(a.icp))
     if a.icp_config:
         loc.icp.loadFromYaml(a.icp_config)
+    hb = None
+    if a.heading_bias != 'off':
+        from stonefish_slam.core.heading_bias import HeadingBiasModel
+        heading = [f[4] for f in factors if f[1] in ('PriorFactorPose2', 'HeadingBiasFactor') and f[2][0] > 0
+                   and np.ndim(f[4]) == 1]
+        assert heading, 'the dump has no absolute-heading factor: the state needs odom_heading_sigma > 0'
+        start = [f[4] for f in factors if f[1] == 'PriorFactorPose2' and list(f[2]) == [0] and np.ndim(f[4]) == 2]
+        if a.heading_bias_sigmas:
+            dev, drift, scale = sig(a.heading_bias_sigmas)
+        else:   # the node's values: one source (config/slam.yaml heading_bias, with its datasheet notes)
+            import yaml
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'slam.yaml')) as fh:
+                hbc = yaml.safe_load(fh)['/**']['ros__parameters']['heading_bias']
+            dev, drift, scale = (float(hbc[k]) for k in ('deviation_sigma', 'drift_sigma', 'scale_sigma'))
+        print('heading_bias', a.heading_bias, 'sigmas', dev, drift, scale, 'prior x', a.heading_bias_prior_k, flush=True)
+        hb = HeadingBiasModel(dev * a.heading_bias_prior_k, drift * a.heading_bias_prior_k, scale,
+                              1.0 / np.sqrt(heading[0][2]),
+                              float(np.sqrt(start[0][2][2])) if start else float(sig(a.prior)[2]),
+                              state=a.heading_bias == 'state')
+        fg.heading_bias = hb
+    gs = gyro = None
+    if a.gyro:
+        assert hb is not None and hb.state, '--gyro needs --heading-bias state'
+        gyro = np.load(a.gyro)
+        assert len(gyro['t']) == len(kfs) and np.allclose(gyro['t'], [kfs[k][2] for k in sorted(kfs)], atol=1e-6), \
+            'gyro table keyframes differ from the dump'
+        gs = GyroSwing(dev, drift, a.gyro_bias_sigma, hb.sigma_psi)
+        print('gyro', a.gyro, 'bias sigma', a.gyro_bias_sigma, 'rate sigma', float(gyro['rate_sigma']), flush=True)
     tilt, vfov, hfov, rmin, rmax = sig(a.sonar)
     logf = open(a.log, 'w') if a.log else None
     lc = None
@@ -210,16 +278,27 @@ def main():
         lc = LoopClosure(fg, loc, dict(horizontal_fov=np.radians(hfov), vertical_fov=np.radians(vfov),
                                        tilt=np.radians(tilt), range_min=rmin, range_max=rmax),
                          confidence=a.confidence,
-                         min_pcm=10 ** 9 if a.calibrate or a.camera_calibrate else a.min_pcm,   # calibration: nothing goes in
+                         min_pcm=10 ** 9 if a.calibrate or a.camera_calibrate or a.calibrate_loops
+                         else a.min_pcm,   # calibration: nothing goes in
                          pcm_window=a.pcm_window,
                          source_frames=a.source_frames, null_per_attempt=a.null_per_attempt,
                          cov_scale=a.cov_scale, camera=camera,
-                         log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None))
+                         log=(lambda s: print(s, file=logf, flush=True)) if logf else (lambda s: None),
+                         heading_bias=hb, joint_guard=not a.no_joint_guard, sonar_tolerance=a.sonar_tolerance,
+                         search_prior=a.search_prior)
+        if a.calibrate_loops:
+            lc.trace = []
 
-    def model_of(cov, robust):
-        # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma)
-        model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov)) if np.ndim(cov) == 1 else \
-            gtsam.noiseModel.Gaussian.Covariance(cov)
+    def model_of(cov, robust, translation_only=False):
+        # 1-D = precisions of a diagonal model with a free direction (odom_heading_sigma); translation_only or an
+        # infinite heading variance (a state-on dump's sequential factor) = HeadingBiasModel.translation_only
+        if np.ndim(cov) == 1:
+            model = gtsam.noiseModel.Diagonal.Precisions(np.asarray(cov))
+        elif translation_only or not np.isfinite(cov[2][2]):
+            from stonefish_slam.core.heading_bias import HeadingBiasModel
+            model = HeadingBiasModel.translation_only(cov)
+        else:
+            model = gtsam.noiseModel.Gaussian.Covariance(cov)
         if robust:  # sequential matching under its Cauchy kernel (value recorded in the dump)
             model = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(robust), model)
         return model
@@ -232,8 +311,33 @@ def main():
         init = (gtsam.Pose2(*pose) if bias_inc is None else gtsam.Pose2(*dr)) if not fg.keyframes else \
             fg.keyframes[-1].pose.compose(gtsam.Pose2(*nav[k - 1]).between(gtsam.Pose2(*dr)))
         kf = _Keyframe(t, gtsam.Pose2(*dr), init, points)
+        if hb is not None:   # the keyframe and its increment's position covariance, as FactorGraph hands them
+            if key == 0:
+                hb.observe_keyframe(0, kf.dr_pose, t)
+                if hb.state:
+                    fg.values.insert(hb.key, hb.initial_value())
+                    fg.graph.add(hb.prior_factor())
+            else:
+                # the first non-robust consecutive Between is the navigation increment while the sequential
+                # ICP factor is robust (ssm.icp_robust_c > 0: slam.yaml, sim_eval_fusion.yaml). A profile with
+                # icp_robust_c 0 would put the ICP factor first here (code review S5; not met today)
+                odo = [f for f in by_key.get(key, []) if f[1] == 'BetweenFactorPose2' and not f[5]
+                       and abs(f[2][-1] - f[2][0]) == 1]
+                hb.observe_keyframe(key, kf.dr_pose, t, hb.position_cov(
+                    model_of(odo[0][4], False) if odo and a.base == 'dump' else fg.odom_model))
         for _, kind, keys, meas, cov, robust in by_key.get(key, []):
-            model = model_of(cov, robust)
+            if kind == 'HeadingBiasPrior':      # a state-on dump: the bias prior (re-added above when on)
+                continue
+            if hb is not None and hb.state and (kind == 'HeadingBiasFactor' or (
+                    kind == 'PriorFactorPose2' and keys[0] > 0 and np.ndim(cov) == 1)):
+                fg.graph.add(hb.heading_factor(keys[0]))   # the unary heading prior -> the two-key factor
+                continue
+            if kind == 'HeadingBiasFactor':     # a state-on dump rebuilt without it: today's unary factor
+                kind = 'PriorFactorPose2'
+            # with the state a sequential relative motion (consecutive, 2-D covariance: sonar ICP, camera VO) enters
+            # as translation only, as FactorGraph.add_icp_factor (the navigation increment is 1-D: heading free)
+            model = model_of(cov, robust, translation_only=hb is not None and hb.state and kind == 'BetweenFactorPose2'
+                             and abs(keys[-1] - keys[0]) == 1 and np.ndim(cov) == 2)
             if bias_inc is not None and kind == 'PriorFactorPose2':
                 # start prior -> the biased start; heading-only priors -> the biased heading
                 meas = nav[keys[0]] if keys[0] == 0 else (meas[0], meas[1], meas[2] + bias_yaw(tk[keys[0]]))
@@ -246,6 +350,11 @@ def main():
         if a.base == 'odometry' and key > 0:
             fg.graph.add(gtsam.BetweenFactorPose2(
                 X(key - 1), X(key), gtsam.Pose2(*nav[k - 1]).between(gtsam.Pose2(*dr)), fg.odom_model))
+        if gs is not None and np.isfinite(gyro['h'][key]):   # the filter's increment before this keyframe's loop try
+            dL, de = gs.update(gyro['t'][key], gyro['h'][key], gyro['G'][key], gyro['V'][key])
+            fg.graph.add(theta_increment_factor(hb.key, dL, de))
+            if logf:
+                print(log_line(key, gs), file=logf, flush=True)
         fg.values.insert(X(key), init)
         fg.update_graph(kf)
         online.append(pose)
@@ -256,6 +365,8 @@ def main():
                 pr = lc.short_baseline(key, rng=np.random.default_rng(key))   # seeded: a rerun is identical
                 if pr is not None:
                     pairs.append((key,) + pr)
+        if hb is not None and hb.state and logf:   # as slam.py: Theta-hat after the keyframe (off: no line)
+            print(hb.log_line(key), file=logf, flush=True)
         p = fg.keyframes[-1].pose
         causal.append((p.x(), p.y(), p.theta()))
 
@@ -270,6 +381,86 @@ def main():
         calibrate(a.calibrate, lc, pairs, by_key, nav, tk, model_of)
     if a.camera_calibrate:
         calibrate_camera(a.camera_calibrate, camera, cam_cal, by_key, nav, tk, model_of)
+    if a.calibrate_loops:
+        calibrate_loops(a.calibrate_loops, lc, a.calibrate_boot)
+    return fg, lc
+
+
+def calibrate_loops(path, lc, n_boot):
+    """Cycle-NIS records of nearby sonar candidate pairs sharing no data, and the fitted scale (no ground
+    truth). Candidates = the run's sonar attempts whose overlap passes the final null pool (before the gate:
+    the gate's choice would bias the population). Each is registered again from its prediction moved by a
+    draw from its gate prior (seed = keys; the search keeps the module's own size), so a registration that
+    keeps its start shows in the cycle error. The pair of a: the candidate sharing no data with it nearest
+    in |i_b - i_a| + |j_b - j_a| (short_baseline's principle). Path covariances: the navigation model's
+    (core/heading_bias.py, with Theta and the DVL scale)."""
+    from types import SimpleNamespace
+    kfs, hb = lc.fg.keyframes, lc.heading_bias
+    cands = sorted({(i, j) for i, j, ov in lc.trace if lc.significant(ov)})
+    reg = {}
+
+    def register(i, j):
+        if (i, j) not in reg:
+            pred = kfs[j].pose.between(kfs[i].pose)
+            cov_rel = lc._prior_cov(j, i, pred, lc._cov(i))
+            cov_search = cov_rel if lc.search_prior else between_cov(pred, lc._cov(j), lc._cov(i))
+            source = lc.cloud(i, range(i - lc.source_frames + 1, i + 1))
+            target, tree = lc._target(j)
+            reg[(i, j)] = None
+            if len(source) >= 3 and len(target) >= 3:
+                rng = np.random.default_rng(i * 100003 + j)
+                start = pred.compose(gtsam.Pose2.Expmap(rng.multivariate_normal(np.zeros(3), cov_rel)))
+                f = overlap_fn(source, target, lc.rho, tree)
+                x, ov = lc.local_max(f, np.array([start.x(), start.y(), start.theta()]), cov_search)
+                reg[(i, j)] = (gtsam.Pose2(*x), lc.laplace_information(f, x, source), cov_rel, pred)
+        return reg[(i, j)]
+
+    ns = {c: SimpleNamespace(source_key=c[0], target_key=c[1], source='sonar') for c in cands}
+    recs, seen, mutual = [], set(), 0
+    for c in cands:
+        others = [b for b in cands if b != c and lc.independent_count([ns[c], ns[b]]) == 2]
+        if not others:
+            continue
+        b = min(others, key=lambda q: (abs(q[0] - c[0]) + abs(q[1] - c[1]), q))
+        if tuple(sorted((c, b))) in seen:   # mutual nearest: (b, a) is the inverse cycle of (a, b) — one pair
+            mutual += 1
+            continue
+        seen.add(tuple(sorted((c, b))))
+        ra, rb = register(*c), register(*b)
+        if ra is None or rb is None:
+            continue
+        (za, Ha, Pa, _), (zb, Hb, Pb, _) = ra, rb
+        (ia, ja), (ib, jb) = c, b
+        path_t, path_s = kfs[jb].pose.between(kfs[ja].pose), kfs[ia].pose.between(kfs[ib].pose)
+        e, E = pcm_error(za, zb, path_t, path_s)
+        recs.append(dict(a=[int(ia), int(ja)], b=[int(ib), int(jb)], e=np.asarray(e),
+                         Ae=se2_adjoint(E.inverse()), As=se2_adjoint(path_s.inverse()),
+                         At=se2_adjoint(za.compose(path_s).inverse()), Ha=Ha, Pa=Pa, Hb=Hb, Pb=Pb,
+                         Sps=hb.relative_cov(ia, ib, path_s), Spt=hb.relative_cov(jb, ja, path_t)))
+    res = dict(candidates=len(cands), pairs=len(recs), mutual_pairs_counted_once=mutual,
+               null_distinct=lc.null_distinct(), null_min=lc.null_min,
+               path_keyframes_target=[abs(r['a'][1] - r['b'][1]) for r in recs],
+               path_keyframes_source=[abs(r['a'][0] - r['b'][0]) for r in recs])
+    if recs:
+        s, med, info = fit_cycle_scale(recs, lc.box_k, grid=np.logspace(-4, 1, 26))
+        lo, hi, n_nan = cycle_scale_interval(recs, lc.box_k, lc.confidence, n_boot=n_boot)
+        res.update(scale=s, median_u_at_scale=med, records_used=info['n'], curve=info['curve'],
+                   failed=info.get('failed', ''), interval=[lo, hi], bootstrap_failed=n_nan, confidence=lc.confidence,
+                   identified=bool(np.isfinite(s) and lo > 1e-6 * (1 + 1e-9) and hi < 1e6 * (1 - 1e-9)),
+                   scale_chi2_3_median=fit_cycle_scale(recs, lc.box_k, pit=False)[0])
+    # check (report only): the first design's candidate NIS — innovation of the moved-start registration
+    # against the prediction with the gate prior — and the current short-baseline value
+    cand = [(gtsam.Pose2.Logmap(r[3].between(r[0])), r[1], r[2], r[2]) for r in reg.values() if r is not None]
+    if cand:
+        sc, mc, po = fit_cov_scale(cand, lc.box_k)
+        res.update(check_candidate_nis=dict(scale=sc, median_nis_at_scale=mc, median_nis_prediction_only=po,
+                                            n=len(cand)))
+    res['check_short_baseline_scale'] = lc.cov_scale
+    print('CALIBRATE_LOOPS', json.dumps({k: v for k, v in res.items() if k != 'curve'}), flush=True)
+    res['records'] = [{k: (np.asarray(v).tolist() if isinstance(v, np.ndarray) else v) for k, v in r.items()}
+                      for r in recs]
+    with open(path, 'w') as fh:
+        json.dump(res, fh, indent=1)
 
 
 def camera_source(a, kfs, nav, sig):

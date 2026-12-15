@@ -270,8 +270,12 @@ class CameraVOInput:
             cov = Ad @ cov @ Ad.T
         return (z, cov), res
 
-    def factor(self, t_kf: float, prev_key, key: int):
+    def factor(self, t_kf: float, prev_key, key: int, base_noise=None):
         """Call at every keyframe (the first only stores its features).
+
+        Args:
+            base_noise: covariance -> the noise model under the Cauchy kernel; None = the full Gaussian.
+                The node passes HeadingBiasModel.translation_only with the heading-bias state on.
 
         Returns:
             (gtsam.BetweenFactorPose2 X(prev_key) -> X(key), info dict) or (None, info dict).
@@ -301,7 +305,8 @@ class CameraVOInput:
             return None, info
         z, cov = meas
         noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Cauchy.Create(self.robust_c),
-                                               gtsam.noiseModel.Gaussian.Covariance(cov))
+                                               gtsam.noiseModel.Gaussian.Covariance(cov) if base_noise is None
+                                               else base_noise(cov))
         self.count['factors'] += 1
         # full covariance in the log: the GT-free scale calibration reads these lines
         info.update(z=(z.x(), z.y(), z.theta()), sd=tuple(np.sqrt(np.diag(cov))),

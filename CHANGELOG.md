@@ -188,6 +188,110 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **자이로 나침반 돌리기 — 방위 편향 Θ 를 루프 전에 배움 (`feat/heading-bias-gyro`, 12-15, krit `tracks/cov-consistency-v2.md`
+  §20–§23 · `cov-consistency.md` §4.16 · §4.17)**. 편향 상태(아래 항목)는 Θ 를 루프에서만 배워서, 첫 긴 루프 전에는 사전
+  그대로(σ 0.30°)였다. 나침반 편차는 지자기 오차라 자이로에 안 보인다 — 키프레임 사이 「AHRS 방위 증분 − 자이로 적분 요
+  증분」 이 편차의 변화와 자이로 자신의 오차의 합이므로 (B, C) 를 루프 없이 배울 수 있다. `heading_bias.gyro`(기본 false —
+  끄면 IMU 를 구독하지 않고 아무것도 만들지 않아 모든 결과가 전과 같다, 비트까지; `heading_bias.enable` 필요) 하나로 켠다.
+  - 새 모듈 `core/gyro_swing.py`: 별도 선형 가우스 칼만 필터(Joseph 꼴)가 y_k = h_k − G_k = ℓ_k + B sin h_k + C cos h_k + n_k 로
+    (B, C) 를 배우고, 키프레임마다 그 주변 정보 증분 (ΔΛ, Δη) 을 `LinearContainerFactor(HessianFactor)` 로 Θ 에 넣는다
+    (d 행은 0 — d 는 그래프 사전만). 넣은 인자의 합 = 필터의 주변이다. 자세 방위 사슬은 바꾸지 않는다.
+  - 잡음 모형: IMU 틈은 브라운 다리 적분 분산 v_i = q_i Δ_i³/12 + σ_w² Δ_i²/2(손 문턱 없음), 자이로 바이어스는 FI200P
+    0.5°/h 사전의 무작위 걸음(한 시간에 그만큼 퍼짐 — 걸음 세기는 가정). 상수마다 출처 등급(규격 · 데이터 · 가정)을 주석에 둠.
+    자이로 척도 계수는 상태가 아니다(연 출처에 값이 없음).
+  - `HessianFactor` 상수항 결함 고침: 상수항 0 이면 인자 오차가 최소 밖에서 음수라 GaussNewton 이 시작 오차 0 에서 곧바로
+    멈춘다(T-G2 실패로 드러남). 상수항 gᵀG⁺g — 오차 ≥ 0, 최소에서 0.
+  - 노드: `heading_bias.gyro` 가 켜지면 추측항법이 쓰는 `/{vehicle_name}/imu` 를 항법 그룹에서 구독해 `angular_velocity` 를
+    쌓고(`GyroKeyframeFeed`), 키프레임 처리에서 그래프 갱신 직전(루프 시도 앞 — 재생과 같은 자리)에 필터에 먹여 Θ 증분
+    인자를 더한다. 키프레임 stamp 앞뒤 IMU 표본 둘이 올 때까지 최대 1 s 기다리고(가정), 못 오면 그 키프레임은 증분 없이
+    지나간다(다음 키프레임 간격이 이어 받음, 경고 줄). 재생(`loop_closure_offline.py --gyro`, 표는
+    `scripts/gyro_keyframes_offline.py`)과 같은 `keyframe_table` · `GyroSwing` · `theta_increment_factor` 를 쓴다.
+  - 설계 녹화 결과(오프라인 재생, r1 · r2 × K = 1 · 4, 시드 0; `cov-consistency-v2.md` §23): (G0) K0 · K1 거짓 식별 없음,
+    (G1) 1 m 넘게 틀린 루프 네 판 모두 0(r1 K4 의 359→94 사라짐), (G2) K1 한도 안.
+
+    | 덤프 | 굳힌 설계(켬) | 켬 + 자이로 | 항법 |
+    |:--|:-:|:-:|:-:|
+    | r1 K1 | 0.163 | **0.074** | 0.256 |
+    | r2 K1 | 0.183 | **0.098** | 0.245 |
+    | r1 K4 | 1.100(틀린 루프 1) | **0.266** | 1.123 |
+    | r2 K4 | 1.074(루프 0) | **0.204** | 1.074 |
+
+    첫 루프 전에도 항법보다 낫다(r1 K1 0.044 대 0.137, r2 K4 키 410 전 0.205 대 1.061). 인과 평균 오차, m.
+  - **열린 실기 조건**(설계 녹화의 단서이기도 하다 — 편향 실현 하나, 추정 족 = 주입 족, 시뮬 자이로에 척도 오차 없음):
+    ① 실기 추측항법 방위의 출처 — TRAX2 지자기인지 FI200P INS 인지 모른다(나침반 편차는 지자기 방위에만 있다),
+    ② FI200P 의 원 자이로(`angular_velocity`) 가 따로 나오는지, 척도 계수 오차 · ARW(`IMU_RATE_SIGMA` 1.745e-5 rad/s 는
+    시뮬 장면 값) · 출력 꼴(순간값/증분각)을 모른다 — 척도 계수를 같이 풀면 r2 K4 반폭이 0.54° 로 넓어졌다(§21.5),
+    ③ 족 밖 편차(2 차 조화, 연철 · 수조의 자리별 자장 교란)와 DVL 요 어긋남을 넣지 않았다. 판정 입력(새 시드 · 새 녹화,
+    `cov-consistency.md` §4.17 J1 · J2)은 아직 돌지 않았다. 노드 배선은 단위 시험과 재생 동등성으로만 확인했고 실시간 실행은
+    아직이다. 노드는 추측항법과 같은 시각에 시작해야 한다(방위 기준 시각을 항법 첫 표본 stamp 로 잡음).
+
+- **방위 편향 상태와 루프 문의 정직한 사전 (`feat/heading-bias-cov`, 12-14, krit `tracks/cov-consistency-design.md`
+  §4 · §5)**. 추측항법이 규격의 4 배로 나쁜 판(`st3-r3k4`)에서 틀린 소나 루프 둘(1.83 · 2.23 m)이 χ² 문을 지났다. 문의
+  사전이 계통 방위 편향을 모르고, 그 폭 0.16 m 의 대부분이 첫 자세 사전을 두 번 센 값이었다(결합 상대 0.055–0.066 m).
+  `heading_bias.enable`(기본 false — 끄면 모듈을 만들지 않고 모든 길이 전과 같다) 하나로 켠다.
+  - 새 모듈 `core/heading_bias.py`(편향을 다루는 유일한 곳): Θ = [B, C, d](나침반 편차 1 차 조화 + 방위 표류)를
+    그래프 변수 하나(`b0`)로 두고 데이터시트 사전을 단다. 키프레임마다의 절대 방위 단항은 (X(k), Θ) 두 키 인자
+    r = wrap(θ_k − ψ^m_k) + g_kᵀΘ 로 바뀐다(`LinearContainerFactor`, 파이썬 되부름 없음; Θ = 0 이면 지금 인자와 같다).
+    DVL 척도는 상태가 아니라 문의 consider 항이다.
+  - 루프 문의 사전 Σ_rel = T(Σ_odo + Σ_chain + Σ_s + G P_Θ Gᵀ)Tᵀ(i 틀): 노드가 넣은 증분 공분산 · 방위 사슬 · DVL 척도 ·
+    편향을 키프레임 접두 합으로 쌍마다 O(1). 항법만 그래프의 `gtsam.Marginals` 결합 상대와 Frobenius 1e-4 안(T18).
+    이 사전은 χ² 문 · E[ov] · 측정 공분산의 상자 상한에만 쓰고, 정합 탐색 단체와 귀무 탐색은 지금의 독립 합 그대로다
+    (검토 F2: 기제는 「탐색이 못 갔다」 가 아니라 「갔는데 문이 막았다」).
+  - 켬에서 `kf.cov` 는 Θ 로 조건부한 주변(Σ_xx − Σ_xΘ Σ_ΘΘ⁻¹ Σ_Θx)이라 단체 · 귀무 탐색 · 발행 공분산의 뜻이 오늘과
+    같다. 파이썬 ISAM2 에 결합 주변이 없어 ISAM2 선형화 지점에서 `gtsam.Marginals` 를 키프레임마다 한 번 푼다
+    (`ponytail:` 주석 — O(N), 실제 409 키프레임 그래프에서 키프레임당 0.8 → 7.7 ms). 그 풀이가 실패하면 ISAM2 의
+    주변(Θ 몫을 담아 보수 쪽)을 쓰고 센다(경고 줄, `[HBIAS] … fallback=`).
+  - **Θ 는 루프와 사전에서만 배운다 — 켬이면 연속 상대 운동 인자는 이동만(12-15, 코드 검토 R1 을 되돌림, lead 결정
+    krit `cov-consistency.md` §4.8).** 12-14 에는 노드 그래프의 연속 ICP Pose2 인자(회전 포함)가 선회마다 루프 전에도
+    B · C 를 알렸다(R1 「받아들임」). 진단에서 그 회전이 계통 오차를 가졌다: 잔디깎이 덤프 r1 · r2 K = 1, r1 K = 4 의 선회에서
+    소나 ICP 는 참 회전의 88–90 % 만 재고(오차/σ 중앙 1.2–1.3, 가우스 0.67 — 정답은 채점에만), 정답 없이 덤프만으로도
+    90° 남짓 선회마다 ICP 와 AHRS 방위 변화의 차가 중앙 9–10° 로 나침반 편차가 1σ 에서 설명할 수 있는 0.43° 의 20 배가
+    넘는다. 켬의 Θ̂ 가 그 오차를 따라 참 편향의 2–5 배로 가서 돌아오는 줄 전체를 0.5–0.9° 돌렸다(r1 K = 1 루프 없는 재생:
+    평균 위치 오차 끔 0.246 · 켬 0.546 m, 항법 0.256). 이제 켬이면 `FactorGraph.add_icp_factor` 의 순차 길(루프가 아닌
+    것)과 카메라 VO(`CameraVOInput.factor(..., base_noise=)`, 노드가 넘김)가 `HeadingBiasModel.translation_only` 를
+    쓴다 — 회전을 주변화한 이동 블록의 정밀도 Σ_tt⁻¹(x · y 상관 유지; 오도메트리의 `position_only_precisions` 는 대각만이라
+    다시 쓰지 않음), 방위 행 · 열 0, Cauchy 핵은 그대로. 같은 키프레임 틀에서 잰 상대 이동이라 방위를 알리지 못한다. 루프
+    인자는 회전을 그대로 둔다. 끔은 바뀌지 않는다(T1 골든). 그래서 「루프 전 Θ̂ = 0 · P_Θ = 사전」 이 노드 그래프에서도
+    다시 성립한다(r1 K = 1 · K = 4 덤프, 루프 모듈 끔: Θ̂ 1e-16 대, 키별 켬 − 끔 xy 최대 10 · 11 mm, 평균 위치 오차 켬 0.257
+    · 1.124 대 끔 0.246 · 1.114 m — K = 4 에서 R1 이 루프 전에 주던 0.733 m 는 이 경로 · 시드의 우연이라 버림).
+    `kf.cov` 는 끔과 1e-9 로 같지는 않으나(끔은 ICP 회전을 담음) 같은 크기다. `[HBIAS]` 줄은 그대로 — 이제 루프가 Θ̂ 를
+    옮기는 때를 보여 준다.
+    - 덤프: 방위가 빠진 인자는 `[[Σ_tt, 0], [0, inf]]` 로 적는다(`loop_closure.translation_only_record`; `robust_parts`
+      는 Cauchy 상수도 그대로 읽음). 재생(`scripts/loop_closure_offline.py`)은 무한 방위 분산을 보면 같은 인자를 다시
+      짓고, `--heading-bias state` 이면 끔 덤프의 연속 인자(연속 키, 2 차원 공분산: 소나 ICP · 카메라 VO)를 같은 꼴로
+      바꾼다. 켬 덤프를 `--heading-bias` 없이 재생해도 그 인자는 이동만이다(회전이 덤프에 없음).
+    - 시험: `test_search_cov_with_icp_rotations`(T28-ICP)는 이 결정을 단언하도록 바꿈 — 켬의 연속 ICP 인자의 방위 정보 0,
+      루프 없이 Θ̂ = 0 · P_Θ = 사전 · 키프레임 방위 = 항법 방위. 새 불변식 `test_icp_rotation_bias_does_not_move_theta`
+      (편차 없는 항법 + 선회를 88 % 만 재는 ICP: 켬의 Θ̂ 는 사전 평균, 자세는 끔과 작은 차 안 — 508f72c 에서는 실패),
+      `test_sequential_factor_translation_only_dump_and_replay`(노드 · 덤프 · 재생 네 길).
+  - PCM 이 고른 클리크를 넣기 전 결합 χ² 지킴이: 새 루프 N 개의 예측 오차를 PCM 의 결합 주변(공유 Θ · 경로 교차항) +
+    DVL 척도 블록 + 측정 공분산으로 χ²₃ₙ(`loop.confidence`) 검정. 못 지나면 PCM 순서의 다음 클리크, 다 못 지나면 이번엔
+    넣지 않는다(lead 결정 4). 결합 주변이 실패하면 모듈의 블록 꼴(겹친 구간 오도메트리 · Θ · 척도 교차, 방위 사슬 교차는
+    뺌 — 맞는 묶음을 떨어뜨리는 쪽)으로. 계수 `guard_reject` · `guard_blocked`, 줄 `[LOOP] guard`.
+  - 켬일 때만 `[LOOP]` 줄에 `ss=`(탐색 단체의 σ) · `null_src=`(귀무 원천 수)를 더한다. 덤프는 `HeadingBiasPrior` ·
+    `HeadingBiasFactor` 기록을 남긴다.
+  - `scripts/loop_closure_offline.py`: `--heading-bias state|consider`(consider = 사전 고정 B1 비교), 끔 덤프의 방위
+    단항을 두 키 인자로 바꿔 짓기, `--heading-bias-prior-k`(K 배 사전, 보고만), 반사실 `--no-joint-guard` ·
+    `--sonar-tolerance` · `--search-prior`, `--calibrate-loops`(데이터를 공유하지 않는 가장 가까운 소나 후보 짝의 순환
+    NIS — 상자 상한에 걸린 방향의 소멸자 부분공간에서 PIT 중앙 0.5, 부트스트랩 구간, 처음 판 후보 NIS 는 점검으로만;
+    상호 최근접 짝은 한 번만 세고, 맞춘 배율에서 쓴 기록 수를 적고, 모든 기록이 상한에 걸려 0.5 를 가로지르지 못하면
+    배율 NaN · 「식별 안 됨」 으로 적는다). 사전 σ 기본값은 `config/slam.yaml` 에서 읽는다(출처 한 곳).
+    `main(argv)` 가 (그래프, 루프 모듈)을 돌려준다. 기본 인자의 동작은 그대로다.
+  - 설정: `config/slam.yaml` 에 `heading_bias` 블록(enable false, 사전 σ 셋과 출처 — TRAX2 제품 안내서 0.3° rms(A),
+    FI200P < 0.5°/h(C, 과제 문서), Pathfinder ±0.2 %(A)). 노드의 선언 기본값은 NaN 이라 어느 프로파일도 주지 않은 σ 는
+    켤 때 멈추고, 0 은 값이다(표류 없음 · 척도 항 없음). 켬 프로파일 `config/heading_bias_spec.yaml` 은 기능만 켠다 —
+    `loop.covariance_scale` 을 싣지 않아 다른 프로파일(예: `real_bag_overrides.yaml`)의 값을 덮지 않는다. 이 상태의
+    배율은 r1 · r2 덤프의 `--calibrate-loops`(부트스트랩 기본 2000 — 0.99 에서 꼬리마다 약 10 표본)로 맞춘 뒤 판에
+    명시적으로 주고, 노드는 켬일 때 시작 로그 한 줄 `[HBIAS] config … loop.covariance_scale=` 로 쓴 값을 남긴다(끔은
+    새 줄 없음).
+  - 시험(설계 §5 번호): `test_heading_bias.py`(T3 · T4 · T5 · T6 · T7 · T12 · T13 · T17 · T18 · T19 · T21 · T26 · T28 ·
+    T28-ICP · ICP 회전 편향 불변식 · Marginals 실패 대체; T12 는 `core/` · `nodes/` 전부와 재생 스크립트의 `--nav-bias` 밖을 본다),
+    `test_loop_heading_bias.py`(T1 — 09efee0 에서 뜬 끔 골든 `test/data/heading_bias_off_golden.json`, T15 · T22 · T23 ·
+    T24 · T25 · T27 · 연속 인자 덤프 · 재생). 09efee0 에 시험만 얹으면 T1 · T12 · T19 만 통과하고 나머지는 실패한다.
+  - 남은 것: T2(실제 덤프의 끔 재생 비트 같음)는 서버에서 따로, T9 · T14 · T16 · T20 · T29(덤프 재생 하네스)와
+    `loop.covariance_scale` 맞춤은 코드 검토 뒤 lead 가 띄운다. 사전 불일치(규격보다 나쁜 센서)는 이 설계가 풀지 못한다
+    — 적응 잡음 눈금은 다음 설계 거리.
+
 - **카메라를 루프 모듈의 둘째 원천으로 (12-08, 운영자 「카메라도 중요함」)**. 평평한 바닥에서 소나가 점을 다시 보지
   못해 닫지 못하는 재방문을 카메라가 바닥 무늬로 닫는다(`core/camera_place_recognition.py`, ROS 연결
   `core/camera_loop_input.py`). 따로 켜는 스위치는 없다 — 루프 모듈이 만들어지고(`loop.enable`, slam 모드) 항법이
