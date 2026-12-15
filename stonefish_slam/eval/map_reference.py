@@ -461,9 +461,11 @@ def height_field_scores(map_top, true_top, gt_seabed, labels, count, resolution,
     `hollow` = (V - listed) / listed is the 2.5D fill's own share against the listed solid (water under a sphere or a
     lying pipe, partial footprint cells): a property of the shape and the grid, not of the map, so it is reported and
     not scored. `bias` = sum (h_map - h_true) * cell / V is the signed part (+ = too high).
+    An object with no true height-field volume (V = 0: no footprint column, or none above the seabed) has nothing to
+    score: its entries are NaN and the mean is over the others; so is `hollow` where the listed volume is 0.
 
     Returns:
-        dict: 'M1b_prime' (mean over objects), 'objects', 'bias', 'hollow' (None without `listed`),
+        dict: 'M1b_prime' (mean over the scored objects), 'objects', 'bias', 'hollow' (None without `listed`),
         'observed_fraction'.
     """
     cell = resolution * resolution
@@ -473,12 +475,14 @@ def height_field_scores(map_top, true_top, gt_seabed, labels, count, resolution,
     for k in range(1, count + 1):
         f = labels == k
         V = float(ht[f].sum() * cell)
-        acc.append(1.0 - float(np.abs(hm[f] - ht[f]).sum() * cell) / V)
-        bias.append(float((hm[f] - ht[f]).sum() * cell) / V)
+        acc.append(1.0 - float(np.abs(hm[f] - ht[f]).sum() * cell) / V if V > 0 else float('nan'))
+        bias.append(float((hm[f] - ht[f]).sum() * cell) / V if V > 0 else float('nan'))
         seen.append(float(np.isfinite(np.asarray(map_top)[f]).sum() / max(1, f.sum())))
         if listed is not None:
-            hollow.append((V - float(listed[k - 1])) / float(listed[k - 1]))
-    return {'M1b_prime': float(np.mean(acc)) if acc else float('nan'), 'objects': acc, 'bias': bias,
+            L = float(listed[k - 1])
+            hollow.append((V - L) / L if L > 0 else float('nan'))
+    scored = [a for a in acc if np.isfinite(a)]
+    return {'M1b_prime': float(np.mean(scored)) if scored else float('nan'), 'objects': acc, 'bias': bias,
             'hollow': hollow if listed is not None else None, 'observed_fraction': seen}
 
 
