@@ -191,6 +191,10 @@
                              # shares no data with, innovation against the navigation alone, median NIS =
                              # median chi2_3). eval-a-r1 0.038, eval-a-r2 0.038, eval-b-r1 0.059, pooled 0.041
       dump_path: ''          # file to append keyframes + factors to, for scripts/loop_closure_offline.py
+      local_uniqueness:      # core/loop_local_uniqueness.py: a sonar registration that a rival peak of its overlap inside
+                             # the gate's region fits clearly better (one-sided exact McNemar on the per-point overlap
+                             # indicators, level 1 - confidence) is rejected as a gate failure. Off: nothing changes
+        enable: false
       camera:                # second loop source (core/camera_place_recognition.py, core/camera_loop_input.py):
                              # bag-of-words retrieval, bird's-eye floor registration, inlier-count null.
                              # Idle when no image arrives (the loop module then runs on the sonar alone)

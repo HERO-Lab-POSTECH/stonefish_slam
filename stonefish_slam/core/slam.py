@@ -189,6 +189,7 @@ class SLAMNode(Node):
         self.declare_parameter('loop.null_per_attempt', 5)
         self.declare_parameter('loop.covariance_scale', 0.041)
         self.declare_parameter('loop.dump_path', '')  # '' = off; LoopClosure.dump
+        self.declare_parameter('loop.local_uniqueness.enable', False)  # core/loop_local_uniqueness.py
         self.declare_parameter('pose_refresh_window', 10)
 
         # Mapping parameters (slam.yaml: mapping section)
@@ -530,6 +531,7 @@ class SLAMNode(Node):
                 null_per_attempt=self.get_parameter('loop.null_per_attempt').value,
                 cov_scale=self.get_parameter('loop.covariance_scale').value,
                 dump_path=self.get_parameter('loop.dump_path').value,
+                local_uniqueness=self.get_parameter('loop.local_uniqueness.enable').value,
                 log=self.get_logger().info)
         self.get_logger().info(f"Loop closure: {self.loop_closure is not None}")
 

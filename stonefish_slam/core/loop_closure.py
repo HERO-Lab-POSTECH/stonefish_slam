@@ -80,6 +80,7 @@ from scipy.optimize import brentq, minimize
 from scipy.spatial import cKDTree
 from scipy.stats import chi2
 
+from stonefish_slam.core.loop_local_uniqueness import local_uniqueness as _local_uniqueness
 from stonefish_slam.utils.conversions import X
 
 _log = logging.getLogger('LoopClosure')
@@ -412,6 +413,10 @@ class LoopClosure:
             ready(), p_value(n), critical(), significant(n), precise(cov) (the measurement can meet
             the loop tolerance at the confidence level). A keyframe without a camera entry is
             no camera candidate. attach_camera() sets it after construction (the node).
+        local_uniqueness: a sonar registration that passed the gate is also tested against the rival peaks of
+            its overlap inside the gate's region (core/loop_local_uniqueness.py); one a rival beats at the
+            module's own level, 1 - confidence, is rejected like a gate failure. False (the node's
+            ``loop.local_uniqueness.enable`` default) = every path as before. The camera's candidates are not tested.
         dump_path: if set, every keyframe (stamp, odometry pose, points, altitude, sonar image)
             and every factor pushed to ISAM2 is appended to this file (pickle records), so the
             graph can be rebuilt offline and loop-closure variants compared on identical input
@@ -422,8 +427,9 @@ class LoopClosure:
                  min_pcm: Optional[int] = None, pcm_window: int = 20, source_frames: int = 5,
                  null_per_attempt: int = 5, cov_scale: float = 1.0,
                  log: Optional[Callable[[str], None]] = None,
-                 dump_path: str = '', camera=None):
+                 dump_path: str = '', camera=None, local_uniqueness: bool = False):
         self.fg = fg
+        self.local_uniqueness = bool(local_uniqueness)
         self.camera = camera
         self.cam_sector, self.cam_samples, self.cam_pending, self.cam_left = {}, {}, [], []
         self.loc = localization
@@ -1065,6 +1071,12 @@ class LoopClosure:
                 return False
         cov = self.peak_cov(f, x, source, ctx.cov_rel)
         d2, ok = self._gate(ctx, z, cov)
+        if ok and self.local_uniqueness:
+            blocked, (p_rival, n01, n10), n_rival = _local_uniqueness(self, ctx, z, cov, source, target, tree,
+                                                                      1.0 - self.confidence)
+            self.log(f"[LOOPUNIQ] key={i} tgt={j} src_t={ctx.src_t:.3f} tgt_t={ctx.tgt_t:.3f} reject={int(blocked)} "
+                     f"cand={n_rival} p={p_rival:.2e} n01={n01} n10={n10} z={z.x():.3f},{z.y():.3f},{z.theta():.4f}")
+            ok = not blocked   # counted and logged below as a gate reject
         zs += f" sz={np.sqrt(cov[0, 0]):.3f},{np.sqrt(cov[1, 1]):.3f},{np.sqrt(cov[2, 2]):.4f}"
         if not ok:
             self.counters['gate_reject'] += 1
