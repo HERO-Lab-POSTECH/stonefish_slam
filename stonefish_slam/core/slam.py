@@ -16,7 +16,7 @@ from tf2_ros import TransformBroadcaster
 import cv_bridge
 from nav_msgs.msg import Odometry
 from message_filters import Subscriber
-from sensor_msgs.msg import PointCloud2, Image, CompressedImage, Range
+from sensor_msgs.msg import PointCloud2, Image, CompressedImage, Imu, Range
 from visualization_msgs.msg import Marker
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from octomap_msgs.msg import Octomap
@@ -183,6 +183,9 @@ class SLAMNode(Node):
         self.declare_parameter('heading_bias.deviation_sigma', float('nan'))
         self.declare_parameter('heading_bias.drift_sigma', float('nan'))
         self.declare_parameter('heading_bias.scale_sigma', float('nan'))
+        # Gyro compass swing (core/gyro_swing.py): learns B, C from /{vehicle_name}/imu's angular_velocity before
+        # any loop. Needs heading_bias.enable. Off: no subscription, nothing built, every result as before.
+        self.declare_parameter('heading_bias.gyro', False)
         default_icp_config = os.path.join(
             get_package_share_directory('stonefish_slam'), 'config', 'icp.yaml')
         self.declare_parameter('icp_config', default_icp_config)
@@ -534,6 +537,17 @@ class SLAMNode(Node):
                 f"scale_sigma={self.get_parameter('heading_bias.scale_sigma').value} "
                 f"odom_heading_sigma={self.odom_heading_sigma} "
                 f"loop.covariance_scale={self.get_parameter('loop.covariance_scale').value}")
+        self._gyro = None
+        if self.get_parameter('heading_bias.gyro').value:
+            if self.fg.heading_bias is None:
+                raise ValueError("heading_bias.gyro needs heading_bias.enable (the filter feeds Theta)")
+            from stonefish_slam.core.gyro_swing import GyroKeyframeFeed
+            self._gyro = GyroKeyframeFeed(
+                self.fg.heading_bias.key,
+                deviation_sigma=float(self.get_parameter('heading_bias.deviation_sigma').value),
+                drift_sigma=float(self.get_parameter('heading_bias.drift_sigma').value),
+                heading_sigma=self.odom_heading_sigma)
+            self.get_logger().info("[GYRO] config heading_bias.gyro=True")
 
         self.fg.pose_refresh_window = self.get_parameter('pose_refresh_window').value
 
@@ -857,6 +871,14 @@ class SLAMNode(Node):
         self._input_topics = [('sonar', sonar_image_topic, input_qos_profile),
                               ('navigation', odom_topic, input_qos_profile),
                               ('altitude', altitude_topic, input_qos_profile)]
+        # The IMU the dead reckoning already reads (core/gyro_swing.py): read only with heading_bias.gyro, in the
+        # navigation group — a keyframe waits for its IMU samples in the keyframe group's thread.
+        if self._gyro is not None:
+            imu_topic = f'/{vehicle_name}/imu'
+            self.imu_sub = self.create_subscription(
+                Imu, imu_topic, self._gyro.add_imu, input_qos_profile, callback_group=navigation_group)
+            self._input_topics.append(('imu', imu_topic, input_qos_profile))
+            self.get_logger().info(f"Subscribing to IMU (gyro compass swing): {imu_topic}")
 
         # Keyframe processing (FFT, scan matching, graph, loop closure, maps, publishing) runs in a
         # callback group of its own: the sonar callback queues a chosen keyframe and triggers this
@@ -1942,6 +1964,16 @@ class SLAMNode(Node):
                     self.fg.graph.add(f)
                 self.get_logger().info(f"[INSTR] camvo key={key} added={f is not None} " +
                                        ' '.join(f'{k}={v}' for k, v in info.items()))
+
+            # Gyro compass swing: the filter's (B, C) increment on Theta, before this keyframe's loop try
+            # (the offline replay's place too). The navigation's first stamp is where dead reckoning zeroes its heading.
+            if self._gyro is not None and self._nav_inbox.first_ns is not None:
+                line = self._gyro.add_keyframe(self.fg.graph, self.fg.current_key, frame.time.sec + frame.time.nanosec * 1e-9,
+                                              self._nav_inbox.first_ns * 1e-9)
+                if line is None:
+                    self.get_logger().warn(f"[GYRO] key={self.fg.current_key}: no gyro increment (IMU samples missing)")
+                else:
+                    self.get_logger().info(line)
 
             # Update factor graph
             self.fg.update_graph(frame)

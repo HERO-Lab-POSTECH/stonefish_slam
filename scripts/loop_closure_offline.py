@@ -78,6 +78,7 @@ from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition
                                                            fit_camera_covariance, ground_residuals, load_null_prior)
 from stonefish_slam.core.loop_closure import (LoopClosure, between_cov, cycle_scale_interval, fit_cov_scale,
                                               fit_cycle_scale, overlap_fn, pcm_error, se2_adjoint)
+from stonefish_slam.core.gyro_swing import FI200P_BIAS_SIGMA, GyroSwing, log_line, theta_increment_factor
 from stonefish_slam.core.scan_match_covariance import random_walk_covariance
 from stonefish_slam.core.visual_odometry import CameraRig
 from stonefish_slam.utils.conversions import X
@@ -174,6 +175,11 @@ def main(argv=None):
     ap.add_argument('--heading-bias-prior-k', type=float, default=1.0,
                     help='multiplies the deviation and drift sigmas (report-only runs; judging = 1)')
     ap.add_argument('--no-joint-guard', action='store_true')
+    ap.add_argument('--gyro', default='',
+                    help='per-keyframe gyro table (scripts/gyro_keyframes_offline.py): the compass-swing filter '
+                         '(core/gyro_swing.py) adds its (B, C) information increments to Theta (needs --heading-bias state)')
+    ap.add_argument('--gyro-bias-sigma', type=float, default=FI200P_BIAS_SIGMA,
+                    help='gyro bias bound, rad/s (FI200P < 0.5 deg/h, project document, C)')
     ap.add_argument('--sonar-tolerance', type=float, default=None)
     ap.add_argument('--search-prior', action='store_true')
     ap.add_argument('--calibrate-loops', default='', help='CAL.json: cycle-NIS fit of the loop covariance scale')
@@ -254,6 +260,14 @@ def main(argv=None):
                               float(np.sqrt(start[0][2][2])) if start else float(sig(a.prior)[2]),
                               state=a.heading_bias == 'state')
         fg.heading_bias = hb
+    gs = gyro = None
+    if a.gyro:
+        assert hb is not None and hb.state, '--gyro needs --heading-bias state'
+        gyro = np.load(a.gyro)
+        assert len(gyro['t']) == len(kfs) and np.allclose(gyro['t'], [kfs[k][2] for k in sorted(kfs)], atol=1e-6), \
+            'gyro table keyframes differ from the dump'
+        gs = GyroSwing(dev, drift, a.gyro_bias_sigma, hb.sigma_psi)
+        print('gyro', a.gyro, 'bias sigma', a.gyro_bias_sigma, 'rate sigma', float(gyro['rate_sigma']), flush=True)
     tilt, vfov, hfov, rmin, rmax = sig(a.sonar)
     logf = open(a.log, 'w') if a.log else None
     lc = None
@@ -336,6 +350,11 @@ def main(argv=None):
         if a.base == 'odometry' and key > 0:
             fg.graph.add(gtsam.BetweenFactorPose2(
                 X(key - 1), X(key), gtsam.Pose2(*nav[k - 1]).between(gtsam.Pose2(*dr)), fg.odom_model))
+        if gs is not None and np.isfinite(gyro['h'][key]):   # the filter's increment before this keyframe's loop try
+            dL, de = gs.update(gyro['t'][key], gyro['h'][key], gyro['G'][key], gyro['V'][key])
+            fg.graph.add(theta_increment_factor(hb.key, dL, de))
+            if logf:
+                print(log_line(key, gs), file=logf, flush=True)
         fg.values.insert(X(key), init)
         fg.update_graph(kf)
         online.append(pose)
