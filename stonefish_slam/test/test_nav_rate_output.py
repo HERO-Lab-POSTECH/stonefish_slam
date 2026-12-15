@@ -191,8 +191,13 @@ def test_the_navigation_reader_runs_in_a_callback_group_of_its_own():
     # the group's only other member is the altimeter (cheap; test_keyframe_choice.py)
     members = [n for n in ast.walk(func) if isinstance(n, ast.keyword) and n.arg == "callback_group"
                and ast.unparse(n.value) == "navigation_group"]
-    assert len(members) == 2 and "self._altitude_callback, input_qos_profile, callback_group=navigation_group" \
-        in ast.unparse(func)
+    # With heading_bias.gyro on, the IMU callback shares the group too: a keyframe waits for its IMU samples
+    # inside the feed's lock, at most about 7.6 ms per keyframe (900 s recording). Off: not subscribed.
+    gyro = [n for i in ast.walk(func) if isinstance(i, ast.If) and ast.unparse(i.test) == "self._gyro is not None"
+            for n in ast.walk(i) if isinstance(n, ast.keyword) and n.arg == "callback_group"
+            and ast.unparse(n.value) == "navigation_group"]
+    assert len(members) - len(gyro) == 2 and len(gyro) == 1 \
+        and "self._altitude_callback, input_qos_profile, callback_group=navigation_group" in ast.unparse(func)
     readers = [n for n in ast.walk(func) if isinstance(n, ast.Call)
                and (getattr(n.func, "id", None) == "Subscriber" or getattr(n.func, "attr", None) == "create_subscription")
                and "odom_topic" in [ast.unparse(a) for a in n.args]]
