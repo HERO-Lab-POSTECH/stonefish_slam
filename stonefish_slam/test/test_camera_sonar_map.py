@@ -657,6 +657,106 @@ def test_seabed_obstacle_mask_scores_a_perfect_map_one_where_the_ball_fold_overf
     assert old["f1"] < new["f1"] and old["area_accuracy"] < new["area_accuracy"]   # relief and partial cells
 
 
+def _signed_distance_map(grid_mod, top, lower, upper, res, linear):
+    """A perfect signed-distance map of a NED top field: W = 1, F = clip(distance / res) or its sign (outside at or
+    above the surface)."""
+    g = grid_mod.SignedDistanceGrid(lower, upper, res)
+    zc = (np.arange(g.shape[2]) + g.key_min[2] + 0.5) * res
+    fin = np.isfinite(top)
+    g.weight[fin] = 1.0
+    zs = np.where(fin, top, 0.0)[:, :, None]
+    F = np.clip((zs - zc) / res, -1.0, 1.0) if linear else np.where(zc <= zs, 1.0, -1.0)
+    g.weighted[...] = F * g.weight
+    return g
+
+
+def test_m1b_prime_scores_a_perfect_map_one_and_falls_with_every_top_error(mods):
+    """M1b' (tracks/map-m1.md 15.33): on the true seabed, read at the zero crossing, a perfect signed-distance map
+    scores 1 on every object, and moving its tops by +delta, -delta or a random +-delta per column lowers every object
+    strictly with delta. The old M1b sums the columns before comparing, so random column errors cancel in it (and on the
+    evaluation world a lower top offsets the 2.5D overfill of shapes with water under them, 15.30)."""
+    ref, grid = mods["ref"], mods["grid"]
+    res = 0.3
+    lower, upper = (-12.0, -12.0, 7.5), (12.0, 12.0, 11.1)
+    sea = lambda x, y: 10.0 + 0.45 * np.sin(2 * np.pi * x / 30.0) * np.cos(2 * np.pi * y / 26.0)
+    g = np.arange(-12.0, 12.0 + 1e-9, 0.2)
+    X, Y = np.meshgrid(g, g, indexing='ij')
+    V = np.c_[X.ravel(), Y.ravel(), sea(X, Y).ravel()]
+    idx = np.arange(len(g) ** 2).reshape(len(g), len(g))
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
+    terrain = V[np.r_[np.c_[a, b, c], np.c_[a, c, d]]]
+    objects, listed = [], []
+    for (v, f), R, xy, half_height, volume in (
+            (ref.box_mesh((2.0, 1.0, 1.0)), _rot(0.35), (-6.0, -6.0), 0.5, 2.0),
+            (ref.sphere_mesh(0.6), _rot(0.0), (3.75, 6.5), 0.6, 4 / 3 * np.pi * 0.6 ** 3),
+            (ref.cylinder_mesh(0.3, 3.0), _rot(0.6, np.pi / 2), (0.0, -4.0), 0.3, np.pi * 0.09 * 3.0)):
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = (xy[0], xy[1], sea(*xy) - half_height)
+        objects.append(ref.place_mesh(v, f, 1.0, T))
+        listed.append(volume)
+    tris = np.concatenate([terrain] + objects)
+    probe = grid.SignedDistanceGrid(lower, upper, res)
+    key_min, shape = probe.key_min, probe.shape
+    gt_top = ref.column_top(ref.sample_surface(tris, 100.0), key_min[:2], shape[:2], res)
+    gt_seabed = ref.column_top(ref.sample_surface(terrain, 100.0), key_min[:2], shape[:2], res)
+    labels = ref.footprint_labels(objects, key_min[:2], shape[:2], res)
+    fp = labels > 0
+    true_top = ref.column_centre_top(tris, fp, key_min[:2], res)
+    assert np.isfinite(true_top[fp]).all()
+    field = np.where(fp, true_top, gt_top)
+
+    def new(shift):
+        top = ref.zero_crossing_top(_signed_distance_map(grid, np.where(fp, field + shift, field), lower, upper, res,
+                                                         True))
+        return ref.height_field_scores(top, true_top, gt_seabed, labels, 3, res, listed)
+
+    def old(shift):
+        occ = _signed_distance_map(grid, np.where(fp, field + shift, field), lower, upper, res, False).occupied()
+        top = np.where(occ.any(axis=2), (np.argmax(occ, axis=2) + key_min[2] + 0.5) * res, np.nan)
+        return ref.volume_accuracy(ref.height_volumes(top, ref.seabed_from_top(top, 7.5, res), labels, 3, res),
+                                   listed)[0]
+
+    perfect = new(0.0)
+    assert perfect["objects"] == pytest.approx([1.0, 1.0, 1.0], abs=1e-9)
+    signs = np.where(np.random.default_rng(0).random(shape[:2]) < 0.5, -1.0, 1.0)
+    for shift in (lambda e: -e, lambda e: e, lambda e: e * signs):          # NED: up, down, +- per column
+        runs = [new(shift(e))["objects"] for e in (0.0, 0.1, 0.2, 0.3)]
+        assert np.all(np.diff(np.array(runs), axis=0) < 0)
+    # the old M1b lets column errors cancel: a whole voxel up or down at random moves it far less than M1b' falls
+    assert np.all(np.abs(old(0.3 * signs) - old(0.0)) < 1.0 - np.array(new(0.3 * signs)["objects"]))
+
+
+def test_false_obstacles_count_zero_on_a_perfect_map_and_one_per_floating_voxel(mods):
+    """false_obstacles (tracks/map-m1.md 15.33): map tops more than dh0 above the true scene top. A perfect map has
+    none; one floating 'inside' voxel between observed outside voxels (15.32: a false stereo match at the vehicle's
+    depth) adds exactly one, in the region only when it lies in the region."""
+    ref, grid = mods["ref"], mods["grid"]
+    res = 0.3
+    lower, upper = (-6.0, -6.0, 0.0), (6.0, 6.0, 11.1)
+    probe = grid.SignedDistanceGrid(lower, upper, res)
+    key_min, shape = probe.key_min, probe.shape
+    xs, ys = probe.column_centers()
+    gt_top = 10.0 + 0.2 * np.sin(xs[:, None] / 2.0) * np.cos(ys[None, :] / 3.0)
+    gt_top[15:22, 18:25] -= 1.2                                              # a box standing 1.2 m
+    region = (np.abs(xs)[:, None] <= 3.0) & (np.abs(ys)[None, :] <= 3.0)
+
+    def scores(floater=None):
+        g = _signed_distance_map(grid, gt_top, lower, upper, res, False)
+        if floater is not None:
+            i, j = floater
+            k = int(np.floor((gt_top[i, j] - 5.0) / res)) - key_min[2]
+            g.weighted[i, j, k] = -1.0
+        occ = g.occupied()
+        top = np.where(occ.any(axis=2), (np.argmax(occ, axis=2) + key_min[2] + 0.5) * res, np.nan)
+        s = ref.false_obstacle_scores(top, gt_top, res, region)
+        return s["region"]["count"], s["grid"]["count"]
+
+    assert scores() == (0, 0)
+    assert scores((20, 20)) == (1, 1)                                       # inside the region
+    assert scores((2, 2)) == (0, 1)                                         # outside it
+
+
 # ----------------------------------------------------------------------------- default representation
 
 

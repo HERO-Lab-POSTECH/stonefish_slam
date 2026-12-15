@@ -582,6 +582,9 @@ def evaluate(args):
     else:               # M1 truth = structures split from the height field (4.1)
         labels, count, _ = ref.structures(gt_top, gt_seabed, args.min_height, region)
         truths = ref.true_volumes(gt_top, gt_seabed, labels, count, res)
+    # M1b' truth (tracks/map-m1.md 15.33): the scene's top where the vertical line through each footprint column's
+    # centre meets the mesh, the height a signed-distance grid resolves in that column (scoring only)
+    true_centre_top = ref.column_centre_top(tris, labels > 0, key_min[:2], res)
     in_region = lambda p: p[(p[:, 0] >= region_lo[0]) & (p[:, 0] <= region_hi[0])
                             & (p[:, 1] >= region_lo[1]) & (p[:, 1] <= region_hi[1])]
     ref_pts = in_region(samples)
@@ -615,6 +618,12 @@ def evaluate(args):
             }
             if object_top is not None:      # map top above the TRUE seabed vs touched cells (15.27; scoring only)
                 entry['2D_structure_seabed'] = ref.seabed_structure_scores(top, gt_seabed, object_top, res, region)
+            # map tops above the true scene top by more than dh0, in the region and grid-wide (15.33; scoring only)
+            entry['false_obstacles'] = ref.false_obstacle_scores(top, gt_top, res, region)
+            grid = grids.get(kind, {}).get(name)
+            if isinstance(grid, SignedDistanceGrid):    # zero-crossing top on the TRUE seabed, column-wise error (15.33)
+                entry['M1b_prime'] = ref.height_field_scores(ref.zero_crossing_top(grid), true_centre_top, gt_seabed,
+                                                             labels, count, res, truths)
             if kind != 'gt' and 'gt' in maps and name in maps['gt']:
                 ref_map = (np.argwhere(maps['gt'][name]) + key_min + 0.5) * res
                 entry['T2'] = compare_maps(in_region(pts), in_region(ref_map), res, taus)

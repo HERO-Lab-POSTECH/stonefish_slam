@@ -387,3 +387,119 @@ def seabed_structure_scores(map_top, gt_seabed, object_top, resolution, region):
         low = touched & ~np.nan_to_num(np.asarray(gt_seabed) - np.asarray(object_top) > dh0, nan=False).astype(bool)
     return {**mask_scores(mask, touched), 'dh0': dh0, 'sigma_n': sigma_n, 'touched_cells': int(touched.sum()),
             'cells_below_dh0': int(low.sum())}
+
+
+# --- M1b' and false obstacles against the true scene (tracks/map-m1.md 15.33) --------------------------------------
+# M1b fills each footprint column from the map top down to the map's own rolling-ball seabed and compares the sum with
+# the listed solid volume. On the evaluation world that is not monotone in map error (15.30): a perfect voxel map
+# scores 0.809, a perfect continuous one 0.849, and maps whose tops sit low score up to 0.94 because the shortfall
+# offsets the 2.5D overfill of shapes with water under them. M1b' keeps the seabed and the top apart: the seabed is
+# the true one (evaluation only, as in 2D_structure_seabed), the top is the map's zero crossing between voxel
+# centres, and the error is the column-wise difference, so no error can cancel another. Neither M1 nor the 2D masks
+# see a surface floating far above the scene (15.32: one false stereo match deciding a voxel at the vehicle's own
+# depth); `false_obstacle_scores` counts them.
+
+def zero_crossing_top(grid):
+    """NED z of each column's top surface read at the zero crossing of the signed distance, NaN where none.
+
+    The top voxel v is the highest occupied one (`top_surface`), and the voxel u directly above it is observed
+    outside (`SignedDistanceGrid.occupied`), so the weighted means F_v < 0 <= F_u bracket the surface; it is placed by
+    linear interpolation between their centres (KinectFusion, Newcombe et al. ISMAR 2011, eq. 15; marching cubes,
+    Lorensen & Cline 1987). It moves the top by less than one voxel above the centre of v.
+
+    Args:
+        grid: a SignedDistanceGrid (weight, weighted, occupied(), key_min, resolution).
+    """
+    occ = grid.occupied()
+    has = occ.any(axis=2)
+    k = np.argmax(occ, axis=2)
+    i, j = np.nonzero(has)
+    kv = k[i, j]
+    F = lambda kk: grid.weighted[i, j, kk] / grid.weight[i, j, kk]
+    fv, fu = F(kv), F(kv - 1)
+    top = np.full(has.shape, np.nan)
+    top[i, j] = (kv + grid.key_min[2] + 0.5) * grid.resolution - grid.resolution * (-fv / (fu - fv))
+    return top
+
+
+def column_centre_top(triangles, columns, key_min_xy, resolution):
+    """NED z of the highest crossing of the vertical line through each column centre with the mesh; NaN if none.
+
+    Args:
+        triangles: (T, 3, 3) world triangles.
+        columns: boolean (nx, ny) mask of the columns to evaluate.
+    """
+    ii, jj = np.nonzero(columns)
+    c = (np.stack([ii, jj], axis=1) + np.asarray(key_min_xy) + 0.5) * resolution
+    best = np.full(len(c), np.inf)
+    tri = np.asarray(triangles, dtype=float)
+    for s in range(0, len(tri), 2048):                   # barycentric test, triangles in blocks (footprint_labels)
+        a, b, d = tri[s:s + 2048, 0], tri[s:s + 2048, 1], tri[s:s + 2048, 2]
+        ab, ad = (b - a)[:, :2], (d - a)[:, :2]
+        det = ab[:, 0] * ad[:, 1] - ab[:, 1] * ad[:, 0]
+        ok = np.abs(det) > 1e-12                          # vertical faces project to a line
+        ap = c[:, None, :] - a[None, :, :2]
+        u = (ap[..., 0] * ad[:, 1] - ap[..., 1] * ad[:, 0]) / np.where(ok, det, 1.0)
+        v = (ab[:, 0] * ap[..., 1] - ab[:, 1] * ap[..., 0]) / np.where(ok, det, 1.0)
+        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1)
+        z = a[None, :, 2] + u * (b - a)[None, :, 2] + v * (d - a)[None, :, 2]
+        best = np.minimum(best, np.where(hit, z, np.inf).min(axis=1))
+    out = np.full(np.shape(columns), np.nan)
+    out[ii, jj] = np.where(np.isinf(best), np.nan, best)
+    return out
+
+
+def height_field_scores(map_top, true_top, gt_seabed, labels, count, resolution, listed=None):
+    """M1b' per known object: 1 - (column-wise difference of the map's and the true height fields) / (true volume).
+
+    Both stand on the true seabed over the object's centre-rule footprint: column height h = max(seabed - top, 0)
+    (NED); an unobserved column (NaN top) has none. With true_top the scene's top at each column centre (what a grid
+    that knows the sign at voxel centres can resolve, `column_centre_top`), per object
+        V   = sum over the footprint of h_true * cell
+        D   = sum over the footprint of |h_map - h_true| * cell
+        M1b' = 1 - D / V            (1 for a map whose tops are the true ones; every column error lowers it)
+    `hollow` = (V - listed) / listed is the 2.5D fill's own share against the listed solid (water under a sphere or a
+    lying pipe, partial footprint cells): a property of the shape and the grid, not of the map, so it is reported and
+    not scored. `bias` = sum (h_map - h_true) * cell / V is the signed part (+ = too high).
+
+    Returns:
+        dict: 'M1b_prime' (mean over objects), 'objects', 'bias', 'hollow' (None without `listed`),
+        'observed_fraction'.
+    """
+    cell = resolution * resolution
+    stand = lambda top: np.clip(np.nan_to_num(np.asarray(gt_seabed) - np.asarray(top), nan=0.0), 0.0, None)
+    hm, ht = stand(map_top), stand(true_top)
+    acc, bias, hollow, seen = [], [], [], []
+    for k in range(1, count + 1):
+        f = labels == k
+        V = float(ht[f].sum() * cell)
+        acc.append(1.0 - float(np.abs(hm[f] - ht[f]).sum() * cell) / V)
+        bias.append(float((hm[f] - ht[f]).sum() * cell) / V)
+        seen.append(float(np.isfinite(np.asarray(map_top)[f]).sum() / max(1, f.sum())))
+        if listed is not None:
+            hollow.append((V - float(listed[k - 1])) / float(listed[k - 1]))
+    return {'M1b_prime': float(np.mean(acc)) if acc else float('nan'), 'objects': acc, 'bias': bias,
+            'hollow': hollow if listed is not None else None, 'observed_fraction': seen}
+
+
+def false_obstacle_scores(map_top, gt_top, resolution, region):
+    """Columns whose map top stands more than dh0 above the true top (terrain and objects), in `region` and grid-wide.
+
+    dh0 = max(resolution, 3 sigma_n) as in structure_mask_seabed. Shares are of the observed columns that have a true
+    top; observed columns without one are counted apart. Evaluation only: the truth never reaches the map's path.
+    """
+    sigma_n = height_noise(map_top, region)
+    dh0 = max(float(resolution), 3.0 * sigma_n)
+    top, truth = np.asarray(map_top, dtype=float), np.asarray(gt_top, dtype=float)
+    seen = np.isfinite(top) & np.isfinite(truth)
+    rise = np.where(seen, truth - top, np.nan)                       # NED: map top above the true one
+    with np.errstate(invalid='ignore'):
+        false = seen & (rise > dh0)
+    out = {'dh0': dh0, 'sigma_n': sigma_n}
+    for name, area in (('region', np.asarray(region, dtype=bool)), ('grid', np.ones(top.shape, bool))):
+        n, m = int((false & area).sum()), int((seen & area).sum())
+        r = rise[false & area]
+        out[name] = {'count': n, 'share': n / m if m else float('nan'), 'observed_with_truth': m,
+                     'observed_without_truth': int((np.isfinite(top) & ~np.isfinite(truth) & area).sum()),
+                     'rise_median': float(np.median(r)) if n else None, 'rise_max': float(r.max()) if n else None}
+    return out
