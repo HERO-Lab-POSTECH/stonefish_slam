@@ -108,9 +108,12 @@ class StereoDepth:
         self.baseline = float(np.linalg.norm(self.T_base_right[:3, 3] - self.T_base_left[:3, 3]))
         f = self.K[0, 0]
         self.num_disparities = int(16 * np.ceil(f * self.baseline / min_range / 16.0))
+        # Smoothness penalty off (P1 = 1, P2 = 2): the TSDF fusion treats pixels as independent measurements with a
+        # per-pixel sigma calibrated from the data. SGM's smoothness term adds a spatially correlated bias that cut
+        # object tops low (tracks/map-m1.md 15.5, 15.7).
         self.matcher = cv2.StereoSGBM_create(
             minDisparity=0, numDisparities=self.num_disparities, blockSize=block_size,
-            P1=8 * block_size ** 2, P2=32 * block_size ** 2, disp12MaxDiff=-1,
+            P1=1, P2=2, disp12MaxDiff=-1,
             uniquenessRatio=0, speckleWindowSize=0, speckleRange=0,
             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
         self.sigma_d = None      # disparity noise of the depth (left-right fit, or temporal if refit)

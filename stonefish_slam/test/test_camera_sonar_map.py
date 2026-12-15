@@ -443,6 +443,16 @@ def test_stereo_depth_of_a_fronto_parallel_plane(load_module):
     assert np.median(m["eps"][centre]) < 0.5
 
 
+def test_stereo_matcher_smoothness_penalty_is_off(load_module):
+    pytest.importorskip("cv2")
+    st = load_module(STEREO, "stereo_under_test")
+    K = np.array([[417.0, 0, 320], [0, 417.0, 240], [0, 0, 1]])
+    T_l = st.transform((0.30, -0.06, 0.0), (1.0472, 0.0, 1.571))
+    T_r = st.transform((0.30, 0.06, 0.0), (1.0472, 0.0, 1.571))
+    depth = st.StereoDepth(K, (640, 480), T_l, T_r, min_range=2.0)
+    assert (depth.matcher.getP1(), depth.matcher.getP2()) == (1, 2)
+
+
 def test_temporal_calibration_sees_motion_errors(load_module):
     cv2 = pytest.importorskip("cv2")
     st = load_module(STEREO, "stereo_temporal_under_test")
