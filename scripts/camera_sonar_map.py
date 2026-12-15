@@ -572,13 +572,16 @@ def evaluate(args):
     xs, ys = base.column_centers()
     region = ((xs[:, None] >= region_lo[0]) & (xs[:, None] <= region_hi[0])
               & (ys[None, :] >= region_lo[1]) & (ys[None, :] <= region_hi[1]))
-    object_top = None
+    object_top = true_centre_top = None
     if object_tris:     # M1 truth = the listed volumes over the listed footprints
         labels = ref.footprint_labels(object_tris, key_min[:2], shape[:2], res, args.sample_density)
         count = len(object_tris)
         truths = np.array([float(o['volume']) for o in spec['objects']])
         # 2D obstacle truth of a navigation map: every cell an object touches (tracks/map-m1.md 15.27)
         object_top = ref.object_column_top(object_tris, key_min[:2], shape[:2], res, args.sample_density)
+        # M1b' truth (15.33): the scene's top where the vertical line through each footprint column's centre meets
+        # the mesh, the height a signed-distance grid resolves in that column (scoring only; known objects only)
+        true_centre_top = ref.column_centre_top(tris, labels > 0, key_min[:2], res)
     else:               # M1 truth = structures split from the height field (4.1)
         labels, count, _ = ref.structures(gt_top, gt_seabed, args.min_height, region)
         truths = ref.true_volumes(gt_top, gt_seabed, labels, count, res)
@@ -615,6 +618,12 @@ def evaluate(args):
             }
             if object_top is not None:      # map top above the TRUE seabed vs touched cells (15.27; scoring only)
                 entry['2D_structure_seabed'] = ref.seabed_structure_scores(top, gt_seabed, object_top, res, region)
+            # map tops above the true scene top by more than dh0, in the region and grid-wide (15.33; scoring only)
+            entry['false_obstacles'] = ref.false_obstacle_scores(top, gt_top, res, region)
+            grid = grids.get(kind, {}).get(name)
+            if true_centre_top is not None and isinstance(grid, SignedDistanceGrid):   # zero-crossing top, true seabed
+                entry['M1b_prime'] = ref.height_field_scores(ref.zero_crossing_top(grid), true_centre_top, gt_seabed,
+                                                             labels, count, res, truths)
             if kind != 'gt' and 'gt' in maps and name in maps['gt']:
                 ref_map = (np.argwhere(maps['gt'][name]) + key_min + 0.5) * res
                 entry['T2'] = compare_maps(in_region(pts), in_region(ref_map), res, taus)

@@ -657,13 +657,132 @@ def test_seabed_obstacle_mask_scores_a_perfect_map_one_where_the_ball_fold_overf
     assert old["f1"] < new["f1"] and old["area_accuracy"] < new["area_accuracy"]   # relief and partial cells
 
 
+def _signed_distance_map(grid_mod, top, lower, upper, res, linear):
+    """A perfect signed-distance map of a NED top field: W = 1, F = clip(distance / res) or its sign (outside at or
+    above the surface)."""
+    g = grid_mod.SignedDistanceGrid(lower, upper, res)
+    zc = (np.arange(g.shape[2]) + g.key_min[2] + 0.5) * res
+    fin = np.isfinite(top)
+    g.weight[fin] = 1.0
+    zs = np.where(fin, top, 0.0)[:, :, None]
+    F = np.clip((zs - zc) / res, -1.0, 1.0) if linear else np.where(zc <= zs, 1.0, -1.0)
+    g.weighted[...] = F * g.weight
+    return g
+
+
+def test_m1b_prime_scores_a_perfect_map_one_and_falls_with_every_top_error(mods):
+    """M1b' (tracks/map-m1.md 15.33): on the true seabed, read at the zero crossing, a perfect signed-distance map
+    scores 1 on every object, and moving its tops by +delta, -delta or a random +-delta per column lowers every object
+    strictly with delta. The old M1b sums the columns before comparing, so random column errors cancel in it (and on the
+    evaluation world a lower top offsets the 2.5D overfill of shapes with water under them, 15.30)."""
+    ref, grid = mods["ref"], mods["grid"]
+    res = 0.3
+    lower, upper = (-12.0, -12.0, 7.5), (12.0, 12.0, 11.1)
+    sea = lambda x, y: 10.0 + 0.45 * np.sin(2 * np.pi * x / 30.0) * np.cos(2 * np.pi * y / 26.0)
+    g = np.arange(-12.0, 12.0 + 1e-9, 0.2)
+    X, Y = np.meshgrid(g, g, indexing='ij')
+    V = np.c_[X.ravel(), Y.ravel(), sea(X, Y).ravel()]
+    idx = np.arange(len(g) ** 2).reshape(len(g), len(g))
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
+    terrain = V[np.r_[np.c_[a, b, c], np.c_[a, c, d]]]
+    objects, listed = [], []
+    for (v, f), R, xy, half_height, volume in (
+            (ref.box_mesh((2.0, 1.0, 1.0)), _rot(0.35), (-6.0, -6.0), 0.5, 2.0),
+            (ref.sphere_mesh(0.6), _rot(0.0), (3.75, 6.5), 0.6, 4 / 3 * np.pi * 0.6 ** 3),
+            (ref.cylinder_mesh(0.3, 3.0), _rot(0.6, np.pi / 2), (0.0, -4.0), 0.3, np.pi * 0.09 * 3.0)):
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = (xy[0], xy[1], sea(*xy) - half_height)
+        objects.append(ref.place_mesh(v, f, 1.0, T))
+        listed.append(volume)
+    tris = np.concatenate([terrain] + objects)
+    probe = grid.SignedDistanceGrid(lower, upper, res)
+    key_min, shape = probe.key_min, probe.shape
+    gt_top = ref.column_top(ref.sample_surface(tris, 100.0), key_min[:2], shape[:2], res)
+    gt_seabed = ref.column_top(ref.sample_surface(terrain, 100.0), key_min[:2], shape[:2], res)
+    labels = ref.footprint_labels(objects, key_min[:2], shape[:2], res)
+    fp = labels > 0
+    true_top = ref.column_centre_top(tris, fp, key_min[:2], res)
+    assert np.isfinite(true_top[fp]).all()
+    field = np.where(fp, true_top, gt_top)
+
+    def new(shift):
+        top = ref.zero_crossing_top(_signed_distance_map(grid, np.where(fp, field + shift, field), lower, upper, res,
+                                                         True))
+        return ref.height_field_scores(top, true_top, gt_seabed, labels, 3, res, listed)
+
+    def old(shift):
+        occ = _signed_distance_map(grid, np.where(fp, field + shift, field), lower, upper, res, False).occupied()
+        top = np.where(occ.any(axis=2), (np.argmax(occ, axis=2) + key_min[2] + 0.5) * res, np.nan)
+        return ref.volume_accuracy(ref.height_volumes(top, ref.seabed_from_top(top, 7.5, res), labels, 3, res),
+                                   listed)[0]
+
+    perfect = new(0.0)
+    assert perfect["objects"] == pytest.approx([1.0, 1.0, 1.0], abs=1e-9)
+    signs = np.where(np.random.default_rng(0).random(shape[:2]) < 0.5, -1.0, 1.0)
+    for shift in (lambda e: -e, lambda e: e, lambda e: e * signs):          # NED: up, down, +- per column
+        runs = [new(shift(e))["objects"] for e in (0.0, 0.1, 0.2, 0.3)]
+        assert np.all(np.diff(np.array(runs), axis=0) < 0)
+    # the old M1b lets column errors cancel: a whole voxel up or down at random moves it far less than M1b' falls
+    assert np.all(np.abs(old(0.3 * signs) - old(0.0)) < 1.0 - np.array(new(0.3 * signs)["objects"]))
+
+
+def test_m1b_prime_leaves_an_object_without_true_volume_unscored(mods):
+    """An object with no footprint column (or a listed volume of 0) has nothing to score: NaN, not a crash and not a
+    filled 0 or 1, and the other objects and the mean are what they are without it."""
+    ref = mods["ref"]
+    res = 0.25
+    seabed = np.full((4, 4), 10.0)
+    true_top = np.full((4, 4), 10.0)
+    true_top[1:3, 1:3] = 9.0
+    map_top = true_top.copy()
+    map_top[1, 1] = 9.2
+    labels = np.zeros((4, 4), int)
+    labels[1:3, 1:3] = 1
+    one = ref.height_field_scores(map_top, true_top, seabed, labels, 1, res, [1.0])
+    two = ref.height_field_scores(map_top, true_top, seabed, labels, 2, res, [1.0, 1.0])     # object 2: no column
+    assert np.isnan(two["objects"][1]) and np.isnan(two["bias"][1])
+    assert two["objects"][0] == one["objects"][0] == pytest.approx(0.95)
+    assert two["M1b_prime"] == one["M1b_prime"]
+    assert np.isnan(ref.height_field_scores(map_top, true_top, seabed, labels, 1, res, [0.0])["hollow"][0])
+
+
+def test_false_obstacles_count_zero_on_a_perfect_map_and_one_per_floating_voxel(mods):
+    """false_obstacles (tracks/map-m1.md 15.33): map tops more than dh0 above the true scene top. A perfect map has
+    none; one floating 'inside' voxel between observed outside voxels (15.32: a false stereo match at the vehicle's
+    depth) adds exactly one, in the region only when it lies in the region."""
+    ref, grid = mods["ref"], mods["grid"]
+    res = 0.3
+    lower, upper = (-6.0, -6.0, 0.0), (6.0, 6.0, 11.1)
+    probe = grid.SignedDistanceGrid(lower, upper, res)
+    key_min, shape = probe.key_min, probe.shape
+    xs, ys = probe.column_centers()
+    gt_top = 10.0 + 0.2 * np.sin(xs[:, None] / 2.0) * np.cos(ys[None, :] / 3.0)
+    gt_top[15:22, 18:25] -= 1.2                                              # a box standing 1.2 m
+    region = (np.abs(xs)[:, None] <= 3.0) & (np.abs(ys)[None, :] <= 3.0)
+
+    def scores(floater=None):
+        g = _signed_distance_map(grid, gt_top, lower, upper, res, False)
+        if floater is not None:
+            i, j = floater
+            k = int(np.floor((gt_top[i, j] - 5.0) / res)) - key_min[2]
+            g.weighted[i, j, k] = -1.0
+        occ = g.occupied()
+        top = np.where(occ.any(axis=2), (np.argmax(occ, axis=2) + key_min[2] + 0.5) * res, np.nan)
+        s = ref.false_obstacle_scores(top, gt_top, res, region)
+        return s["region"]["count"], s["grid"]["count"]
+
+    assert scores() == (0, 0)
+    assert scores((20, 20)) == (1, 1)                                       # inside the region
+    assert scores((2, 2)) == (0, 1)                                         # outside it
+
+
 # ----------------------------------------------------------------------------- default representation
 
 
-@pytest.fixture
-def map_tool(monkeypatch, tmp_path):
-    """scripts/camera_sonar_map.py loaded without ROS: the package modules it imports are path-loaded in
-    its place, and `build` is replaced by a recorder, so `main()` runs for real up to the channel choice."""
+def _load_map_script(monkeypatch):
+    """scripts/camera_sonar_map.py loaded without ROS: the package modules it imports (core, and eval for
+    `evaluate`) are path-loaded in its place."""
     import importlib.util
     import sys
     import types
@@ -671,21 +790,30 @@ def map_tool(monkeypatch, tmp_path):
     root = Path(__file__).parents[2]
     pkg = types.ModuleType("stonefish_slam")
     pkg.__path__ = []
-    core = types.ModuleType("stonefish_slam.core")
-    core.__path__ = []
     monkeypatch.setitem(sys.modules, "stonefish_slam", pkg)
-    monkeypatch.setitem(sys.modules, "stonefish_slam.core", core)
-    for name, rel in (("evidence_grid", "core/evidence_grid.py"), ("camera_ism", "core/camera_ism.py"),
-                      ("sonar_ism", "core/sonar_ism.py"), ("stereo_depth", "core/stereo_depth.py")):
-        full = f"stonefish_slam.core.{name}"
-        spec = importlib.util.spec_from_file_location(full, root / "stonefish_slam" / rel)
-        mod = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, full, mod)
-        spec.loader.exec_module(mod)
-        setattr(core, name, mod)
+    for sub, names in (("core", ("evidence_grid", "camera_ism", "sonar_ism", "stereo_depth")),
+                       ("eval", ("map_reference", "mapping"))):
+        parent = types.ModuleType(f"stonefish_slam.{sub}")
+        parent.__path__ = []
+        monkeypatch.setitem(sys.modules, f"stonefish_slam.{sub}", parent)
+        for name in names:
+            full = f"stonefish_slam.{sub}.{name}"
+            spec = importlib.util.spec_from_file_location(full, root / "stonefish_slam" / sub / f"{name}.py")
+            mod = importlib.util.module_from_spec(spec)
+            monkeypatch.setitem(sys.modules, full, mod)
+            spec.loader.exec_module(mod)
+            setattr(parent, name, mod)
     spec = importlib.util.spec_from_file_location("camera_sonar_map_under_test", root / "scripts" / "camera_sonar_map.py")
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
+    return tool
+
+
+@pytest.fixture
+def map_tool(monkeypatch, tmp_path):
+    """The map script without ROS, `build` replaced by a recorder, so `main()` runs for real up to the channel
+    choice."""
+    tool = _load_map_script(monkeypatch)
     seen = []
     tool.build = lambda args: seen.append(args.channels)
     base = ["build", "--data", "d", "--scn", "s", "--slam-yaml", "y", "--method-yaml", "m", "--poses", "gt",
@@ -700,3 +828,33 @@ def test_map_tool_defaults_to_signed_distance_and_keeps_log_odds_selectable(map_
     assert map_tool("--representation", "logodds") == {"camera", "sonar", "deployed", "sonar_seq", "fused_seq"}
     assert map_tool("--channels", "camera") == {"camera"}
     assert map_tool("--channels", "camera_sdf", "--representation", "logodds") == {"camera_sdf"}
+
+
+def test_evaluate_on_one_mesh_keeps_the_old_metrics_without_the_known_object_ones(monkeypatch, tmp_path):
+    """`evaluate --mesh` (no listed objects; structures split from the height field) scores the old metrics and
+    false_obstacles, and skips M1b' (tracks/map-m1.md 15.33): its truth is cast per footprint column only for known
+    objects, so a whole-structure footprint of a large mesh never reaches that ray cast."""
+    import json
+    tool = _load_map_script(monkeypatch)
+    obj = tmp_path / "scene.obj"
+    plane = [(-3, -3, 10), (3, -3, 10), (3, 3, 10), (-3, 3, 10)]
+    box = [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (9.0, 10.0)]
+    quads = [(5, 7, 11, 9), (5, 6, 8, 7), (9, 11, 12, 10), (5, 9, 10, 6), (7, 8, 12, 11)]  # box top (z 9), sides
+    obj.write_text("".join(f"v {x} {y} {z}\n" for x, y, z in plane + box) + "f 1 2 3\nf 1 3 4\n"
+                   + "".join(f"f {a} {b} {c} {d}\n" for a, b, c, d in quads))
+    lower, upper, res = (-3.0, -3.0, 8.0), (3.0, 3.0, 11.0), 0.25
+    xs = (np.arange(24) - 12 + 0.5) * res
+    top = np.where((np.abs(xs)[:, None] < 0.5) & (np.abs(xs)[None, :] < 0.5), 9.0, 10.0)
+    folder = tmp_path / "maps" / "gt"
+    folder.mkdir(parents=True)
+    _signed_distance_map(tool, top, lower, upper, res, False).save(str(folder / "camera_sdf.npz"))
+    tool.SignedDistanceGrid(lower, upper, res).save(str(folder / "sonar_sdf.npz"))
+    tool.main(["evaluate", "--maps", str(tmp_path / "maps"), "--poses-list", "gt", "--mesh", str(obj),
+               "--region", "-2.5", "-2.5", "2.5", "2.5", "--seabed-radius", "2.0", "--min-height", "0.5",
+               "--out", str(tmp_path / "out")])
+    m = json.loads((tmp_path / "out" / "metrics.json").read_text())
+    entry = m["maps"]["gt/fused_sdf"]
+    assert m["objects"]["count"] == 1
+    assert {"M1b", "M1a", "T1_vol", "2D_structure", "false_obstacles"} <= set(entry)
+    assert "M1b_prime" not in entry and "2D_structure_seabed" not in entry
+    assert entry["false_obstacles"]["region"]["count"] == 0
