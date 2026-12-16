@@ -203,7 +203,7 @@ def _chooser(no_features=(), mapping_only=False):
 
     node = types.SimpleNamespace(
         localization=None if mapping_only else loc, keyframe_criteria=loc,
-        semantic_enable=False, _last_chosen=None, altitude_m=None,
+        semantic_enable=False, _last_chosen=None, altitude_m=None, floor_drop=None,
         instr={'feat_frames': 0, 'feat_points_sum': 0}, _keyframes_waiting=[],
         _note_sync_offset=lambda *a: None, _sync_line=lambda: "[INSTR] sync",
         _altitude_at=lambda ns: 5.0, feature_extractor=types.SimpleNamespace(extract_features=extract),

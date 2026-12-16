@@ -6,6 +6,27 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **altitude 투영의 낙차를 소나 자신의 첫 바닥 반사로 (`sonar.drop_source: first_return`, 12-16, krit
+  `tracks/sonar-tilt-geometry.md` §10 · §11)**. 바닥 기하(아래 항목) 뒤에도 회전 시드가 참의 0.974 · 0.985 배로
+  남은 몫의 하나는 낙차였다 — 시뮬 DVL 은 빔 넷 중 가장 짧은 거리를 내므로, 구조물 위에서 소나가 보는 발자국까지의
+  낙차보다 짧다(대상 쌍의 DVL / 발자국 낙차 중앙 0.905 · 0.892).
+  - `core/sonar_floor.py`(새로) `FirstReturnDrop`: 빔마다 첫 바닥 반사 거리 r_e 에 세로 빔 아래 끝 광선(고각
+    −vfov/2, 장착 기울기, 항법 자세의 롤 · 피치 = IMU)의 아래 성분을 곱하고 빔들의 중앙값을 낸다(BRINA,
+    arXiv 2611.27817 §III-C 식 19–20; 가운데 빔 창 · 시간 중앙값은 쓰지 않음). 첫 반사는 거리 칸을 가까운 쪽부터
+    걸으며 아직 바닥을 못 본 모든 빔의 앞창(`CFAR.Ntc` 칸) 표본 N 개 모두보다 큰 칸이다 — 잡음 분포를 가정하지 않는
+    순서통계 시험이라 물기둥 칸을 반사로 볼 확률이 칸마다 1/(N+1) 이하이고, 세기 문턱이 없다. 반사가 빔 절반을
+    넘지 않으면(중앙값이 무한) 고도계 값을 쓴다.
+  - `slam.py`: 키프레임 고르기에서 이 낙차를 `altitude_m` 에 넣은 뒤 특징을 뽑는다 — ICP 점, `frame.altitude`(FFT
+    바닥 격자 · 직교영상, 루프 발자국)가 같은 값을 쓴다. 키프레임마다 `[INSTR] drop t= src=edge|altimeter h=
+    altimeter= beams= roll= pitch=` 한 줄. `sonar.drop_source: altimeter` 가 옛 동작(끔 · 켬 비교용).
+  - **기본 동작이 바뀐다**: `slam.yaml` 기본은 `first_return` 이다.
+  - 시험(`test_sonar_floor.py`, 새로): 독립 광선 모형(scipy 회전) · Stonefish 세로 로브 · 잡음으로 그린 평평한
+    바닥에서 낙차가 참의 3 % 안(수평 · 롤 피치 둘), 피치를 무시하면 가장자리 광선만큼 낙차가 움직임, 차량 밑
+    구조물(소나 시야 밖)이 고도계 같은 값만 짧게 만들고 첫 반사 낙차는 그대로 · 그 낙차로 FFT 바닥 격자의 요 기울기
+    1 ± 0.02(짧은 값은 0.02 넘게 작음), 범위 안에 바닥이 없거나 첫 앞창 안에 있으면 낙차 없음, 항법 쿼터니언의 롤 ·
+    피치, 노드가 특징을 뽑기 전에 낙차를 넣음.
+  - 재생 판정(끔 = 8295709 설치본, 켬 = 이 판, 미리 정한 기준)은 krit `tracks/sonar-tilt-geometry.md` §11 에 둔다.
+
 - **FFT 정합을 기울어진 FLS 의 바닥 기하로 — 회전은 바닥 방위 격자에서, 직교영상 · 역워프는 점군과 같은 바닥 평면
   (`feat/fls-tilt-geometry`, 12-16, krit `tracks/sonar-tilt-geometry.md` §2 · §6 · §7)**. 하향 τ 인 FLS 의 빔 방위
   β 는 기울어진 센서 틀의 방위각이라(Stonefish `OpenGLFLS` 가 빔을 센서 위쪽 축으로 돌림) 요잉 Δψ 가 β 를

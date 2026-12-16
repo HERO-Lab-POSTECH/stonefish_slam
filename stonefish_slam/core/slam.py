@@ -41,6 +41,7 @@ from stonefish_slam.core.mapping_2d import SonarMapping2D
 from stonefish_slam.core.mapping_3d import SonarMapping3D
 from stonefish_slam.core.feature_extraction import FeatureExtraction
 from stonefish_slam.core.localization_fft import FFTLocalizer
+from stonefish_slam.core.sonar_floor import FirstReturnDrop, roll_pitch_ned
 from stonefish_slam.core.semantic import (
     PendingSemantic, aligned_labels, detection_rows,
     labels_from_detections, landmark_pose_key_is_valid, pixel_to_bearing_range)
@@ -133,6 +134,10 @@ class SLAMNode(Node):
         # 경사거리 → 수평거리 투영. legacy | inv_cos_tilt | altitude
         # (core/feature_extraction.py:_project_range 가 규약의 정본)
         self.declare_parameter('sonar.projection', 'altitude')
+        # The floor drop of the altitude projection (points and FFT seed): first_return = the sonar's
+        # own first bottom return (core/sonar_floor.py), the altimeter where it finds none;
+        # altimeter = the altimeter value only.
+        self.declare_parameter('sonar.drop_source', 'first_return')
 
         # Feature extraction parameters (slam.yaml: feature section)
         self.declare_parameter('CFAR.Ntc', 20)
@@ -311,6 +316,7 @@ class SLAMNode(Node):
         # Feature extraction module (integrated internally)
         self.feature_extractor = FeatureExtraction(self)
         self.get_logger().info("Feature extraction module integrated")
+        self.floor_drop = self._init_floor_drop()
 
         # No lock needed (synchronous processing)
 
@@ -647,6 +653,42 @@ class SLAMNode(Node):
                 f"3D Mapper initialized: resolution={mapping_3d_config['voxel_resolution']}m, "
                 f"range_max={mapping_3d_config['range_max']}m, tilt={mapping_3d_config['sonar_tilt_deg']}°"
             )
+
+    def _init_floor_drop(self):
+        """The first-return drop estimator (sonar.drop_source: first_return, altitude projection), else None.
+
+        Built from the sonar's own settings and the node's CFAR training length — no number of its own
+        (core/sonar_floor.py).
+        """
+        source = self.get_parameter('sonar.drop_source').value
+        if source not in ('first_return', 'altimeter'):
+            raise ValueError(f"sonar.drop_source must be 'first_return' or 'altimeter', got {source!r}")
+        if source != 'first_return' or self.get_parameter('sonar.projection').value != 'altitude':
+            self.get_logger().info(f"Floor drop: altimeter (sonar.drop_source={source})")
+            return None
+        g = lambda name: self.get_parameter(name).value  # noqa: E731
+        est = FirstReturnDrop(g('sonar.num_bins'), g('sonar.num_beams'), g('sonar.range_min'), g('sonar.range_max'),
+                              np.radians(g('sonar.horizontal_fov')), np.radians(g('sonar.vertical_fov')),
+                              np.radians(g('sonar.sonar_tilt_deg')), g('CFAR.Ntc'))
+        self.get_logger().info(f"Floor drop: first_return (leading window {est.n} cells, altimeter where none)")
+        return est
+
+    def _first_return_drop(self, sonar_msg, odom_msg) -> tuple:
+        """The frame's floor drop from its first bottom return, with the navigation's roll and pitch (IMU).
+
+        Returns:
+            tuple: (drop m or None, beams with a return, roll rad, pitch rad).
+        """
+        if self.sonar_compressed:
+            img = self.bridge.compressed_imgmsg_to_cv2(sonar_msg, desired_encoding="passthrough")
+        else:
+            img = self.bridge.imgmsg_to_cv2(sonar_msg, desired_encoding="passthrough")
+        if img.ndim == 3:
+            import cv2 as _cv2
+            img = _cv2.cvtColor(img, _cv2.COLOR_BGR2GRAY)
+        roll, pitch = roll_pitch_ned(odom_msg.pose.pose.orientation)
+        h, beams = self.floor_drop.estimate(img, roll, pitch)
+        return h, beams, roll, pitch
 
     def _init_fft_localizer(self) -> None:
         """Configures the optional FFT localizer (loaded from fft_localization.* params)."""
@@ -1688,6 +1730,14 @@ class SLAMNode(Node):
             return
 
         self.altitude_m = self._altitude_at(_stamp_to_ns(stamp))
+        # The points (feature extraction reads altitude_m) and the keyframe (frame.altitude: FFT seed,
+        # loop footprint) take the sonar's own floor drop; the altimeter value where it finds none.
+        drop = None
+        if self.floor_drop is not None:
+            altimeter = self.altitude_m
+            drop = self._first_return_drop(sonar_msg, odom_msg)
+            if drop[0] is not None:
+                self.altitude_m = drop[0]
         try:
             if self.semantic_enable:
                 points, peak_locs = \
@@ -1708,6 +1758,12 @@ class SLAMNode(Node):
 
         frame.status = True
         frame.altitude = self.altitude_m
+        if drop is not None:
+            self.get_logger().info(
+                f"[INSTR] drop t={_stamp_to_ns(stamp)} src={'edge' if drop[0] is not None else 'altimeter'} "
+                f"h={frame.altitude if frame.altitude is not None else float('nan'):.3f} "
+                f"altimeter={altimeter if altimeter is not None else float('nan'):.3f} beams={drop[1]} "
+                f"roll={np.degrees(drop[2]):.2f} pitch={np.degrees(drop[3]):.2f}")
         frame.sync_line = self._sync_line()
         self._last_chosen = frame
         self._keyframes_waiting.append((frame, sonar_msg, points, peak_locs, time.monotonic()))

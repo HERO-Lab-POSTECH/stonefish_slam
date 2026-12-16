@@ -68,6 +68,14 @@
       # tilt30 프로그램 확정값 — legacy 대비 bag 재생 2D mean err 19.888 → 2.741 m.
       # 개선을 만든 두 파라미터 중 하나다(다른 하나는 icp.yaml 의 trim ratio).
       projection: altitude
+      # altitude 투영의 낙차 h 를 어디서 읽는가(점군 · FFT 시드 · 루프 발자국이 같은 값을 쓴다).
+      #   first_return 소나 자신의 첫 바닥 반사 — 빔마다 세로 빔 아래 끝 광선(장착 기울기 · 항법의
+      #                IMU 롤 · 피치로 돌림)의 아래 성분 × 그 거리, 빔들의 중앙값(BRINA, arXiv 2611.27817
+      #                식 19–20). 검출은 CFAR.Ntc 칸 앞창의 순서통계 시험이라 세기 문턱이 없다
+      #                (core/sonar_floor.py). 빔 절반 넘게 반사가 없으면 고도계 값.
+      #   altimeter    고도계(altitude_topic) 값 그대로. 시뮬 DVL 은 빔 넷 중 가장 짧은 값이라 구조물 위에서
+      #                발자국 낙차보다 짧다(krit tracks/sonar-tilt-geometry.md 10).
+      drop_source: first_return
 
     # ==================== Feature extraction (CFAR, internal to slam_node) ====================
     CFAR:
