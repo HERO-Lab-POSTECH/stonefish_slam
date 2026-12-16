@@ -203,60 +203,6 @@ def detections_from_masks(polygons, scores, geometry=DEFAULT_FAN):
     return out
 
 
-def fan_params_from_knu_yaml(path):
-    """The four KNU fan parameters from a KNU params file (`knu.ros__parameters`).
-
-    Args:
-        path: KNU yaml, the file `realtime_slam_cpp` is started with.
-
-    Returns:
-        dict: `FAN_PARAM_NAMES` -> value (floats, `fan_out_width_px` int).
-
-    Raises:
-        KeyError: When one of the four is missing (no silent default).
-    """
-    import yaml
-    with open(path) as fh:
-        section = yaml.safe_load(fh)['knu']['ros__parameters']
-    out = {k: float(section[k]) for k in FAN_PARAM_NAMES}
-    out['fan_out_width_px'] = int(out['fan_out_width_px'])
-    return out
-
-
-class StampGapCounter:
-    """Counts frames that never arrived, from gaps in the header stamps.
-
-    The frame period is the most frequent positive stamp step so far (steps are kept in a
-    1 ms histogram, so a gap seen before the period was known is still counted once it is);
-    a step of k periods means k-1 frames missing. No threshold: the count is the rounded
-    ratio. Frames lost before the first received one leave no gap and are not counted.
-    """
-
-    def __init__(self):
-        self._last_ns = None
-        self._steps_ms = {}  # step in ms -> how many times seen
-
-    def update(self, stamp_ns):
-        """Register one received frame.
-
-        Args:
-            stamp_ns (int): Header stamp in nanoseconds.
-        """
-        if self._last_ns is not None and stamp_ns > self._last_ns:
-            step_ms = max(1, int(round((stamp_ns - self._last_ns) / 1e6)))
-            self._steps_ms[step_ms] = self._steps_ms.get(step_ms, 0) + 1
-        # a step <= 0 is a replayed / looped stream: no period information, nothing counted
-        self._last_ns = stamp_ns
-
-    @property
-    def missed(self):
-        """int: Frames inferred missing so far."""
-        if not self._steps_ms:
-            return 0
-        period = min(self._steps_ms, key=lambda s: (-self._steps_ms[s], s))  # most frequent step
-        return sum(n * max(0, int(round(step / period)) - 1) for step, n in self._steps_ms.items())
-
-
 def _checkpoint_imgsz(model):
     """Inference size from the checkpoint's own training arguments; ValueError when absent."""
     train_args = (getattr(model, 'ckpt', None) or {}).get('train_args') or {}

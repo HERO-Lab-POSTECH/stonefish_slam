@@ -16,8 +16,8 @@ All notable changes to this project will be documented in this file.
   `fan_half_fov_deg` · `fan_out_width_px`(같은 이름)로 계산하고 launch `knu_params_file:=` 로 경대 yaml 에서
   읽을 수 있다. 가중치는 존재하는 파일이어야 하고(없으면 시작 안 함) 한 부류 · `train_args.imgsz` 가 있는
   체크포인트여야 하며 추론 크기는 거기서 읽는다. conf 0.5 · iou 0.7 · max_det 100 은 사전 등록값 그대로
-  코드에 고정(매개변수 아님). 중심은 채운 마스크의 모멘트. 받은 header stamp 틈으로 못 받은 장을
-  `[INSTR]` 에 센다. `core/sonar_detection.py`(ROS 없는 순수부), `nodes/sonar_object_detector_node.py`,
+  코드에 고정(매개변수 아님). 중심은 채운 마스크의 모멘트. 구독은 KEEP_LAST 1 이라 추론 중 온 장은 버려진다 —
+  10 초마다 찍는 `[INSTR]` 의 `received_hz` 를 경대 출력 Hz 와 견주어 본다. `core/sonar_detection.py`(ROS 없는 순수부), `nodes/sonar_object_detector_node.py`,
   `launch/sonar_object_detector.launch.py`(문자열 인자 `device:=0` 은 문자열로 넘김),
   `config/sonar_object_detector.yaml`, `test/test_sonar_detection.py`(기하는 경대 `get_fan_remap` 을 numpy 로
   옮긴 독립 순방향 모형과 대조). 가중치(`weights_path`)와 pip `ultralytics` 가 있어야 돈다. `slam_node` 의

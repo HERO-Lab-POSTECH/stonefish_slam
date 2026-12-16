@@ -9,12 +9,34 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-from stonefish_slam.core.sonar_detection import fan_params_from_knu_yaml
+# the four KNU parameters that fix the fan image geometry (same names as in the KNU yaml)
+FAN_PARAM_NAMES = ('fan_rmax_m', 'fan_rmin_m', 'fan_half_fov_deg', 'fan_out_width_px')
+
+
+def fan_params_from_knu_yaml(path):
+    """The four fan parameters from a KNU params file.
+
+    Args:
+        path: The yaml `realtime_slam_cpp` is started with; its top-level key must be
+            `knu` (the KNU node name) with `ros__parameters` below it.
+
+    Returns:
+        dict: `FAN_PARAM_NAMES` -> value (floats, `fan_out_width_px` int).
+
+    Raises:
+        KeyError: When the `knu` section or any of the four is missing (no silent default).
+    """
+    import yaml
+    with open(path) as fh:
+        section = yaml.safe_load(fh)['knu']['ros__parameters']
+    out = {k: float(section[k]) for k in FAN_PARAM_NAMES}
+    out['fan_out_width_px'] = int(out['fan_out_width_px'])
+    return out
 
 
 def build_node_parameters(context):
@@ -38,7 +60,12 @@ def build_node_parameters(context):
 
 
 def _launch_node(context):
-    return [Node(
+    actions = []
+    if not LaunchConfiguration('knu_params_file').perform(context):
+        actions.append(LogInfo(msg='WARNING sonar_object_detector: knu_params_file not given, '
+                                   'fan geometry = defaults of config/sonar_object_detector.yaml '
+                                   '(KNU yaml not read); they must equal the KNU node\'s fan_* values'))
+    return actions + [Node(
         package='stonefish_slam',
         executable='sonar_object_detector',
         name='sonar_object_detector',

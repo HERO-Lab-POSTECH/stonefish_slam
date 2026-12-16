@@ -100,18 +100,6 @@ def test_fan_geometry_refuses_nonsense(sd, kw):
         sd.FanGeometry(**kw)
 
 
-def test_fan_params_come_from_the_knu_yaml(sd, tmp_path):
-    pytest.importorskip('yaml')
-    p = tmp_path / 'knu.yaml'
-    p.write_text('knu:\n  ros__parameters:\n    fan_rmax_m: 30.0\n    fan_rmin_m: 1.0\n'
-                 '    fan_half_fov_deg: 60.0\n    fan_out_width_px: 256\n')
-    assert sd.fan_params_from_knu_yaml(p) == dict(
-        fan_rmax_m=30.0, fan_rmin_m=1.0, fan_half_fov_deg=60.0, fan_out_width_px=256)
-    p.write_text('knu:\n  ros__parameters:\n    fan_rmax_m: 30.0\n')
-    with pytest.raises(KeyError):
-        sd.fan_params_from_knu_yaml(p)
-
-
 # ---- pre / post-processing -------------------------------------------------------------------
 
 def _signed_area_centroid(xy):
@@ -149,20 +137,6 @@ def test_model_input_is_three_identical_channels(sd):
 def test_wrong_image_is_refused_not_resized(sd, bad):
     with pytest.raises(ValueError):
         sd.to_model_input(bad)
-
-
-def test_stamp_gap_counter(sd):
-    ms = 1_000_000
-    c = sd.StampGapCounter()
-    for t in [0, 100, 200, 500, 600, 1000]:   # period 100 ms -> gaps of 2 and 3 frames missing
-        c.update(t * ms)
-    assert c.missed == 2 + 3
-    c.update(10 * ms)                          # time went backwards (bag loop): nothing counted
-    assert c.missed == 5
-    late = sd.StampGapCounter()                # the first step is already a gap: counted once the
-    for t in [0, 500, 600, 700]:               # period (100 ms) is known
-        late.update(t * ms)
-    assert late.missed == 4
 
 
 class _FakeModel:
@@ -352,3 +326,30 @@ def test_real_weights_match_ultralytics_path_prediction(sd):
             assert np.allclose(m.polygon_px, xy, atol=1e-3), p.name
         n_found += len(mine)
     assert n_found > 0, 'recorded frames contain detections; none found -> wrong weights or input'
+
+
+def test_launch_reads_the_fan_geometry_from_the_knu_yaml(sd, load_module, tmp_path):
+    pytest.importorskip('launch_ros')
+    yaml = pytest.importorskip('yaml')
+    mod = load_module('launch/sonar_object_detector.launch.py', 'sonar_det_launch_yaml_under_test')
+    assert tuple(mod.FAN_PARAM_NAMES) == tuple(sd.FAN_PARAM_NAMES)
+    p = tmp_path / 'knu.yaml'
+    p.write_text('knu:\n  ros__parameters:\n    fan_rmax_m: 30.0\n    fan_rmin_m: 1.0\n'
+                 '    fan_half_fov_deg: 60.0\n    fan_out_width_px: 256\n')
+    assert mod.fan_params_from_knu_yaml(p) == dict(
+        fan_rmax_m=30.0, fan_rmin_m=1.0, fan_half_fov_deg=60.0, fan_out_width_px=256)
+    p.write_text('knu:\n  ros__parameters:\n    fan_rmax_m: 30.0\n')
+    with pytest.raises(KeyError):
+        mod.fan_params_from_knu_yaml(p)
+    p.write_text('other:\n  ros__parameters:\n    fan_rmax_m: 30.0\n')
+    with pytest.raises(KeyError):
+        mod.fan_params_from_knu_yaml(p)
+
+
+def test_launch_does_not_import_the_core_package():
+    text = (ROOT / 'launch' / 'sonar_object_detector.launch.py').read_text()
+    assert 'stonefish_slam.core' not in text
+
+
+def test_node_has_no_stamp_gap_counter():
+    assert 'StampGap' not in NODE.read_text() and 'dropped_by_stamp_gap' not in NODE.read_text()

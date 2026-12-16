@@ -264,8 +264,9 @@ ros2 launch stonefish_slam sonar_object_detector.launch.py weights_path:=/path/t
 inference size is read from it); anything else stops the node at start. conf 0.5, iou 0.7,
 max_det 100 are fixed in `core/sonar_detection.py`, not parameters. The detections are on the
 fan image, so `slam_node`'s `semantic` path (boxes on the polar image) cannot consume them as is.
-Frames that never arrive (the subscription keeps only the newest) are counted from header-stamp
-gaps in the 10 s `[INSTR]` line. Real-weights test:
+The subscription keeps only the newest image (KEEP_LAST 1), so an image that arrives while one
+is being processed is dropped: compare `received_hz` in the 10 s `[INSTR]` line with the KNU
+output rate. Real-weights test:
 `SONAR_DETECTOR_WEIGHTS=<best.pt> SONAR_DETECTOR_FRAMES=<dir of fan PNGs> pytest stonefish_slam/test/test_sonar_detection.py`
 (skipped when either is missing).
 

@@ -33,7 +33,7 @@ from std_msgs.msg import Header
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
 from stonefish_slam.core.sonar_detection import (
-    DEFAULT_FAN, FanGeometry, SonarObjectDetector, StampGapCounter)
+    DEFAULT_FAN, FanGeometry, SonarObjectDetector)
 
 SINGLE_CLASS_ID = '0'  # the v2 model is single-class ("known object", recog-plan 13.5)
 
@@ -157,7 +157,8 @@ class SonarObjectDetectorNode(Node):
         debug_topic = self.get_parameter('debug_image_topic').value
         self.debug_pub = self.create_publisher(Image, debug_topic, 1) if debug_topic else None
 
-        self.gaps = StampGapCounter()
+        self._stat_t = time.monotonic()
+        self._stat_in = 0
         self.n_in = self.n_out = self.n_bad = self.n_det = 0
         self.infer_s = 0.0
         self.create_timer(10.0, self._log_stats)
@@ -168,7 +169,6 @@ class SonarObjectDetectorNode(Node):
     def image_callback(self, msg):
         """Detect on one fan image and publish the result (rejects images of the wrong form)."""
         self.n_in += 1
-        self.gaps.update(msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec)
         try:
             img = image_to_array(msg, self.geometry.shape)
         except ValueError as e:
@@ -185,11 +185,16 @@ class SonarObjectDetectorNode(Node):
         self.n_det += len(dets)
 
     def _log_stats(self):
+        """Every 10 s: received rate (Hz), published count, mean inference time. The
+        subscription keeps only the newest image, so an image that arrives while one is
+        being processed is dropped; compare the received Hz with the KNU output rate."""
+        now = time.monotonic()
+        hz = (self.n_in - self._stat_in) / max(now - self._stat_t, 1e-9)
+        self._stat_t, self._stat_in = now, self.n_in
         mean_ms = 1000.0 * self.infer_s / self.n_out if self.n_out else 0.0
         self.get_logger().info(
-            f'[INSTR] in={self.n_in} published={self.n_out} rejected={self.n_bad} '
-            f'dropped_by_stamp_gap={self.gaps.missed} detections={self.n_det} '
-            f'mean_infer_ms={mean_ms:.1f}')
+            f'[INSTR] in={self.n_in} received_hz={hz:.1f} published={self.n_out} '
+            f'rejected={self.n_bad} detections={self.n_det} mean_infer_ms={mean_ms:.1f}')
 
 
 def main(args=None):
