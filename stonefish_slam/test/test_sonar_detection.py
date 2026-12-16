@@ -124,16 +124,15 @@ def _signed_area_centroid(xy):
 
 def test_mask_centroid_is_the_filled_mask_not_the_signed_area(sd):
     pytest.importorskip('cv2')
-    # Two parts of opposite winding joined into one outline (how a multi-part mask comes back):
-    # the signed areas nearly cancel and the area centroid leaves the mask; the mask mean does not.
-    left = [(10, 10), (20, 10), (20, 20), (10, 20)]
-    right = [(100, 10), (100, 30), (120, 30), (120, 10)]
-    joined = np.array(left + right, float)
-    old_col, _ = _signed_area_centroid(joined)
-    col, row = sd.mask_centroid(joined, (300, 551))
-    assert abs(old_col - col) > 5.0            # the area centroid disagrees with the mask ...
-    assert 10 <= col <= 120 and 10 <= row <= 30  # ... which stays inside the outline's extent
-    col, row = sd.mask_centroid(np.array(left, float), (300, 551))
+    # A self-crossing outline (a multi-part mask concatenated into one polygon can produce such
+    # crossings): its signed area is ~0, so the area centroid is garbage; the filled mask is not.
+    bow = np.array([(40, 40), (60, 60), (60, 40), (40, 60)], float)
+    with np.errstate(all='ignore'):
+        old_col, old_row = _signed_area_centroid(bow)
+    assert not (40 <= old_col <= 60 and 40 <= old_row <= 60)   # the failure this guards against
+    col, row = sd.mask_centroid(bow, (300, 551))
+    assert (col, row) == pytest.approx((50.0, 50.0), abs=1.5)
+    col, row = sd.mask_centroid(np.array([(10, 10), (20, 10), (20, 20), (10, 20)], float), (300, 551))
     assert (col, row) == pytest.approx((15.0, 15.0), abs=0.6)
 
 
@@ -153,12 +152,17 @@ def test_wrong_image_is_refused_not_resized(sd, bad):
 
 
 def test_stamp_gap_counter(sd):
+    ms = 1_000_000
     c = sd.StampGapCounter()
-    for t in [0, 100, 200, 500, 600, 1000]:   # period 100 -> gaps of 2 and 3 frames missing
-        c.update(t)
+    for t in [0, 100, 200, 500, 600, 1000]:   # period 100 ms -> gaps of 2 and 3 frames missing
+        c.update(t * ms)
     assert c.missed == 2 + 3
-    c.update(10)                               # time went backwards (bag loop): nothing counted
+    c.update(10 * ms)                          # time went backwards (bag loop): nothing counted
     assert c.missed == 5
+    late = sd.StampGapCounter()                # the first step is already a gap: counted once the
+    for t in [0, 500, 600, 700]:               # period (100 ms) is known
+        late.update(t * ms)
+    assert late.missed == 4
 
 
 class _FakeModel:

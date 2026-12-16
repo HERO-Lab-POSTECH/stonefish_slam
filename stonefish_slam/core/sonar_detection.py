@@ -226,35 +226,35 @@ def fan_params_from_knu_yaml(path):
 class StampGapCounter:
     """Counts frames that never arrived, from gaps in the header stamps.
 
-    The frame period is the smallest positive stamp step seen so far; a step of k
-    periods means k-1 frames missing. No threshold: the count is the rounded ratio.
+    The frame period is the smallest positive stamp step seen so far (steps are kept in a
+    1 ms histogram, so a gap seen before the period was known is still counted once it is);
+    a step of k periods means k-1 frames missing. No threshold: the count is the rounded
+    ratio. Frames lost before the first received one leave no gap and are not counted.
     """
 
     def __init__(self):
         self._last_ns = None
-        self._period_ns = None
-        self.missed = 0
+        self._steps_ms = {}  # step in ms -> how many times seen
 
     def update(self, stamp_ns):
         """Register one received frame.
 
         Args:
             stamp_ns (int): Header stamp in nanoseconds.
-
-        Returns:
-            int: Frames inferred missing between this and the previous frame.
         """
-        missed = 0
-        if self._last_ns is not None:
-            step = stamp_ns - self._last_ns
-            if step > 0:
-                if self._period_ns is None or step < self._period_ns:
-                    self._period_ns = step
-                missed = max(0, int(round(step / self._period_ns)) - 1)
-            # step <= 0: a replayed / looped stream; no period information, nothing counted
+        if self._last_ns is not None and stamp_ns > self._last_ns:
+            step_ms = max(1, int(round((stamp_ns - self._last_ns) / 1e6)))
+            self._steps_ms[step_ms] = self._steps_ms.get(step_ms, 0) + 1
+        # a step <= 0 is a replayed / looped stream: no period information, nothing counted
         self._last_ns = stamp_ns
-        self.missed += missed
-        return missed
+
+    @property
+    def missed(self):
+        """int: Frames inferred missing so far."""
+        if not self._steps_ms:
+            return 0
+        period = min(self._steps_ms)
+        return sum(n * max(0, int(round(step / period)) - 1) for step, n in self._steps_ms.items())
 
 
 def _checkpoint_imgsz(model):
