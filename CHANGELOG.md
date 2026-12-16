@@ -6,6 +6,28 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **FFT 정합을 기울어진 FLS 의 바닥 기하로 — 회전은 바닥 방위 격자에서, 직교영상 · 역워프는 점군과 같은 바닥 평면
+  (`feat/fls-tilt-geometry`, 12-16, krit `tracks/sonar-tilt-geometry.md` §2 · §6 · §7)**. 하향 τ 인 FLS 의 빔 방위
+  β 는 기울어진 센서 틀의 방위각이라(Stonefish `OpenGLFLS` 가 빔을 센서 위쪽 축으로 돌림) 요잉 Δψ 가 β 를
+  (cos τ + sin τ·tan e·cos β)·Δψ 만큼 옮긴다(e = 고각). 옛 FFT 는 β 열 이동을 그대로 요각으로 읽어 회전 시드가 참의
+  0.88–0.89 배였고, 순차 ICP 는 그 시드 근처에 머물렀다(ICP/시드 1.01, 평가 녹화 lawnmower r1 · r2).
+  - `estimate_rotation`: 두 극영상을 바닥 (ρ, φ) 격자로 옮긴 뒤(`to_floor_polar`, 사상표는 영상 크기 · 고도 0.25 m
+    마다 캐시) 위상상관한다 — 이 격자에서 요잉은 φ 의 균일 이동이라 열 이동이 곧 요각이다. 격자의 방위 폭은 모든
+    행이 덮는 |φ| ≤ `floor_azimuth(fov/2, ρ_max, h)` 다. 부채꼴 가장자리를 따르는 격자는 센서에 붙은 굽은 경계를
+    품어 상관 피크를 0 이동으로 끌었다(평가 녹화 회전 쌍에서 확인).
+  - `polar_to_cartesian` · `polar_warp`: 화소의 수평 방위 φ 와 빔 방위 β 를 `beam_bearing` · `floor_azimuth` 로
+    오간다 — 점군을 바닥에 놓는 `feature_extraction._beam_azimuths` 와 같은 모형이라 FFT 시드와 ICP 점군이 한
+    평면에 있다. 회전 override(DR 요각 · 역워프 재추정)도 환산 없이 그대로 쓴다.
+  - 상수는 `sonar.sonar_tilt_deg` 와 고도계뿐이다. 걸리는 조건은 점군과 같다 — `sonar.projection: altitude` 이고
+    고도 값이 있을 때. 아니면 빔 방위를 수평 방위로 읽는 옛 경로다.
+  - **기본 동작이 바뀐다**: `slam.yaml` 이 `projection: altitude` 라 기본 실행에서 FFT 회전 · 직교영상 · 역워프가
+    모두 새 기하로 간다. 옛 경로는 `fft_localization.floor_geometry: false`(같은 빌드 끔 · 켬 비교용으로 남김).
+    회전 분산은 바닥 격자의 열 간격으로 잰 그대로다.
+  - 시험: `test_fft_floor_geometry.py`(새로) — 독립 광선 모형으로 그린 합성 바닥(Stonefish 고각 로브 가중 · 잡음)
+    에서 요각에 대한 회전 기울기가 1 ± 0.01(옛 빔 방위 경로는 0.95 미만), `beam_bearing` 이 광선 모형 ·
+    `floor_azimuth` 가 그 역, 직교영상의 바닥 점 자리, 역워프가 요잉을 되돌림(남는 회전 0.25° 미만).
+  - 재생 판정(같은 빌드 끔 · 켬, 미리 정한 기준)은 krit `tracks/sonar-tilt-geometry.md` §7 에 둔다.
+
 - **키프레임 선택을 처리 시간에서 뗌 — 같은 입력이면 같은 키프레임 · 같은 루프 (`fix/run-spread`, 12-08 밤,
   `tracks/spread.md`)**. 통합 판 코드를 같은 편향 bag · 같은 낮은 부하로 두 번씩 돌리니 두 판이 첫 키프레임부터
   다른 프레임을 골라(키프레임 시각 공통 377 중 39, 382 중 68) 넣은 소나 루프가 18 · 8, 10 · 12 개였다. 같은
@@ -116,6 +138,15 @@ All notable changes to this project will be documented in this file.
       - 카메라 시험의 `SonarNavPairer(..., max_pending=10)` 는 지운 인자라 뺐다.
 
 ### Removed
+
+- **`fft_localization.rotation_tilt_compensation` · `rotation_tilt_var_compensation` 삭제 — `floor_geometry` 로 바꿈
+  (`feat/fls-tilt-geometry`, 12-16)**. 방위 열 이동을 상수 1/cos τ 로 요각에 환산하던 보정(2026-09-03, 기본 꺼짐)은
+  고각 몫(sin τ·tan e·cos β)을 빼먹은 근사다 — 켠 재생 시험(12-16, 같은 빌드 끔 · 켬)에서 선회 쌍 시드 기울기가
+  1.007 · 1.022 였고, lawnmower r2 가 설계 판정 (i)(DR 상수 편향 0 주입 · 루프 끔에서 SLAM 인과 평균 − 항법 평균
+  ≤ +1 mm)를 못 넘었다(+2.6 mm, krit `tracks/sonar-tilt-geometry.md` §6.2). 같은 일을 하는 두 기하를 함께 두면 켤 조합이 넷이 되어
+  지웠다. `FFTLocalizer` 의 `_cos_tilt` · `yaw_from_bearing` · `bearing_from_yaw` 와 생성자 인자 둘, `slam.py` 의
+  선언 · 읽기, `slam.yaml` 의 두 줄, `test_fft_rotation_candidates.py` 의 보정 시험 7 개도 함께 지웠다. 저장소 안
+  덮어쓰기 설정에는 옛 이름이 없다.
 
 - **옛 루프 탐색(NSSM)과 옛 PCM 큐 삭제 — 새 루프 모듈로 바꿈 (통합 판 12-08, 운영자 승인 「지울것들 지워도 돼」 ·
   「루프는 켜야하지 않겠나」)**. 문은 `loop.enable` 하나이고 기본은 켬이다(아래 Added 첫 줄).

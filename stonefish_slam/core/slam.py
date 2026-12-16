@@ -257,8 +257,9 @@ class SLAMNode(Node):
         # 끄면 포물선 적합까지만 쓴다 — 오프라인 188쌍에서 게이트는 동률인데
         # 중앙 0.127→0.119 m·p75 0.190→0.159 m 이고 쌍당 시간이 29% 줄었다.
         self.declare_parameter('fft_localization.dft_refinement_enable', True)
-        self.declare_parameter('fft_localization.rotation_tilt_compensation', False)
-        self.declare_parameter('fft_localization.rotation_tilt_var_compensation', True)
+        # 두 영상을 기울어진 FLS 기하로 바닥에 놓고 상관한다(FFTLocalizer floor_geometry).
+        # false 는 빔 방위를 수평 방위로 읽는 옛 경로 — 끔 · 켬 비교용.
+        self.declare_parameter('fft_localization.floor_geometry', True)
 
         # FFT validation parameters
         self.declare_parameter('fft_localization.validate_with_odom', True)
@@ -675,8 +676,7 @@ class SLAMNode(Node):
                 fft_trans_clahe = self.get_parameter('fft_localization.trans_clahe').value
                 fft_trans_window = self.get_parameter('fft_localization.trans_window').value
                 fft_dft_refine = self.get_parameter('fft_localization.dft_refinement_enable').value
-                fft_rot_tilt_comp = self.get_parameter('fft_localization.rotation_tilt_compensation').value
-                fft_rot_tilt_var = self.get_parameter('fft_localization.rotation_tilt_var_compensation').value
+                fft_floor_geometry = self.get_parameter('fft_localization.floor_geometry').value
                 self.fft_localizer = FFTLocalizer(
                     oculus=self.localization.oculus,
                     range_min=fft_range_min,
@@ -688,14 +688,14 @@ class SLAMNode(Node):
                     use_roi=fft_use_roi,
                     roi_threshold=fft_roi_threshold,
                     rotation_candidates=fft_rotation_candidates,
-                    rotation_tilt_compensation=fft_rot_tilt_comp,
-                    rotation_tilt_var_compensation=fft_rot_tilt_var,
+                    floor_geometry=fft_floor_geometry,
                     trans_lowpass=fft_trans_lowpass,
                     trans_clahe=fft_trans_clahe,
                     trans_window=fft_trans_window,
                     dft_refinement_enable=fft_dft_refine
                 )
-                self.get_logger().info(f"FFT localization enabled (tilt={sonar_tilt_deg}°)")
+                self.get_logger().info(f"FFT localization enabled (tilt={sonar_tilt_deg}°, "
+                                       f"floor_geometry={bool(fft_floor_geometry)})")
 
                 # FFT validation parameters
                 self.fft_validate = self.get_parameter('fft_localization.validate_with_odom').value

@@ -253,8 +253,12 @@
                                      # 오프라인 188쌍에서 기각쌍의 38% 가 구제됐고 통과쌍은
                                      # 건드리지 않는다(finding/023). 켜면 기각쌍 한정으로
                                      # 쌍당 비용 약 5% 증가.
-      rotation_tilt_compensation: false   # 컬럼→요각 환산에서 cos(tilt) 를 되돌릴지
-      rotation_tilt_var_compensation: true # 위 보정을 켤 때 분산도 1/cos²τ 배 할지(진단용 off)
+      floor_geometry: true           # 두 영상을 기울어진 FLS 기하로 바닥에 놓고 상관한다 — 회전은
+                                     # 바닥 방위 격자의 열 이동(= 요각), 직교영상은 점군과 같은 바닥
+                                     # 평면. 상수는 sonar.sonar_tilt_deg 와 고도계뿐. sonar.projection
+                                     # 이 altitude 이고 고도가 있을 때만 걸린다(점군과 같은 조건).
+                                     # false = 빔 방위를 수평 방위로 읽는 옛 경로(요각이 cos τ 쯤 작게
+                                     # 잼). 옛 rotation_tilt_compensation(1/cos τ 상수 환산)을 대신한다.
       trans_lowpass: 0.5             # 병진 위상상관의 교차스펙트럼에 거는 저역통과.
                                      # 정규화 반경(0..~1.41) 이 이 값 이하만 남긴다. 0=끔.
                                      # 고주파 스페클을 죽인다 — tilt 30° 오프라인 188쌍에서

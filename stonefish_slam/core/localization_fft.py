@@ -40,8 +40,7 @@ class FFTLocalizer:
                  periodic_decomp_enable: bool = True,
                  roi_threshold: float = 10.0,
                  rotation_candidates: int = 1,
-                 rotation_tilt_compensation: bool = False,
-                 rotation_tilt_var_compensation: bool = True,
+                 floor_geometry: bool = True,
                  use_roi: bool = False,
                  remove_radial_mean: bool = False,
                  trans_lowpass: float = 0.0,
@@ -69,6 +68,11 @@ class FFTLocalizer:
                 hypotheses. 1 keeps the historical behaviour (global maximum only).
                 >1 hands the choice to estimate_transform, which picks the hypothesis
                 with the strongest translation correlation (default: 1)
+            floor_geometry: Put both images on the flat seafloor with the tilted-sonar geometry
+                before correlating (rotation on a floor-azimuth grid, translation on the floor
+                plane), as the ICP points are (`feature_extraction._beam_azimuths`). Takes effect
+                with the ``altitude`` projection and an altimeter value, like the points; otherwise
+                the beam bearing stands in for the azimuth (the old path) (default: True)
             use_roi: Enable ROI-based FFT processing (default: False)
             verbose: Enable debug output
         """
@@ -104,10 +108,13 @@ class FFTLocalizer:
         # 답한다. 근거는 .hq/community/posts/finding/019.
         self.rotation_candidates = max(1, int(rotation_candidates))
 
-        # 방위 컬럼 이동을 요각으로 바꿀 때 하향 틸트를 나눌지. 상수 cos τ 는
-        # 보어사이트에서만 정확하다 — 시야 가장자리의 잔차 약 1% 는 남는다.
-        self.rotation_tilt_compensation = bool(rotation_tilt_compensation)
-        self.rotation_tilt_var_compensation = bool(rotation_tilt_var_compensation)
+        # 하향 틸트 τ 인 FLS 의 빔 방위 β 는 기울어진 센서 틀의 방위각이라, 요잉 Δψ 가
+        # 영상에서 β 를 (cos τ + sin τ·tan e·cos β)·Δψ 만큼 옮긴다(e = 고각). 바닥 좌표
+        # (수평거리 ρ, 수평 방위 φ)로 옮겨 놓으면 요잉은 φ 의 균일 이동이다 — 그 격자에서
+        # 회전을 잰다. 상수 1/cos τ 환산(옛 rotation_tilt_compensation)은 고각 몫을
+        # 남겨 넘쳤다(krit tracks/sonar-tilt-geometry.md §2.2 · §6.2).
+        self.floor_geometry = bool(floor_geometry)
+        self.p2f_cache = None   # 극좌표 → 바닥 극좌표 사상표 (estimate_rotation)
 
         # ROI-based FFT parameters
         self.roi_threshold = roi_threshold
@@ -307,8 +314,10 @@ class FFTLocalizer:
         # 재구축하면 remap 맵 생성 비용이 그대로 들어온다.
         projection = getattr(self.oculus, 'projection', 'legacy')
         altitude = getattr(self.oculus, 'altitude_m', None)
+        h_floor = self._floor_altitude()
         cache_key = (projection,
-                     round(altitude / 0.25) if projection == 'altitude' and altitude else None)
+                     round(altitude / 0.25) if projection == 'altitude' and altitude else None,
+                     h_floor is not None)
 
         if self.p2c_cache is None or self.p2c_cache.get('key') != cache_key:
             if self.verbose:
@@ -387,6 +396,11 @@ class FFTLocalizer:
             # Compute horizontal range and bearing from projected coordinates
             horizontal_range = np.sqrt(np.square(x_proj) + np.square(y_proj))
             bearing_polar = np.arctan2(y_proj, x_proj)
+            # 바닥 기하: 이 화소의 수평 방위 φ 를 소나가 그 점을 보는 빔 방위 β 로 바꾼다.
+            # 끄면(또는 고도가 없으면) φ 를 그대로 빔 방위로 읽는다 — 점군도 같은 조건에서
+            # 방위를 되돌리지 않으므로 두 좌표계가 함께 움직인다.
+            if h_floor is not None:
+                bearing_polar = self.beam_bearing(horizontal_range, bearing_polar, h_floor)
 
             # Convert horizontal range back to slant range for polar image indexing
             # Polar image rows are indexed by slant range, not horizontal range
@@ -841,26 +855,128 @@ class FFTLocalizer:
         """방위 컬럼 1 칸이 소나 방위 몇 도인가. 이미지가 실제로 도는 각이다."""
         return float(np.rad2deg(self.oculus.angular_resolution))
 
-    @property
-    def _cos_tilt(self) -> float:
-        """요각↔방위 환산 계수. 보정이 꺼져 있으면 1 이라 모든 환산이 항등이다."""
-        if not self.rotation_tilt_compensation:
-            return 1.0
-        c = float(np.cos(self.oculus.tilt_angle_rad))
-        return c if c > 1e-6 else 1.0
+    def _floor_altitude(self) -> Optional[float]:
+        """The altitude that puts the images on the flat seafloor, or None to keep the beam bearing.
 
-    def yaw_from_bearing(self, deg: float) -> float:
-        """상관면이 준 방위 시프트를 차량 요각으로 되돌린다.
+        The same condition as `feature_extraction._beam_azimuths`: the ``altitude`` projection with a
+        positive altimeter value. The FFT result seeds ICP, so both must sit in one plane — when the
+        points keep the beam bearing as their azimuth, so does the FFT.
 
-        하향 틸트 τ 인 소나에서 요잉 Δψ 는 방위축을 cos τ·Δψ 만 움직인다. 이미지
-        정렬에는 방위 각을 그대로 써야 하고, 팩터그래프에 넣는 측정치만 이 환산을
-        거친다 — 둘을 같이 건드리면 정렬 워프가 과회전한다.
+        Returns:
+            Optional[float]: the altitude (m), or None (floor geometry off, another projection, or no
+            altimeter value yet).
         """
-        return deg / self._cos_tilt
+        if not getattr(self, 'floor_geometry', False):
+            return None
+        if getattr(self.oculus, 'projection', 'legacy') != 'altitude':
+            return None
+        h = getattr(self.oculus, 'altitude_m', None)
+        return float(h) if h and h > 0.0 else None
 
-    def bearing_from_yaw(self, deg: float) -> float:
-        """차량 요각을 이미지가 실제로 도는 각(방위 시프트)으로 바꾼다."""
-        return deg * self._cos_tilt
+    def beam_bearing(self, rho, phi, h):
+        """Beam bearing at which the tilted sonar sees a floor point.
+
+        The beams fan about the sonar's own up axis (Stonefish `OpenGLFLS` turns its views about
+        the camera y axis), so the bearing is the azimuth in the tilted sensor frame. A floor
+        point at horizontal range rho and azimuth phi, depth h below the sonar, lies at
+        X_s = rho cos(phi) cos(tau) + h sin(tau) along the boresight and Y = rho sin(phi) across
+        it: beta = atan2(Y, X_s). The inverse is `floor_azimuth` (and
+        `feature_extraction._beam_azimuths`, which puts the ICP points on the floor).
+
+        Args:
+            rho (np.ndarray | float): horizontal range (m).
+            phi (np.ndarray | float): horizontal azimuth (rad), positive to starboard.
+            h (float): altitude of the sonar over the floor (m).
+
+        Returns:
+            np.ndarray | float: beam bearing (rad).
+        """
+        tau = self.oculus.tilt_angle_rad
+        return np.arctan2(rho * np.sin(phi), rho * np.cos(phi) * np.cos(tau) + h * np.sin(tau))
+
+    def floor_azimuth(self, beta, rho, h):
+        """Horizontal azimuth of the floor point seen on beam bearing beta at horizontal range rho.
+
+        The closed form of `feature_extraction._beam_azimuths`: sin(phi) - tan(beta) cos(tau)
+        cos(phi) = tan(beta) h sin(tau) / rho. Points with rho <= 0 keep beta.
+
+        Args:
+            beta (np.ndarray | float): beam bearing (rad).
+            rho (np.ndarray | float): horizontal range (m).
+            h (float): altitude (m).
+
+        Returns:
+            np.ndarray: horizontal azimuth (rad).
+        """
+        tau = self.oculus.tilt_angle_rad
+        t = np.tan(beta)
+        b = t * np.cos(tau)
+        rho = np.asarray(rho, dtype=np.float64)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            c = t * h * np.sin(tau) / rho
+            phi = np.arcsin(np.clip(c / np.hypot(1.0, b), -1.0, 1.0)) + np.arctan(b)
+        return np.where(rho > 0.0, phi, beta)
+
+    def _floor_polar_maps(self, shape: Tuple[int, int], h: float) -> dict:
+        """Remap tables from a floor-polar grid into the polar image (cached per shape and 0.25 m of altitude).
+
+        Grid rows are horizontal range rho (row 0 far, the polar image's range step), columns
+        horizontal azimuth phi at the beam spacing over the widest band that EVERY row covers:
+        |phi| up to the fan edge at the far end, `floor_azimuth(fov/2, rho_max, h)`. The fan edge
+        lies at larger azimuths nearer the vehicle (87 deg at 6 m for tilt 30 deg and 5 m), but
+        a grid that followed it would hold a curved image border that does not move with the
+        vehicle — a sensor-fixed edge that pulls the correlation peak to zero shift (seen on the
+        evaluation recordings: the global maximum sat at zero for most turning pairs). Like the
+        polar image, the grid is a full rectangle of image data, so its only borders are the
+        rectangle's, which the periodic decomposition handles. A pure yaw of the vehicle about the
+        sonar moves every floor point along phi by the same angle: a column shift on this grid is
+        the yaw itself.
+
+        Args:
+            shape: (rows, cols) of the polar image.
+            h: altitude (m) the tables are built with.
+
+        Returns:
+            dict: ``map_x``, ``map_y`` (float32 remap tables), ``valid`` (float32 0/1),
+            ``step_deg`` (azimuth per column).
+        """
+        key = (shape, round(h / 0.25))
+        if self.p2f_cache is not None and self.p2f_cache['key'] == key:
+            return self.p2f_cache
+        rows, cols = shape
+        res = self.oculus.range_max / rows                 # polar_to_cartesian's range step
+        fov = self.oculus.horizontal_fov
+        step = fov / (cols - 1)                            # beam spacing (columns span -fov/2..fov/2)
+        rho_max = np.sqrt(max(self.oculus.range_max ** 2 - h * h, 0.0))
+        phi_edge = float(self.floor_azimuth(fov / 2, rho_max, h))
+        half = int(np.floor(phi_edge / step))
+        phi = (np.arange(-half, half + 1, dtype=np.float64) * step)[None, :]
+        n_rho = int(np.ceil(rho_max / res)) + 1
+        rho = (rho_max - res * np.arange(n_rho, dtype=np.float64))[:, None]
+        r = np.sqrt(rho * rho + h * h)
+        beta = self.beam_bearing(rho, phi, h)
+        map_y = np.broadcast_to((self.oculus.range_max - r) / res, beta.shape)
+        map_x = (beta + fov / 2) / fov * (cols - 1)
+        valid = (map_x >= 0) & (map_x <= cols - 1) & (map_y >= 0) & (map_y <= rows - 1) & (rho > 0)
+        self.p2f_cache = dict(key=key, map_x=map_x.astype(np.float32), map_y=map_y.astype(np.float32),
+                              valid=valid.astype(np.float32), step_deg=float(np.rad2deg(step)))
+        return self.p2f_cache
+
+    def to_floor_polar(self, img_polar: np.ndarray, h: float) -> Tuple[np.ndarray, float]:
+        """Resample a polar sonar image onto the floor-polar grid of `_floor_polar_maps`.
+
+        Args:
+            img_polar: polar image (range x bearing, row 0 far).
+            h: altitude (m).
+
+        Returns:
+            tuple: (floor-polar image, azimuth per column in degrees). Cells off the image are 0.
+        """
+        import cv2
+        m = self._floor_polar_maps(img_polar.shape, h)
+        out = cv2.remap(np.asarray(img_polar, dtype=np.float32), m['map_x'], m['map_y'],
+                        cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        return out * m['valid'], m['step_deg']
 
     def polar_warp(self,
                    polar_img: np.ndarray,
@@ -873,24 +989,30 @@ class FFTLocalizer:
 
         행=경사거리(row 0 이 far), 열=방위. 지면거리 rho=sqrt(r^2-h^2) 로 평탄
         해저를 가정한다 — `sonar.projection: altitude` 와 같은 가정이다.
-        프레임1 의 (rho,theta) 에 보이는 점은 프레임2 에서 R(-dyaw)(p1 - t) 에 있다.
+        프레임1 의 (rho,phi) 에 보이는 점은 프레임2 에서 R(-dyaw)(p1 - t) 에 있다.
+        바닥 기하(`_floor_altitude`)가 서면 빔 방위와 수평 방위 phi 를 기울어진 센서
+        기하로 오간다(`floor_azimuth` · `beam_bearing`). 아니면 빔 방위를 phi 로 읽는다.
         """
         import cv2
         alt = float(getattr(self.oculus, 'altitude_m', 0.0) or 0.0)
+        h_floor = self._floor_altitude()
         rows, cols = polar_img.shape
         res = self.oculus.range_resolution
         fov = self.oculus.horizontal_fov
         th = np.linspace(-fov / 2, fov / 2, cols)[None, :]
         r = ((rows - np.arange(rows, dtype=np.float64)) * res)[:, None]
         rho = np.sqrt(np.maximum(r ** 2 - alt ** 2, 0.0))
+        phi = th if h_floor is None else self.floor_azimuth(th, rho, h_floor)
 
-        x1, y1 = rho * np.cos(th), rho * np.sin(th)
+        x1, y1 = rho * np.cos(phi), rho * np.sin(phi)
         dx, dy = x1 - tx, y1 - ty
         c, s = np.cos(np.radians(-dyaw_deg)), np.sin(np.radians(-dyaw_deg))
         x2, y2 = c * dx - s * dy, s * dx + c * dy
 
         rho2 = np.hypot(x2, y2)
         th2 = np.arctan2(y2, x2)
+        if h_floor is not None:
+            th2 = self.beam_bearing(rho2, th2, h_floor)
         r2 = np.sqrt(rho2 ** 2 + alt ** 2)
         map_y = (rows - r2 / res).astype(np.float32)
         map_x = ((th2 + fov / 2) / fov * (cols - 1)).astype(np.float32)
@@ -933,7 +1055,10 @@ class FFTLocalizer:
         """
         Estimate rotation between two polar sonar images.
 
-        Uses phase correlation in polar domain.
+        Uses phase correlation in polar domain. With the floor geometry (`_floor_altitude`) both
+        images are first resampled onto the floor-polar grid (`to_floor_polar`), where a yaw is a
+        uniform column shift, so the column offset is the yaw; otherwise the column offset is the
+        beam-bearing shift, which a down-tilted sonar sees smaller than the yaw (about cos tilt).
 
         Args:
             img1_polar: First polar image (range × angle), should be pre-masked with apply_range_min_mask
@@ -946,6 +1071,12 @@ class FFTLocalizer:
                 'variance_theta': float (radians^2)
                 'success': bool
         """
+        deg_per_col = self.deg_per_col
+        h_floor = self._floor_altitude()
+        if h_floor is not None:
+            img1_polar, deg_per_col = self.to_floor_polar(img1_polar, h_floor)
+            img2_polar, _ = self.to_floor_polar(img2_polar, h_floor)
+
         # Note: Min range masking removed (redundant - caller applies it in estimate_transform)
         # Apply erosion mask directly to input (already min-range masked)
         img1_masked = self.apply_erosion_mask(
@@ -989,14 +1120,14 @@ class FFTLocalizer:
         # Convert column offset to rotation angle
         # Phase correlation: col_offset > 0 means CW rotation (positive angle)
         # Reference: krit_fft line 873
-        rotation_deg = col_offset * self.deg_per_col
+        rotation_deg = col_offset * deg_per_col
 
         # Compute rotation variance
         peak_loc = np.unravel_index(np.argmax(pcm), pcm.shape)
         _, var_col = self.compute_peak_variance(
             pcm,
             peak_loc,
-            self.deg_per_col
+            deg_per_col
         )
         # Convert from degrees^2 to radians^2
         var_theta = np.deg2rad(np.sqrt(var_col)) ** 2
@@ -1008,7 +1139,7 @@ class FFTLocalizer:
             print(f"  Peak loc: row={peak_loc[0]}, col={peak_loc[1]}", flush=True)
             print(f"  Peak value: {peak_value:.4f}", flush=True)
             print(f"  col_offset: {col_offset:.2f} pixels", flush=True)
-            print(f"  deg_per_col: {self.deg_per_col:.4f}°/pixel", flush=True)
+            print(f"  deg_per_col: {deg_per_col:.4f}°/pixel (floor geometry {h_floor is not None})", flush=True)
             print(f"  rotation_deg: {rotation_deg:.2f}°", flush=True)
             # Save debug images
             debug_dir = "/tmp/fft_debug"
@@ -1030,7 +1161,7 @@ class FFTLocalizer:
         }
         if self.rotation_candidates > 1:
             result['candidates'] = self._rotation_peaks(
-                pcm, self.deg_per_col)
+                pcm, deg_per_col)
         return result
 
     def _lowpass_mask(self, shape):
@@ -1299,8 +1430,7 @@ class FFTLocalizer:
             var_theta = rot_result['variance_theta']
             if self.verbose:
                 print(f"[FFT] Using rotation override: {rotation:.2f}° (FFT estimate: {rot_result['rotation']:.2f}°)")
-            trans_result = self.estimate_translation(
-                img1_cart, img2_cart, self.bearing_from_yaw(rotation))
+            trans_result = self.estimate_translation(img1_cart, img2_cart, rotation)
         elif candidates:
             # 점수만 필요한 동안은 서브픽셀 보간을 끈다 — peak_value 는 보간 전에
             # 정해지므로 선택 결과가 같고, 버릴 후보 K-1 개에 100배 업샘플 DFT 를
@@ -1317,7 +1447,7 @@ class FFTLocalizer:
                     best_score, best_rot, best_peak, best_var = score, cand_rot, cand_peak, cand_var
             rot_peak, var_theta = best_peak, best_var
             trans_result = self.estimate_translation(img1_cart, img2_cart, best_rot, prep=prep)
-            rotation = self.yaw_from_bearing(best_rot)
+            rotation = best_rot
             if self.verbose:
                 print(f"[FFT] Rotation {rotation:.2f}° chosen from {len(candidates)} candidates "
                       f"by translation peak {trans_result['peak_value']:.4f} "
@@ -1327,13 +1457,7 @@ class FFTLocalizer:
             var_theta = rot_result['variance_theta']
             trans_result = self.estimate_translation(
                 img1_cart, img2_cart, rot_result['rotation'])
-            rotation = self.yaw_from_bearing(rot_result['rotation'])
-
-        # 분산도 요각 공간으로 옮긴다(각이 1/cos τ 배면 분산은 1/cos²τ 배).
-        # 이게 옳은 전파지만 팩터를 33% 약화시킨다 — 이득 보정과 잡음 팽창을
-        # 갈라 보려면 rotation_tilt_var_compensation 을 끈다(진단 전용).
-        if self.rotation_tilt_var_compensation:
-            var_theta = var_theta / self._cos_tilt ** 2
+            rotation = rot_result['rotation']
 
         translation = trans_result['translation']
         trans_peak = trans_result['peak_value']
@@ -1353,7 +1477,7 @@ class FFTLocalizer:
 
         return {
             'rotation': rotation,
-            'rotation_fft': self.yaw_from_bearing(rot_result['rotation']),
+            'rotation_fft': rot_result['rotation'],
             'rotation_override_used': rotation_override is not None,
             'translation': translation,
             'covariance': covariance,
