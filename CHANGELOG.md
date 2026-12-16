@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **`sonar_object_detector` — KNU 디노이즈 부채꼴 영상에서 물체를 찾는 노드** (`feat/sonar-object-detector`):
+  경대 노드 `realtime_slam_cpp` 가 내는 `fls2_fan_denoised`(mono8 300x551)를 구독해
+  YOLO11n-seg v2 모델(한 부류)로 추론하고 `vision_msgs/Detection2DArray` 를 낸다(영상 한 장당 한
+  메시지, header 복사; 점수 · 부채꼴 화소 상자 · 마스크 중심의 소나 평면 위치 m). 노이즈 제거 · ROI ·
+  키프레임 코드는 두지 않고 정답 토픽도 구독하지 않는다. 추론 설정(conf 0.5 · iou 0.7 · max_det 100 ·
+  imgsz 576)은 사전 등록값 그대로 코드에 고정(매개변수 아님). `core/sonar_detection.py`(ROS 없는 순수부),
+  `nodes/sonar_object_detector_node.py`, `launch/sonar_object_detector.launch.py`,
+  `config/sonar_object_detector.yaml`, `test/test_sonar_detection.py`. 가중치(`weights_path`)와 pip
+  `ultralytics` 가 있어야 돈다. `slam_node` 의 `semantic` 경로는 극좌표 영상 상자를 기대하므로 이
+  출력을 그대로 먹지 못한다.
 - **FFT 회전을 후보 K 개 중에서 병진 상관으로 고른다** (`exp/tilt30-localization`):
   `fft_localization.rotation_candidates` 신설, 기본 9. 극좌표 위상상관면의 전역 최대만
   쓰던 것을 상위 K 개 봉우리로 넓히고, 각 가설로 병진을 푼 뒤 **병진 상관 피크가 가장

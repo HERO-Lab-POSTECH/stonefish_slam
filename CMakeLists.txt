@@ -131,6 +131,14 @@ install(PROGRAMS
   RENAME odom_tf_bridge
 )
 
+# Sonar object detector: consumes the KNU denoised fan image (opt-in; needs the pip
+# package `ultralytics` and the v2 weights at run time, nothing at build time).
+install(PROGRAMS
+  stonefish_slam/nodes/sonar_object_detector_node.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME sonar_object_detector
+)
+
 # Build pybind11 modules
 # Get Python include directories
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)

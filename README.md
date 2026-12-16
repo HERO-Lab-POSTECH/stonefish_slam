@@ -154,6 +154,7 @@ ros2 bag play <bag> --clock
 | `mapping_3d_standalone.launch.py` | Standalone 3D mapping |
 | `mapping_2d_standalone.launch.py` | Standalone 2D mapping |
 | `mapping_combined_standalone.launch.py` | Standalone 2D + 3D mapping |
+| `sonar_object_detector.launch.py` | Object detector on the KNU denoised fan image (`weights_path:=<best.pt>` required) |
 
 ### Launch Arguments
 
@@ -232,6 +233,29 @@ tilt = 90° − roll); `test_sonar_tilt_matches_sim_scenario.py` checks both rep
 | `dead_reckoning_node` | Dead reckoning from DVL/IMU |
 | `mapping_3d_standalone` | Standalone 3D mapping |
 | `mapping_2d_standalone` | Standalone 2D mapping |
+| `sonar_object_detector` | YOLO11n-seg detections on the KNU fan image -> `vision_msgs/Detection2DArray` (see below) |
+
+### Sonar object detector
+
+Subscribes to the image the KNU node `realtime_slam_cpp` publishes
+(`/knu/image/fls2_fan_denoised`, mono8 300x551) and publishes one `vision_msgs/Detection2DArray`
+per image on `/sonar_object_detector/detections` (header copied from the image; empty array =
+inferred, nothing found). Per detection: `results[0].hypothesis.score`, `bbox` in fan-image pixels,
+and `results[0].pose.pose.position` = mask centroid in metres in the sonar beam plane (x forward,
+y lateral). The model is single-class (`class_id` `'0'`), so this is detection / non-detection,
+not recognition of the kind of object. No denoising, ROI or keyframe code lives here, and nothing
+but the image is subscribed.
+
+```bash
+pip install ultralytics      # not a rosdep key; the weights are not in the repo
+ros2 launch stonefish_slam sonar_object_detector.launch.py weights_path:=/path/to/best.pt \
+    [device:=cpu|0] [debug_image_topic:=/sonar_object_detector/overlay]
+```
+
+Inference settings (conf 0.5, iou 0.7, max_det 100, imgsz 576) are fixed in
+`core/sonar_detection.py`, not parameters. The detections are on the fan image, so
+`slam_node`'s `semantic` path (boxes on the polar image) cannot consume them as is.
+Real-weights test: `SONAR_DETECTOR_WEIGHTS=<best.pt> [SONAR_DETECTOR_FRAMES=<dir of fan PNGs>] pytest stonefish_slam/test/test_sonar_detection.py`.
 
 ## C++ Modules (pybind11)
 
