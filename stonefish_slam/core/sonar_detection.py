@@ -226,7 +226,7 @@ def fan_params_from_knu_yaml(path):
 class StampGapCounter:
     """Counts frames that never arrived, from gaps in the header stamps.
 
-    The frame period is the smallest positive stamp step seen so far (steps are kept in a
+    The frame period is the most frequent positive stamp step so far (steps are kept in a
     1 ms histogram, so a gap seen before the period was known is still counted once it is);
     a step of k periods means k-1 frames missing. No threshold: the count is the rounded
     ratio. Frames lost before the first received one leave no gap and are not counted.
@@ -253,7 +253,7 @@ class StampGapCounter:
         """int: Frames inferred missing so far."""
         if not self._steps_ms:
             return 0
-        period = min(self._steps_ms)
+        period = min(self._steps_ms, key=lambda s: (-self._steps_ms[s], s))  # most frequent step
         return sum(n * max(0, int(round(step / period)) - 1) for step, n in self._steps_ms.items())
 
 
