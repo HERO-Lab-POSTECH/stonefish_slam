@@ -310,13 +310,15 @@ class FFTLocalizer:
 
         # Build or use cached transformation maps (performance optimization)
         # 투영 방식(sonar.projection)과 고도계 값. altitude 모드는 고도가 바뀌면
-        # 사상이 달라지므로 0.25 m 격자로 양자화해 캐시 키에 넣는다 — 매 프레임
-        # 재구축하면 remap 맵 생성 비용이 그대로 들어온다.
+        # 사상이 달라지므로 고도 값 그대로를 캐시 키에 넣는다. 예전 키는 0.25 m 칸 번호였는데
+        # 표는 그 칸에 처음 들어온 고도로 지어, 같은 고도도 앞서 처리한 키프레임에 따라 다른
+        # 표를 받았다(krit tracks/sonar-tilt-geometry.md 11). 다시 짓는 값은 키프레임당
+        # 20–40 ms(맥 실측)로 FFT 한 번(약 0.4 s)의 몇 % 다.
         projection = getattr(self.oculus, 'projection', 'legacy')
         altitude = getattr(self.oculus, 'altitude_m', None)
         h_floor = self._floor_altitude()
         cache_key = (projection,
-                     round(altitude / 0.25) if projection == 'altitude' and altitude else None,
+                     float(altitude) if projection == 'altitude' and altitude else None,
                      h_floor is not None)
 
         if self.p2c_cache is None or self.p2c_cache.get('key') != cache_key:
@@ -918,7 +920,7 @@ class FFTLocalizer:
         return np.where(rho > 0.0, phi, beta)
 
     def _floor_polar_maps(self, shape: Tuple[int, int], h: float) -> dict:
-        """Remap tables from a floor-polar grid into the polar image (cached per shape and 0.25 m of altitude).
+        """Remap tables from a floor-polar grid into the polar image (cached per shape and altitude value).
 
         Grid rows are horizontal range rho (row 0 far, the polar image's range step), columns
         horizontal azimuth phi at the beam spacing over the widest band that EVERY row covers:
@@ -940,7 +942,9 @@ class FFTLocalizer:
             dict: ``map_x``, ``map_y`` (float32 remap tables), ``valid`` (float32 0/1),
             ``step_deg`` (azimuth per column).
         """
-        key = (shape, round(h / 0.25))
+        # The exact value: a 0.25 m bin as the key, with the table built from the first altitude that fell
+        # in it, gave the same altitude different tables in different keyframe orders (polar_to_cartesian).
+        key = (shape, float(h))
         if self.p2f_cache is not None and self.p2f_cache['key'] == key:
             return self.p2f_cache
         rows, cols = shape

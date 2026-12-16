@@ -82,14 +82,39 @@ def test_altitude_change_rebuilds_the_maps(localizer):
     )
 
 
-def test_small_altitude_drift_reuses_the_cache(localizer):
-    """0.25 m 격자 안의 흔들림으로 매 프레임 사상표를 다시 짓지는 않는다."""
-    f = localizer("altitude", altitude=4.55)   # 4.55, 4.60 은 같은 0.25 m 칸
+def test_the_same_altitude_reuses_the_cache(localizer):
+    """같은 고도면 사상표를 다시 짓지 않는다."""
+    f = localizer("altitude", altitude=4.55)
     f.polar_to_cartesian(_polar())
     first = f.p2c_cache["map_x"]
-    f.oculus.altitude_m = 4.60
+    f.oculus.altitude_m = 4.55
     f.polar_to_cartesian(_polar())
-    assert f.p2c_cache["map_x"] is first, "같은 칸 안의 0.05 m 차이로 사상표를 다시 지었다"
+    assert f.p2c_cache["map_x"] is first, "같은 고도로 사상표를 다시 지었다"
+
+
+@pytest.mark.parametrize("before", [4.88, 5.12])
+def test_the_tables_depend_on_the_altitude_not_on_the_keyframe_before(localizer, before):
+    """같은 고도 4.99 m 는 앞 키프레임의 고도와 상관없이 같은 표를 받는다.
+
+    예전 키는 0.25 m 칸 번호였고 표는 그 칸에 처음 들어온 고도로 지었다 — 4.88 · 4.99 · 5.12 는
+    같은 칸이라 4.99 가 4.88 이나 5.12 의 표를 썼다(krit tracks/sonar-tilt-geometry.md 11, 노드 순서로
+    다시 돌리면 로그의 FFT 시드를 85–88 % 쌍에서 0.01° 안으로 재현하고, 쌍마다 새로 돌리면 65–68 % 다).
+    직교영상(`polar_to_cartesian`)과 회전의 바닥 극격자(`_floor_polar_maps`) 둘 다다.
+    """
+    fresh = localizer("altitude", altitude=4.99)
+    fresh.p2f_cache = None
+    want_c = fresh.polar_to_cartesian(_polar())
+    want_f = fresh._floor_polar_maps((100, 64), 4.99)["map_x"]
+
+    f = localizer("altitude", altitude=before)
+    f.p2f_cache = None
+    f.polar_to_cartesian(_polar())
+    f._floor_polar_maps((100, 64), before)
+    f.oculus.altitude_m = 4.99
+    got_c = f.polar_to_cartesian(_polar())
+    got_f = f._floor_polar_maps((100, 64), 4.99)["map_x"]
+    assert got_c.shape == want_c.shape and np.array_equal(got_c, want_c), "직교영상 표가 앞 고도에 따라 다르다"
+    assert got_f.shape == want_f.shape and np.array_equal(got_f, want_f), "바닥 극격자 표가 앞 고도에 따라 다르다"
 
 
 def test_altitude_without_altimeter_falls_back_to_inv_cos_tilt(localizer):

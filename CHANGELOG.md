@@ -11,8 +11,8 @@ All notable changes to this project will be documented in this file.
   β 는 기울어진 센서 틀의 방위각이라(Stonefish `OpenGLFLS` 가 빔을 센서 위쪽 축으로 돌림) 요잉 Δψ 가 β 를
   (cos τ + sin τ·tan e·cos β)·Δψ 만큼 옮긴다(e = 고각). 옛 FFT 는 β 열 이동을 그대로 요각으로 읽어 회전 시드가 참의
   0.88–0.89 배였고, 순차 ICP 는 그 시드 근처에 머물렀다(ICP/시드 1.01, 평가 녹화 lawnmower r1 · r2).
-  - `estimate_rotation`: 두 극영상을 바닥 (ρ, φ) 격자로 옮긴 뒤(`to_floor_polar`, 사상표는 영상 크기 · 고도 0.25 m
-    마다 캐시) 위상상관한다 — 이 격자에서 요잉은 φ 의 균일 이동이라 열 이동이 곧 요각이다. 격자의 방위 폭은 모든
+  - `estimate_rotation`: 두 극영상을 바닥 (ρ, φ) 격자로 옮긴 뒤(`to_floor_polar`, 사상표는 영상 크기 · 고도마다
+    캐시 — 처음엔 0.25 m 칸이었고 아래 Fixed 항목에서 값 그대로로 바꿈) 위상상관한다 — 이 격자에서 요잉은 φ 의 균일 이동이라 열 이동이 곧 요각이다. 격자의 방위 폭은 모든
     행이 덮는 |φ| ≤ `floor_azimuth(fov/2, ρ_max, h)` 다. 부채꼴 가장자리를 따르는 격자는 센서에 붙은 굽은 경계를
     품어 상관 피크를 0 이동으로 끌었다(평가 녹화 회전 쌍에서 확인).
   - `polar_to_cartesian` · `polar_warp`: 화소의 수평 방위 φ 와 빔 방위 β 를 `beam_bearing` · `floor_azimuth` 로
@@ -189,6 +189,15 @@ All notable changes to this project will be documented in this file.
     파이썬 경로를 고정하는 시험 다섯 파일이 확장 없이도 도는 시험이라 지우면 확장 없는 환경의 시험이 깨진다.
 
 ### Fixed
+
+- **FFT 사상표 캐시가 같은 고도에 앞 키프레임에 따라 다른 표를 줬다(`localization_fft.py`
+  `polar_to_cartesian` · `_floor_polar_maps`)**. 키는 고도의 0.25 m 칸 번호였는데 표는 그 칸에 처음 들어온 고도로
+  지었다. 그래서 4.99 m 가 4.88 m 뒤면 4.88 m 의 표를, 5.12 m 뒤면 5.12 m 의 표를 썼다(±0.25 m, 5 m 에서 ±5 %).
+  오프라인에서 FFT 를 쌍마다 새로 돌리면 노드가 로그에 남긴 시드를 lawnmower r1 · r2 의 FFT 시드 쌍 68 · 65 % 만
+  0.01° 안으로 재현했고, 노드 순서로 캐시를 이어 돌리면 88 · 85 % 를 재현했다(0.1° 넘게 다른 쌍 122 · 135 → 45 · 59; 남은 쌍은 역워프 재시도로 시드가 바뀐 쌍 34 · 43 과 크기가 비슷하나 쌍마다 대조는 안 함).
+  → 키를 고도 값 그대로 둔다. 다시 짓는 값은 키프레임당 약 20–40 ms(맥 실측, FFT 한 번 약 0.4 s). 시험
+  `test_fft_p2c_projection_cache.py`: 앞 고도 4.88 · 5.12 m 뒤의 4.99 m 표 = 새로 지은 4.99 m 표(두 표 모두), 같은
+  고도는 캐시를 다시 쓴다(옛 「0.25 m 칸 안의 흔들림은 다시 짓지 않는다」 시험을 대신함).
 
 - **지도 부피 M1b 의 지도 해저면을 문서대로 굴림공으로 (채점 결함, 점수가 내려감 — lead 결정 12-08 「정직한 숫자가 먼저」)**
   (`eval/map_reference.seabed_from_top`). 문서(모듈 docstring, cam-b 설계 §4.1)는 「그 반경의 공이 표면 아래에서 굴러
