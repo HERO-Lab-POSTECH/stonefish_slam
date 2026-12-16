@@ -154,6 +154,7 @@ ros2 bag play <bag> --clock
 | `mapping_3d_standalone.launch.py` | Standalone 3D mapping |
 | `mapping_2d_standalone.launch.py` | Standalone 2D mapping |
 | `mapping_combined_standalone.launch.py` | Standalone 2D + 3D mapping |
+| `sonar_object_detector.launch.py` | Object detector on the KNU denoised fan image (`weights_path:=<best.pt>` required) |
 
 ### Launch Arguments
 
@@ -232,6 +233,42 @@ tilt = 90° − roll); `test_sonar_tilt_matches_sim_scenario.py` checks both rep
 | `dead_reckoning_node` | Dead reckoning from DVL/IMU |
 | `mapping_3d_standalone` | Standalone 3D mapping |
 | `mapping_2d_standalone` | Standalone 2D mapping |
+| `sonar_object_detector` | YOLO11n-seg detections on the KNU fan image -> `vision_msgs/Detection2DArray` (see below) |
+
+### Sonar object detector
+
+Subscribes to the image the KNU node `realtime_slam_cpp` publishes
+(`/knu/image/fls2_fan_denoised`, mono8) and publishes one `vision_msgs/Detection2DArray`
+per image on `/sonar_object_detector/detections` (header copied from the image, or
+`output_frame_id`; empty array = inferred, nothing found). Per detection:
+`results[0].hypothesis.score`, `bbox` in fan-image pixels, and `results[0].pose.pose.position` =
+mask centroid in metres in the sonar beam plane. **x forward, +y toward starboard (vehicle FRD),
+the opposite of REP-103** (the sign of the `feature_extraction` points). The model is
+single-class (`class_id` `'0'`): detection / non-detection, not the kind of object. No denoising,
+ROI or keyframe code lives here, and nothing but the image is subscribed.
+
+The image size and the metres per pixel (two different scales along range and cross-range)
+are computed from the KNU node's own parameters `fan_rmax_m`, `fan_rmin_m`, `fan_half_fov_deg`,
+`fan_out_width_px`, which this node declares under the same names. They must equal what the KNU
+node runs with; pass `knu_params_file:=<KNU yaml>` to read them from that very file, otherwise
+a mismatch gives right detections with wrong metres. An image of another size is refused,
+never resized.
+
+```bash
+pip install ultralytics      # not a rosdep key; the weights are not in the repo
+ros2 launch stonefish_slam sonar_object_detector.launch.py weights_path:=/path/to/best.pt \
+    [device:=cpu|0] [knu_params_file:=<KNU yaml>] [debug_image_topic:=/sonar_object_detector/overlay]
+```
+
+`weights_path` must be an existing single-class checkpoint with `train_args.imgsz` (the
+inference size is read from it); anything else stops the node at start. conf 0.5, iou 0.7,
+max_det 100 are fixed in `core/sonar_detection.py`, not parameters. The detections are on the
+fan image, so `slam_node`'s `semantic` path (boxes on the polar image) cannot consume them as is.
+The subscription keeps only the newest image (KEEP_LAST 1), so an image that arrives while one
+is being processed is dropped: compare `received_hz` in the 10 s `[INSTR]` line with the KNU
+output rate. Real-weights test:
+`SONAR_DETECTOR_WEIGHTS=<best.pt> SONAR_DETECTOR_FRAMES=<dir of fan PNGs> pytest stonefish_slam/test/test_sonar_detection.py`
+(skipped when either is missing).
 
 ## C++ Modules (pybind11)
 

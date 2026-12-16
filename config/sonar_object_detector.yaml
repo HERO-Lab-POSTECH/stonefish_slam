@@ -1,0 +1,16 @@
+# Sonar object detector (nodes/sonar_object_detector_node.py). conf 0.5 / iou 0.7 / max_det 100 are NOT
+# parameters: they are the pre-registered settings fixed in core/sonar_detection.py; the inference size
+# comes from the checkpoint. The four fan_* values are the KNU node's parameters (same names): they must
+# equal what `realtime_slam_cpp` runs with (launch `knu_params_file:=` reads them from that yaml).
+sonar_object_detector:
+  ros__parameters:
+    image_topic: /knu/image/fls2_fan_denoised   # KNU realtime_slam_cpp output, mono8, size from fan_*
+    detections_topic: /sonar_object_detector/detections
+    debug_image_topic: ''                        # '' = off; set to publish the overlay (bgr8)
+    output_frame_id: ''                          # '' = copy the image header's frame_id
+    weights_path: ''                             # required: the v2 best.pt (no default on purpose)
+    device: cpu                                  # 'cpu' or a CUDA index such as '0'
+    fan_rmax_m: 40.0
+    fan_rmin_m: 0.5
+    fan_half_fov_deg: 65.0
+    fan_out_width_px: 300

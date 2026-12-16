@@ -6,6 +6,22 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **`sonar_object_detector` — KNU 디노이즈 부채꼴 영상에서 물체를 찾는 노드** (`feat/sonar-object-detector`):
+  경대 노드 `realtime_slam_cpp` 가 내는 `fls2_fan_denoised`(mono8)를 구독해 YOLO11n-seg v2 모델
+  (한 부류)로 추론하고 `vision_msgs/Detection2DArray` 를 낸다(영상 한 장당 한 메시지, header 복사 ·
+  `output_frame_id` 로 바꿀 수 있음; 점수 · 부채꼴 화소 상자 · 마스크 중심의 소나 빔 평면 위치 m).
+  **위치 부호: x 전방, +y 우현(동체 FRD) — REP-103 과 반대**(`feature_extraction` 점과 같은 부호).
+  노이즈 제거 · ROI · 키프레임 코드는 두지 않고 정답 토픽도 구독하지 않는다.
+  부채꼴 영상 크기와 두 축(거리 · 가로) 화소당 미터는 경대 매개변수 `fan_rmax_m` · `fan_rmin_m` ·
+  `fan_half_fov_deg` · `fan_out_width_px`(같은 이름)로 계산하고 launch `knu_params_file:=` 로 경대 yaml 에서
+  읽을 수 있다. 가중치는 존재하는 파일이어야 하고(없으면 시작 안 함) 한 부류 · `train_args.imgsz` 가 있는
+  체크포인트여야 하며 추론 크기는 거기서 읽는다. conf 0.5 · iou 0.7 · max_det 100 은 사전 등록값 그대로
+  코드에 고정(매개변수 아님). 중심은 채운 마스크의 모멘트. 구독은 KEEP_LAST 1 이라 추론 중 온 장은 버려진다 —
+  10 초마다 찍는 `[INSTR]` 의 `received_hz` 를 경대 출력 Hz 와 견주어 본다. `core/sonar_detection.py`(ROS 없는 순수부), `nodes/sonar_object_detector_node.py`,
+  `launch/sonar_object_detector.launch.py`(문자열 인자 `device:=0` 은 문자열로 넘김),
+  `config/sonar_object_detector.yaml`, `test/test_sonar_detection.py`(기하는 경대 `get_fan_remap` 을 numpy 로
+  옮긴 독립 순방향 모형과 대조). 가중치(`weights_path`)와 pip `ultralytics` 가 있어야 돈다. `slam_node` 의
+  `semantic` 경로는 극좌표 영상 상자를 기대하므로 이 출력을 그대로 먹지 못한다.
 - **FFT 회전을 후보 K 개 중에서 병진 상관으로 고른다** (`exp/tilt30-localization`):
   `fft_localization.rotation_candidates` 신설, 기본 9. 극좌표 위상상관면의 전역 최대만
   쓰던 것을 상위 K 개 봉우리로 넓히고, 각 가설로 병진을 푼 뒤 **병진 상관 피크가 가장
