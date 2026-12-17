@@ -43,7 +43,8 @@ left's stamp), for the registration; their D (the navigation at the image's cont
 level <- body (the navigation attitude's roll and pitch at the image's stamp) and T_rl (the right camera at its own
 stamp, the gyro's rotation and the navigation's translation between the two stamps; the navigation attitude's
 difference without gyro samples) are its own, the same two images when the two rules pick one — each at the time
-the offline experiment read it (feat2.py). The right image, the IMU and the camera mounts are ``camera_vo.*``'s, read here, not declared
+the offline experiment read it (feat2.py). Without a navigation pose at either stamp of the pair there is no stereo
+frame (the pair is not attempted, ``count['no_motion']``): a synchronous rectified pair is never assumed. The right image, the IMU and the camera mounts are ``camera_vo.*``'s, read here, not declared
 twice. The stereo method needs torch, LightGlue, a CUDA device and the weights on disk: without them the camera
 source is off (an error in the log), never silently the bird's-eye method.
 """
@@ -406,11 +407,14 @@ class CameraLoopInput:
         gray_r = T_rl = None
         if right:
             t_r, msg_r = min(right, key=lambda e: abs(e[0] - t_l))
-            gray_r = _gray(msg_r)
             move = self._motion(t_l, t_r)
             if move is None:
+                # no navigation pose at one of the two stamps: no stereo frame. The right camera's place needs the
+                # motion between the stamps; a synchronous rectified pair is a world assumption (design §10.3) that
+                # is not made here — the pair is not attempted (as with no right image)
                 self.count['no_motion'] += 1
             else:
+                gray_r = _gray(msg_r)
                 T_rl = right_from_left(self.recognition.backend.rig.T_bc[0], self.recognition.backend.rig.T_bc[1], move)
         else:
             self.count['no_right'] += 1

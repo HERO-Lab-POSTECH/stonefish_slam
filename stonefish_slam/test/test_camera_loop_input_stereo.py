@@ -213,6 +213,21 @@ def test_no_right_image_or_no_pose_costs_the_stereo_frame_not_the_entry(mods):
     assert calls[0][1]['stereo'] is None and inp.count['no_stereo_image'] == 1
 
 
+def test_no_navigation_pose_at_the_right_stamp_is_no_stereo_frame_never_a_synchronous_pair(mods):
+    """Spec review S3: the right image is there, the navigation has no pose at its stamp (the left stamp and its
+    content instant are covered): no T_rl and no right image handed on — the pair is not attempted — and
+    ``no_motion`` counts it. The entry itself is still made."""
+    inp, rec, calls, _ = _stereo_input(mods)
+    right_stamp = 10.568                                                # the right partner of the 10.6 left image
+    real = inp.pose3_at
+    inp.pose3_at = lambda ns: None if abs(ns * 1e-9 - right_stamp) < 1e-6 else real(ns)
+    assert inp.keyframe(1, 10.53, 4.0, gtsam.Pose2()) is True
+    st = calls[0][1]['stereo']
+    assert st is not None and st['left'] is not None                    # the stereo image itself was found
+    assert st['right'] is None and st['T_rl'] is None
+    assert inp.count['no_motion'] == 1 and inp.count['no_right'] == 0
+
+
 def test_right_images_are_pruned_to_the_partner_of_the_oldest_left_image_kept(mods):
     inp, rec, calls, _ = _stereo_input(mods)
     inp.keyframe(1, 10.5, 4.0, gtsam.Pose2())

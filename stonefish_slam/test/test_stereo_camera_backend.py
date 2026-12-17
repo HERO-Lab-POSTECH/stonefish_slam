@@ -183,6 +183,16 @@ def test_the_null_counts_a_registration_that_failed_as_0_and_skips_a_pair_never_
     # a pair not attempted is not remembered as drawn: it counts if the keyframe later has what it needs
     rec.entries[1] = dict(rec.entries[1], reg=rec.backend.entry(None, _inputs(S, D))['reg'])
     assert rec.add_null(4, [1]) == 1 and len(rec.null) == 3 and (4, 1) in rec.drawn
+
+
+def test_a_right_image_without_a_relative_pose_is_no_stereo_frame_not_a_synchronous_pair(mods):
+    """Spec review S3: T_rl None with a right image present must not be read as a synchronous rectified pair."""
+    S = _setup(mods)
+    backend = S['backend']
+    e = backend.entry(None, dict(_inputs(S, gtsam.Pose2()), T_rl=None))
+    assert e['reg']['frame'] is None and backend.count['no_relative_pose'] == 1
+    full = backend.entry(None, _inputs(S, gtsam.Pose2()))
+    assert backend.register(full, e) == (None, None, None)                # A = without a frame: not attempted
 def test_the_ground_only_u_f_parts_are_an_explicit_error_for_the_stereo_backend_not_a_key_error(mods):
     """measure_parts (the calibration's U, F) is the ground method's; a stereo fit (dict(B=...)) has none — a
     ValueError that says so, where it used to be KeyError('f')."""

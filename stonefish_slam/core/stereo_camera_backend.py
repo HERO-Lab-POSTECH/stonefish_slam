@@ -59,7 +59,7 @@ class StereoRegistration:
 
     def entry(self, floor, stereo=None) -> dict:
         """What this backend keeps for a keyframe. ``stereo``: dict(left, right (grey images; right None = missing),
-        T_rl (``right_from_left`` or None = synchronous), R_lb (level <- body at that instant), D (gtsam.Pose2,
+        T_rl (``right_from_left``; None with a right image = no stereo frame, never a synchronous pair), R_lb (level <- body at that instant), D (gtsam.Pose2,
         that instant's body in the keyframe's)) or None (no stereo image for this keyframe: it can be neither
         A nor B of a pair)."""
         if stereo is None or self.rig is None:
@@ -74,6 +74,8 @@ class StereoRegistration:
         frame = None
         if stereo['right'] is None:
             self.count['no_right_image'] += 1
+        elif stereo['T_rl'] is None:
+            self.count['no_relative_pose'] += 1     # never a synchronous pair assumed: no frame, the pair not attempted
         else:
             right = self.front.extract(stereo['right'])
             lr, _ = self.front.match(feats, right)
