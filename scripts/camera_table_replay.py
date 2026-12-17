@@ -14,8 +14,12 @@ j earlier, z the pose of i in j's keyframe frame, cov its covariance before the 
   * the package's null prior is switched off: the run's own draws only (V00).
 
 The two-image rule and the table are the experiment's; this script computes nothing from images. It is E0 of
-tracks/stereo-loop-module-design.md when run on the PR's base commit (09efee0) and the experiment's inputs, and
-E3's replay of a recorded table afterwards.
+tracks/stereo-loop-module-design.md — the base reproduction, run on the PR's base commit (09efee0) and the
+experiment's inputs — and nothing else: it tests no port of the stereo module. E3 (the module computing the pairs
+itself on request, no table) is the package's own path, not this script.
+
+The table is a pickle: it is read with pickle.load, so only a file made by the experiment's own pairs script
+(camstereo/bin2/s2_pairs.py) may be given — a pickle from elsewhere can run code.
 
 usage: camera_table_replay.py --table TABLE.pkl --scale S [--req-out REQ.pkl] [--base-scripts DIR] DUMP OUT.npz
            [every loop_closure_offline.py option: --camera CAM.pkl --nav-bias MODE:K --nav-dr TRAJ.npz --log ...]
@@ -34,7 +38,8 @@ import numpy as np
 
 
 def main():
-    ap = argparse.ArgumentParser(add_help=False)
+    # -h shows this wrapper's options (the usage above); the solver's own are loop_closure_offline.py -h
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--table', required=True)
     ap.add_argument('--scale', type=float, required=True)
     ap.add_argument('--req-out', default='')
@@ -43,7 +48,7 @@ def main():
     sys.path.insert(0, os.path.abspath(mine.base_scripts))
     import loop_closure_offline as base
     with open(mine.table, 'rb') as fh:
-        table = pickle.load(fh)
+        table = pickle.load(fh)     # trusted input only (see the module doc): a pickle can run code
     requested = set()
     original = base.camera_source
 
@@ -67,7 +72,7 @@ def main():
         def measure(i, j):
             if i not in cam.entries or j not in cam.entries:
                 return None
-            t = table.get((i, j))
+            t = table.get((int(i), int(j)))      # the table's keys are ints, as in add_null
             if t is None:
                 requested.add((int(i), int(j)))
                 return None
