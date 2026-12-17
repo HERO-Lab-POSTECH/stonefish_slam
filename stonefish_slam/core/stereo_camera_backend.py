@@ -66,6 +66,11 @@ class StereoRegistration:
             self.count['no_stereo_image'] += 1
             return dict(reg=None)
         feats = self.front.extract(stereo['left'])
+        # ponytail: every keyframe keeps its left descriptors for good — 2048 x 256 x 4 B = 2 MiB each (about 2,000
+        # keyframes an hour = 4 GiB; a ground entry is ~85 kB), with no cap. The descriptors' precision is not
+        # lowered here: LightGlue's matches, and so the statistics measured offline (V00), would change.
+        # Upgrade path: float16 descriptors or a cap / paging of old keyframes (or the left grey image alone, 0.3 MB,
+        # extracted again per pair) — each changes the matches or the cost, so measure again (design §5, E2) first.
         frame = None
         if stereo['right'] is None:
             self.count['no_right_image'] += 1
