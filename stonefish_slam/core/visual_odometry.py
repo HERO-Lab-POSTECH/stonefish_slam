@@ -352,8 +352,10 @@ def stereo_pair_motion(uvl, uvr, uvb, K, baseline, sigma_px, T_bc, T_rl=None, sc
     sigma_px is the noise at scale 1. None = every feature at scale 1.
 
     Returns:
-        dict(ok, xyyaw, cov, cov6, n_inliers, var_factor) or dict(ok=False, why).
+        dict(ok, xyyaw, cov, cov6, n_inliers, var_factor, R, t) or dict(ok=False, why).
         var_factor is the a-posteriori variance factor s^2 (1 when sigma_px is right).
+        R, t: the BA solution p_B = R p_A + t (left-camera optical frames), the pose xyyaw and cov are
+        propagated from — for a caller that projects it another way (core/stereo_registration.py).
     """
     uvl, uvr, uvb = (np.asarray(a, np.float64) for a in (uvl, uvr, uvb))
     if len(uvl) < 6:
@@ -397,7 +399,7 @@ def stereo_pair_motion(uvl, uvr, uvb, K, baseline, sigma_px, T_bc, T_rl=None, sc
     cov6 = var_factor * sigma_px ** 2 * np.linalg.inv(S)
     xyyaw, cov = propagate_tangent_cov(R, t, cov6, T_bc)
     return {'ok': True, 'xyyaw': xyyaw, 'cov': cov, 'cov6': cov6, 'n_inliers': int(n),
-            'var_factor': float(var_factor)}
+            'var_factor': float(var_factor), 'R': R, 't': t}
 
 
 def _sampson_px(par, x1, x2, f):

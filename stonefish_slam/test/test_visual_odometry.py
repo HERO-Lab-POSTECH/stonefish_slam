@@ -203,3 +203,31 @@ def test_rig_rejects_a_non_rectified_pair(load_module):
     m = _vo(load_module)
     with pytest.raises(ValueError):
         m.CameraRig(K, 640, 480, [LEFT[0], (0.30, 0.06, 0.1)], [LEFT[1], RIGHT[1]])
+
+
+def test_stereo_pair_motion_returns_the_ba_pose_its_covariance_was_propagated_from(load_module, monkeypatch):
+    """U1: `R` and `t` of the result are the arguments the BA solution was handed to propagate_tangent_cov with,
+    and body_increment of them is `xyyaw`; a failed result carries neither."""
+    m = _vo(load_module)
+    T_bc = m.se3(m.rpy_matrix(*LEFT[1]), np.array(LEFT[0]))
+    rng = np.random.default_rng(5)
+    truth = np.array([0.7, 0.05, np.radians(4.0)])
+    T_cam = _cam_transform(m, _body_T(*truth), T_bc)
+    P = _scene(rng)
+    ul, _ = _project(P)
+    ur, _ = _project(P, m.se3(np.eye(3), np.array([-0.12, 0, 0])))
+    ub, zb = _project(P, T_cam)
+    ok = (ub[:, 0] > 0) & (ub[:, 0] < 640) & (ub[:, 1] > 0) & (ub[:, 1] < 480) & (zb > 0)
+    ul, ur, ub = (a[ok] + rng.normal(0, 0.5, a[ok].shape) for a in (ul, ur, ub))
+    keep, sigma = m.stereo_rows(ul, ur, K)
+    seen = []
+    orig = m.propagate_tangent_cov
+    monkeypatch.setattr(m, 'propagate_tangent_cov',
+                        lambda R, t, cov6, T: seen.append((np.array(R), np.array(t))) or orig(R, t, cov6, T))
+    res = m.stereo_pair_motion(ul[keep], ur[keep], ub[keep], K, 0.12, sigma, T_bc)
+    assert res['ok'] and len(seen) == 1
+    np.testing.assert_array_equal(res['R'], seen[0][0])
+    np.testing.assert_array_equal(res['t'], seen[0][1])
+    np.testing.assert_allclose(m.body_increment(m.se3(res['R'], res['t']), T_bc), res['xyyaw'], atol=1e-12)
+    failed = m.stereo_pair_motion(ul[:3], ur[:3], ub[:3], K, 0.12, sigma, T_bc)
+    assert not failed['ok'] and 'R' not in failed and 't' not in failed
