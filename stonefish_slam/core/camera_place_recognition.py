@@ -66,6 +66,13 @@ interval (core/scan_match_covariance.random_walk_covariance, ``odom_noise_densit
 factor model only without a reported navigation covariance and with ``odom_heading_sigma`` 0; how it differs in
 the default setting: the ponytail note in core/camera_loop_input.py). So an image far from its keyframe is used with a wider covariance rather than
 dropped by a threshold (tracks/camera-loop.md §13).
+
+Registration (2) and the covariance it carries (4) are a backend of this class: ``GroundRegistration`` is the
+bird's-eye floor method above; ``StereoRegistration`` (core/stereo_camera_backend.py) registers learned stereo
+features by the visual odometry's stereo geometry (core/stereo_registration.py). Retrieval, the footprint
+sector, the null, the significance test, the precision requirement, D's carrying and ``d_covariance`` stay here
+and are the same for both. The footprint is the floor points' either way (``footprint_sector``): it needs an
+altitude and a level floor under the vehicle, which the stereo method itself does not.
 """
 
 from __future__ import annotations
@@ -463,6 +470,60 @@ def _same_condition(a, b) -> bool:
     return a.shape == b.shape and bool(np.allclose(a, b, rtol=1e-9, atol=0.0))
 
 
+def footprint_sector(P: np.ndarray, D: gtsam.Pose2) -> tuple:
+    """Camera footprint (range_min, range_max, bearing_min, bearing_max) in the keyframe frame: 5th-95th
+    percentiles of the floor points P (N, 2, body frame at the image instant) carried by D (the image instant's
+    body in the keyframe's). Measured, like the sonar's band."""
+    P = np.asarray(P, np.float64)
+    c, s = np.cos(D.theta()), np.sin(D.theta())
+    Pk = np.c_[D.x() + c * P[:, 0] - s * P[:, 1], D.y() + s * P[:, 0] + c * P[:, 1]]   # keyframe frame
+    r, b = np.hypot(Pk[:, 0], Pk[:, 1]), np.arctan2(Pk[:, 1], Pk[:, 0])
+    return (float(np.percentile(r, 5)), float(np.percentile(r, 95)),
+            float(np.percentile(b, 5)), float(np.percentile(b, 95)))
+
+
+class GroundRegistration:
+    """Registration backend of the bird's-eye floor (module doc 2 and 4): a similarity fit of the floor points
+    about the camera's nadir, its covariance from the fit and the even scale split.
+
+    A backend serves the ``CameraPlaceRecognition`` it is bound to (``bind``): ``entry`` (what it keeps per
+    keyframe), ``register`` (pose of image i in image j, the inlier count, the fit), ``carry`` (the D that
+    carries its registration to the keyframes), ``covariance`` (of the registration in the keyframe frame, D's
+    error not yet in) and ``conditions`` (what a null pool drawn with it depends on). The settings it uses —
+    gate, nadir, ground_sigma, cov_scale, scale_sigma, mount, ORB feature count, the bird's-eye grid — are the
+    recognition's own (loop.camera.*), read through it.
+    """
+
+    method = 'ground'
+
+    def bind(self, rec: 'CameraPlaceRecognition') -> None:
+        self.rec = rec
+
+    def entry(self, floor, stereo=None) -> dict:
+        return dict(floor=floor)
+
+    def register(self, ei: dict, ej: dict):
+        """(z_img, n, fit) of image i in image j (``register``)."""
+        return register(ei['floor'], ej['floor'], self.rec.gate, self.rec.nadir)
+
+    def carry(self, entry: dict) -> gtsam.Pose2:
+        return entry['D']
+
+    def covariance(self, fit: dict, Ad: np.ndarray) -> np.ndarray:
+        """cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F of the fit, right perturbation of the keyframe by
+        ``Ad`` = Ad(D_i) (the calibration fits both numbers)."""
+        f = np.r_[fit['f'], 0.0]
+        U, F = Ad @ fit['U'] @ Ad.T, Ad @ np.outer(f, f) @ Ad.T
+        U, F = 0.5 * (U + U.T), 0.5 * (F + F.T)
+        return self.rec.cov_scale * self.rec.ground_sigma ** 2 * U + 0.5 * self.rec.scale_sigma ** 2 * F
+
+    def conditions(self) -> dict:
+        """The inlier gate, ORB's feature count, the bird's-eye grid and the camera mount."""
+        r = self.rec
+        g = r.GROUND_GRID
+        return dict(gate=r.gate, n_features=r.n_features, ground_grid=[g['res'], *g['fwd'], *g['lat']], mount=r.mount)
+
+
 class CameraPlaceRecognition:
     """Keyframe store, retrieval, registration and the inlier-count null (see the module doc).
 
@@ -482,13 +543,16 @@ class CameraPlaceRecognition:
         mount: the left camera's mount as configured, loop.camera.camera_xyz + camera_rpy (6 values): the
             bird's-eye view, so the null's inlier counts, depend on it — a condition of a prior pool (None = not
             given). Known before the CameraInfo that ``set_camera`` waits for, when the prior is read.
+        backend: the registration method (GroundRegistration — None — or StereoRegistration).
     """
 
     GROUND_GRID = dict(res=0.04, fwd=(2.0, 14.0), lat=(-9.0, 9.0))   # GroundImage's grid (computation settings)
 
     def __init__(self, vocabulary: Vocabulary, ground_sigma: float, cov_scale: float,
                  confidence: float = 0.99, top_k: int = 5, n_features: int = 2000, scale_sigma: float = 0.0,
-                 tolerance: float = 1.0, null_prior=None, mount=None):
+                 tolerance: float = 1.0, null_prior=None, mount=None, backend=None):
+        self.backend = GroundRegistration() if backend is None else backend
+        self.backend.bind(self)
         self.vocabulary = vocabulary
         self.mount = None if mount is None else [float(v) for v in np.ravel(mount)]
         self.top_k = max(1, int(top_k))
@@ -525,11 +589,10 @@ class CameraPlaceRecognition:
 
     def null_conditions(self) -> dict:
         """What the inlier-count null depends on, stored with a prior pool (save_null_prior) and checked when one
-        is read (load_null_prior): the inlier gate, top_k (which pairs are drawn), the vocabulary, ORB's feature
-        count, the bird's-eye grid and the camera mount."""
-        g = self.GROUND_GRID
-        return dict(gate=self.gate, top_k=self.top_k, vocabulary=self.vocabulary.digest(), n_features=self.n_features,
-                    ground_grid=[g['res'], *g['fwd'], *g['lat']], mount=self.mount)
+        is read (load_null_prior): top_k (which pairs are drawn), the vocabulary and the registration backend's
+        conditions (ground: the inlier gate, ORB's feature count, the bird's-eye grid and the camera mount; stereo:
+        the method and its detector and matcher). A pool drawn by one method is refused by the other."""
+        return dict(top_k=self.top_k, vocabulary=self.vocabulary.digest(), **self.backend.conditions())
 
     def set_camera(self, K, T_bc: np.ndarray) -> None:
         """Intrinsics (CameraInfo.k) and the left camera's mount (4x4 body <- camera); the camera's nadir
@@ -538,24 +601,25 @@ class CameraPlaceRecognition:
         self.nadir = np.asarray(T_bc, np.float64)[:2, 3].copy()
 
     # ------------------------------------------------------------------ keyframes
-    def add(self, key: int, gray: np.ndarray, altitude, R_lb: np.ndarray, D: gtsam.Pose2, D_cov=None) -> bool:
-        """Store keyframe ``key``: word vector, floor points, footprint sector, D and its covariance (the
-        navigation increment's over the image-to-keyframe interval, D's right perturbation; None = 0).
-        False if no floor."""
+    def add(self, key: int, gray: np.ndarray, altitude, R_lb: np.ndarray, D: gtsam.Pose2, D_cov=None,
+            stereo=None) -> bool:
+        """Store keyframe ``key``: word vector, footprint sector, D and its covariance (the navigation
+        increment's over the image-to-keyframe interval, D's right perturbation; None = 0), and what the
+        registration backend keeps (ground: the floor points). False if no floor: the entry's condition is the
+        floor points, whichever backend registers.
+
+        stereo: the backend's own input when its image is not this one (StereoRegistration: the stereo image
+        pair, T_rl, R_lb and D of its instant); None for the ground method."""
         if self.ground is None:
             return False
         f = self.ground.features(gray, altitude, R_lb)
         if f is None or len(f[0]) < 20:     # 5th/95th percentiles need 20 points to differ from min/max
             return False
         D = D if D is not None else gtsam.Pose2()
-        P = f[0].astype(np.float64)
-        c, s = np.cos(D.theta()), np.sin(D.theta())
-        Pk = np.c_[D.x() + c * P[:, 0] - s * P[:, 1], D.y() + s * P[:, 0] + c * P[:, 1]]   # keyframe frame
-        r, b = np.hypot(Pk[:, 0], Pk[:, 1]), np.arctan2(Pk[:, 1], Pk[:, 0])
-        sector = (float(np.percentile(r, 5)), float(np.percentile(r, 95)),
-                  float(np.percentile(b, 5)), float(np.percentile(b, 95)))
-        self.entries[key] = dict(vec=self.vocabulary.vector(image_descriptors(gray, self.orb)), floor=f,
-                                 sector=sector, D=D, D_cov=np.zeros((3, 3)) if D_cov is None else np.asarray(D_cov))
+        self.entries[key] = dict(vec=self.vocabulary.vector(image_descriptors(gray, self.orb)),
+                                 sector=footprint_sector(f[0], D), D=D,
+                                 D_cov=np.zeros((3, 3)) if D_cov is None else np.asarray(D_cov),
+                                 **self.backend.entry(f, stereo))
         return True
 
     def sector(self, key: int):
@@ -578,18 +642,26 @@ class CameraPlaceRecognition:
         ei, ej = self.entries.get(i), self.entries.get(j)
         if ei is None or ej is None:
             return None, 0, None
-        return register(ei['floor'], ej['floor'], self.gate, self.nadir)
+        return self.backend.register(ei, ej)
 
-    def measure_parts(self, i: int, j: int):
-        """Keyframe i in keyframe j's frame: (gtsam.Pose2 z, U, F, inlier count, relative scale) or None —
-        the covariance is cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F (the calibration fits both)."""
+    def _carried(self, i: int, j: int):
+        """(z_k, Ad, n, fit) of keyframe i in keyframe j, or None: the backend's registration of the two images
+        carried to the keyframes, z_k = D_j z D_i^-1, right perturbation by Ad(D_i) (the D's are the backend's
+        images' — ``backend.carry``)."""
         z, n, fit = self._register(i, j)
         if z is None:
             return None
-        Di, Dj = self.entries[i]['D'], self.entries[j]['D']
-        # image instants -> keyframe instants: z_kf = Dj z Di^-1; right perturbation by Ad(Di)
+        Di, Dj = self.backend.carry(self.entries[i]), self.backend.carry(self.entries[j])
         zk = Dj.compose(gtsam.Pose2(*z)).compose(Di.inverse())
-        Ad = Di.AdjointMap()
+        return zk, Di.AdjointMap(), n, fit
+
+    def measure_parts(self, i: int, j: int):
+        """Ground method: keyframe i in keyframe j's frame: (gtsam.Pose2 z, U, F, inlier count, relative scale)
+        or None — the covariance is cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F (the calibration fits both)."""
+        c = self._carried(i, j)
+        if c is None:
+            return None
+        zk, Ad, n, fit = c
         f = np.r_[fit['f'], 0.0]
         U, F = Ad @ fit['U'] @ Ad.T, Ad @ np.outer(f, f) @ Ad.T
         if self.trace is not None:
@@ -598,14 +670,16 @@ class CameraPlaceRecognition:
 
     def measure(self, i: int, j: int):
         """Keyframe i in keyframe j's frame: (gtsam.Pose2 z, 3x3 covariance, inlier count) or None. The
-        covariance adds to the registration's two terms the error of the two D's that carry it to the keyframes
-        (``d_covariance``)."""
-        m = self.measure_parts(i, j)
-        if m is None:
+        covariance adds to the registration's (``backend.covariance``) the error of the two D's that carry it to
+        the keyframes (``d_covariance``)."""
+        c = self._carried(i, j)
+        if c is None:
             return None
-        zk, U, F, n, _ = m
-        return (zk, self.cov_scale * self.ground_sigma ** 2 * U + 0.5 * self.scale_sigma ** 2 * F
-                + self.d_covariance(i, j, zk), n)
+        zk, Ad, n, fit = c
+        if self.trace is not None and 'scale' in fit:
+            self.trace.append((int(i), int(j), int(n), float(fit['scale'])))
+        cov = self.backend.covariance(fit, Ad) + self.d_covariance(i, j, zk)
+        return zk, 0.5 * (cov + cov.T), n
 
     def d_covariance(self, i: int, j: int, zk: gtsam.Pose2) -> np.ndarray:
         """The two D's errors in z_k = D_j z D_i^-1, right perturbation: D_j <- D_j Exp(d) gives
