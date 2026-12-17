@@ -54,6 +54,7 @@ on disk: without them the camera source is off (an error in the log), never sile
 """
 
 import bisect
+import math
 import os
 import threading
 import time
@@ -168,6 +169,10 @@ class CameraLoopInput:
                 log.error('loop camera: off — loop.camera.method stereo needs camera_vo.image_topics = [left, right]; '
                           'sonar loops only')
                 return None
+            bad = cls._stereo_value_error(g)
+            if bad:
+                log.error(f'loop camera: off — {bad}; sonar loops only')
+                return None
             backend = cls._stereo_backend(g, log)
             if backend is None:
                 return None
@@ -204,10 +209,30 @@ class CameraLoopInput:
         return cls(node, qos, pose3_at, rec, path, nav_density=g('odom_noise_density'))
 
     @staticmethod
+    def _stereo_value_error(g):
+        """The first stereo setting whose value cannot be used, as a message naming it and its value, or None. A value
+        error is not a missing dependency (``_stereo_backend``): the two are told apart in the log."""
+        scale, tau = g('loop.camera.stereo_cov_scale'), g('loop.camera.stereo_time_offset')
+        if not (math.isfinite(scale) and scale > 0):
+            return f"loop.camera.stereo_cov_scale must be a finite number > 0 (the BA covariance's multiplier), got {scale!r}"
+        if not math.isfinite(tau):
+            return f'loop.camera.stereo_time_offset must be a finite number of seconds, got {tau!r}'
+        if g('loop.camera.max_keypoints') <= 0:
+            return f"loop.camera.max_keypoints must be > 0 (SuperPoint's keypoint budget), got {g('loop.camera.max_keypoints')!r}"
+        if g('loop.camera.detector_resize') <= 0:
+            return f"loop.camera.detector_resize must be > 0 px (SuperPoint's resize), got {g('loop.camera.detector_resize')!r}"
+        if g('loop.camera.torch_threads') < 1:
+            return f"loop.camera.torch_threads must be >= 1, got {g('loop.camera.torch_threads')!r}"
+        if g('loop.camera.device') not in ('auto', 'cuda', 'cpu'):
+            return f"loop.camera.device must be 'auto', 'cuda' or 'cpu', got {g('loop.camera.device')!r}"
+        return None
+
+    @staticmethod
     def _stereo_backend(g, log):
         """The stereo registration backend, or None (logged as an error): torch, LightGlue, a CUDA device and the two
         weight files are all optional dependencies of the package, and without any of them the camera source is off —
-        the bird's-eye method does not stand in for it (that would blur which method an evaluation measured)."""
+        the bird's-eye method does not stand in for it (that would blur which method an evaluation measured). The
+        settings' values were checked before (``_stereo_value_error``)."""
         try:
             from stonefish_slam.core.learned_features import LearnedFrontEnd
             from stonefish_slam.core.stereo_camera_backend import StereoRegistration
@@ -236,6 +261,7 @@ class CameraLoopInput:
         self._lock = threading.Lock()   # the image buffer: image thread appends, keyframe thread reads
         self._t_done = None             # stamp of the last keyframe processed
         self._t_first = None            # first image stamp received (with `received`: images missing in the stream)
+        self._rig_error_logged = False  # the unusable stereo rig is logged once, not with every CameraInfo
         self.pose3_at = pose3_at
         self.nav_density = np.zeros(3) if nav_density is None else np.asarray(nav_density, np.float64)
         # received: images that reached the callback; lost: images the middleware reports lost in transport
@@ -287,7 +313,9 @@ class CameraLoopInput:
                 try:
                     self.recognition.backend.set_rig(CameraRig(msg.k, msg.width, msg.height, self.vo_xyz, self.vo_rpy))
                 except ValueError as e:     # a non-rectified pair: no stereo method, the callback must not raise
-                    self.log.error(f"loop camera: stereo rig unusable ({e}); no camera entries")
+                    if not self._rig_error_logged:      # every CameraInfo (the image rate) would say it again
+                        self._rig_error_logged = True
+                        self.log.error(f"loop camera: stereo rig unusable ({e}); no camera entries (said once)")
                     return
             self.recognition.set_camera(rig.K, rig.T_bc[0])
 

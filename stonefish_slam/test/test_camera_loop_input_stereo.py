@@ -283,8 +283,9 @@ def test_the_stereo_rig_comes_from_camera_vo_mounts_and_a_bad_pair_is_an_error_n
     bad = [0.30, -0.06, 0.0, 0.30, 0.06, 0.1]                           # a right camera 0.1 m below: not rectified
     inp, rec, calls, node = _stereo_input(mods, rig_params={'camera_vo.camera_xyz': bad})
     rec.ground = None
-    inp._on_info(info)
-    assert rec.ground is None and [l for k, l in node.lines if k == 'error' and 'rig unusable' in l]
+    for _ in range(5):                                                  # a CameraInfo per image: said once (review S5)
+        inp._on_info(info)
+    assert rec.ground is None and len([l for k, l in node.lines if k == 'error' and 'rig unusable' in l]) == 1
 
 
 # ------------------------------------------------------------------ U7: ground unchanged
@@ -376,6 +377,21 @@ def _create_stereo(mods, tmp_path, monkeypatch, **overrides):
                             'loop.camera.device': 'cpu', **overrides})
     pose = lambda ns: gtsam.Pose3(gtsam.Rot3(), gtsam.Point3(ns * 1e-9, 0.0, 0.0))     # noqa: E731
     return m.CameraLoopInput.create(node, None, pose), node
+
+
+@pytest.mark.parametrize('key, value', [
+    ('stereo_cov_scale', 0.0), ('stereo_cov_scale', -21.36), ('stereo_cov_scale', float('nan')),
+    ('stereo_cov_scale', float('inf')), ('stereo_time_offset', float('nan')), ('max_keypoints', 0),
+    ('detector_resize', -1), ('torch_threads', 0), ('device', 'tpu')])
+def test_a_stereo_setting_that_cannot_be_used_is_a_value_error_naming_it_not_a_missing_dependency(
+        mods, tmp_path, monkeypatch, key, value):
+    """Quality review S6: checked at load, each with its own message; the front end (fake, would build) is never
+    reached, and the log does not say a dependency is missing."""
+    inp, node = _create_stereo(mods, tmp_path, monkeypatch, **{f'loop.camera.{key}': value})
+    assert inp is None and node.subs == []
+    errors = [l for k, l in node.lines if k == 'error']
+    assert len(errors) == 1 and f'loop.camera.{key}' in errors[0] and 'cannot start' not in errors[0]
+    assert repr(value) in errors[0] and 'sonar loops only' in errors[0]
 
 
 def test_the_configured_tau_reaches_the_stereo_image_selection(mods, tmp_path, monkeypatch):
