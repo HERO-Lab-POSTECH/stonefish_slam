@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Stereo registration backend of the camera place recognition (core/camera_place_recognition.py).
+
+Where ``GroundRegistration`` remaps one image onto a level floor, this backend registers *learned stereo
+features*: per keyframe a left and a right image go through the feature front end (``core/learned_features``
+in the node; anything with ``extract`` / ``match`` / ``conditions`` here), their left/right matches that agree
+in their image rows triangulate points, and a later keyframe's left features matched to the earlier keyframe's
+give the pose by the visual odometry's stereo geometry (``core/stereo_registration.py``). No altitude, no floor
+model and no scale ambiguity enter the registration.
+
+The covariance is ``stereo_cov_scale`` x the bundle adjustment's (``loop.camera.stereo_cov_scale``). That scale
+is not a measured noise level: it was fitted on two simulated recordings without ground truth (the geometric
+mean of the two recordings' own fits, tracks/camera-stereo-loop.md §11.11) because the BA's covariance is
+optimistic by a factor that changes from recording to recording and whose cause is not known (decision D1 of
+tracks/stereo-loop-module-design.md).
+
+The entry keeps, per keyframe, the left keypoints and descriptors (the later keyframes' matches need them), the
+stereo frame (None when the right image is missing or too few pairs agree), the keyframe's level <- body at the
+stereo image's instant and D, the body at that instant in the keyframe's — the D that carries this backend's
+registration to the keyframes (it is not the D of the image the footprint was made from when the two rules pick
+different images).
+"""
+
+from collections import Counter
+
+import gtsam
+import numpy as np
+
+from stonefish_slam.core.stereo_registration import register as register_pair
+from stonefish_slam.core.stereo_registration import stereo_frame
+
+
+class StereoRegistration:
+    """Registration backend: learned stereo features + the visual odometry's stereo geometry.
+
+    Args:
+        front: feature front end — ``extract(gray) -> Feats`` (kp (N, 2) float64, desc), ``match(fa, fb) ->
+            (matches (K, 2) int32, scores)`` and ``conditions() -> dict`` (what its features depend on).
+        cov_scale: ``loop.camera.stereo_cov_scale``, the BA covariance's multiplier.
+    """
+
+    method = 'stereo'
+
+    def __init__(self, front, cov_scale: float):
+        self.front = front
+        self.cov_scale = float(cov_scale)
+        self.rig = None
+        self.rec = None
+        self.count = Counter()     # why a keyframe has no stereo frame / a pair did not register
+
+    def bind(self, rec) -> None:
+        self.rec = rec
+
+    def set_rig(self, rig) -> None:
+        """The stereo CameraRig (intrinsics and the two mounts), known when the CameraInfo arrives."""
+        if not rig.stereo:
+            raise ValueError('stereo registration needs a stereo rig')
+        self.rig = rig
+
+    def entry(self, floor, stereo=None) -> dict:
+        """What this backend keeps for a keyframe. ``stereo``: dict(left, right (grey images; right None = missing),
+        T_rl (``right_from_left`` or None = synchronous), R_lb (level <- body at that instant), D (gtsam.Pose2,
+        that instant's body in the keyframe's)) or None (no stereo image for this keyframe: it can be neither
+        A nor B of a pair)."""
+        if stereo is None or self.rig is None:
+            self.count['no_stereo_image'] += 1
+            return dict(reg=None)
+        feats = self.front.extract(stereo['left'])
+        frame = None
+        if stereo['right'] is None:
+            self.count['no_right_image'] += 1
+        else:
+            right = self.front.extract(stereo['right'])
+            lr, _ = self.front.match(feats, right)
+            frame = stereo_frame(feats.kp, right.kp, lr, self.rig.K, stereo['T_rl'])
+            if frame is None:
+                self.count['few_left_right_pairs'] += 1
+        return dict(reg=dict(feats=feats, frame=frame, R_lb=np.asarray(stereo['R_lb'], np.float64), D=stereo['D']))
+
+    def register(self, ei: dict, ej: dict):
+        """(z_img, n, fit) of image i in image j (A = j, the stereo frame; B = i, its left keypoints), or
+        (None, 0, None) with the reason counted. fit = dict(B): the BA covariance, level frame."""
+        ri, rj = ei.get('reg'), ej.get('reg')
+        if ri is None or rj is None or rj['frame'] is None:
+            self.count['no_stereo'] += 1
+            return None, 0, None
+        matches, _ = self.front.match(rj['feats'], ri['feats'])
+        z, B, n, why = register_pair(rj['frame'], ri['feats'].kp, matches, self.rig, rj['R_lb'], ri['R_lb'])
+        self.count[why] += 1
+        return (None, 0, None) if z is None else (z, n, dict(B=B))
+
+    def carry(self, entry: dict) -> gtsam.Pose2:
+        return entry['reg']['D']
+
+    def covariance(self, fit: dict, Ad: np.ndarray) -> np.ndarray:
+        """stereo_cov_scale x the BA covariance, right perturbation of the keyframe by ``Ad`` = Ad(D_i)."""
+        return self.cov_scale * (Ad @ fit['B'] @ Ad.T)
+
+    def conditions(self) -> dict:
+        """The method and the front end's (detector, matcher, weights): another one draws another null."""
+        return dict(method=self.method, **self.front.conditions())
