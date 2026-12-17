@@ -34,6 +34,18 @@ threshold, and at server load ~40 it dropped a third of the keyframes (tracks/ca
 default callback group with the keyframe processing, lagged behind it: live replay 12-08, 95 of 110
 and then 28 of 73 keyframes without a pose.) When no image arrives nothing is added. Runtime inputs
 only — no ground truth.
+
+``loop.camera.method`` 'stereo' registers learned stereo features instead of the bird's-eye floor
+(core/stereo_camera_backend.py). The entry then takes two images, as the offline experiment did: the item
+image — the one above, nearest the keyframe stamp, for the word vector, the footprint and D's covariance — and
+the stereo image, the left image nearest ``stamp - camera_vo.time_offset`` with its right partner (nearest to the
+left's stamp), for the registration; their D, level <- body (the navigation attitude's roll and pitch at the
+stereo image's content instant, stamp + time_offset) and T_rl (the right camera at its own stamp, the gyro's
+rotation and the navigation's translation between the two stamps; the navigation attitude's difference without
+gyro samples; none — a synchronous rectified pair — without poses) are its own, the same two images when the two
+rules pick one. The right image, the IMU and the camera mounts are ``camera_vo.*``'s, read here, not declared
+twice. The stereo method needs torch, LightGlue, a CUDA device and the weights on disk: without them the camera
+source is off (an error in the log), never silently the bird's-eye method.
 """
 
 import bisect
@@ -47,14 +59,15 @@ import cv2
 import gtsam
 import numpy as np
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.exceptions import ParameterAlreadyDeclaredException
 from rclpy.qos_event import SubscriptionEventCallbacks
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, Imu
 
 from stonefish_slam.core.camera_place_recognition import (CameraPlaceRecognition, Vocabulary, level_from_body,
                                                            load_null_prior)
-from stonefish_slam.core.camera_vo_input import _decode, _stamp_s
+from stonefish_slam.core.camera_vo_input import GyroBuffer, _decode, _stamp_s
 from stonefish_slam.core.scan_match_covariance import random_walk_covariance
-from stonefish_slam.core.visual_odometry import CameraRig
+from stonefish_slam.core.visual_odometry import CameraRig, right_from_left
 
 
 def nearest_covered(images, t: float, pose_at):
@@ -65,6 +78,19 @@ def nearest_covered(images, t: float, pose_at):
         if T is not None:
             return t_img, msg, T
     return None
+
+
+def _declare_once(node, name, default) -> None:
+    """declare_parameter unless another input of the node (camera_vo) has declared it with the same default."""
+    try:
+        node.declare_parameter(name, default)
+    except ParameterAlreadyDeclaredException:
+        pass
+
+
+def _gray(msg) -> np.ndarray:
+    img = _decode(msg)
+    return img[..., 0] if img.shape[2] == 1 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
 
 def default_config(name: str) -> str:
@@ -104,6 +130,14 @@ class CameraLoopInput:
         d('loop.camera.tolerance', 1.0)                         # m: the project's correct-loop bound (PLAN §2.1)
         d('loop.camera.null_prior', '')    # '' = share/stonefish_slam/config/camera_null_prior.npz, 'none' = no prior
         d('loop.camera.top_k', 5)
+        d('loop.camera.method', 'ground')         # 'ground' = the bird's-eye floor, 'stereo' = learned stereo features
+        d('loop.camera.stereo_cov_scale', 21.36)  # stereo: the BA covariance's multiplier (see config/slam.yaml)
+        d('loop.camera.device', 'auto')           # stereo: 'auto' (CUDA, else off), 'cuda', 'cpu'
+        d('loop.camera.max_keypoints', 2048)
+        d('loop.camera.detector_resize', 1024)
+        d('loop.camera.torch_threads', 2)
+        d('loop.camera.cv_threads', 1)
+        d('loop.camera.weights_dir', '')          # stereo: '' = TORCH_HOME; <dir>/checkpoints/<weights>.pth
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         log = node.get_logger()
         if not g('loop.camera.image_topic'):
@@ -115,12 +149,40 @@ class CameraLoopInput:
         except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:
             log.error(f'loop camera: off — vocabulary {path} unreadable ({type(e).__name__}: {e}); sonar loops only')
             return None
+        method = g('loop.camera.method')
+        backend = None
+        if method == 'stereo':
+            # the right image, the IMU, the two mounts and the camera latency are camera_vo's (declared there when it
+            # is on, here otherwise — same defaults)
+            _declare_once(node, 'camera_vo.image_topics', ['/bluerov2/stereo/left/image_color',
+                                                           '/bluerov2/stereo/right/image_color'])
+            _declare_once(node, 'camera_vo.imu_topic', '/bluerov2/imu')
+            _declare_once(node, 'camera_vo.camera_xyz', [0.30, -0.06, 0.0, 0.30, 0.06, 0.0])
+            _declare_once(node, 'camera_vo.camera_rpy', [1.0472, 0.0, 1.571, 1.0472, 0.0, 1.571])
+            _declare_once(node, 'camera_vo.time_offset', 0.0)
+            if len(g('camera_vo.image_topics')) < 2:
+                log.error('loop camera: off — loop.camera.method stereo needs camera_vo.image_topics = [left, right]; '
+                          'sonar loops only')
+                return None
+            backend = cls._stereo_backend(g, log)
+            if backend is None:
+                return None
+        elif method != 'ground':
+            log.error(f"loop camera: off — loop.camera.method '{method}' is not 'ground' or 'stereo'; sonar loops only")
+            return None
         rec = CameraPlaceRecognition(voc, g('loop.camera.ground_sigma'), g('loop.camera.covariance_scale'),
                                      confidence=g('loop.confidence'), top_k=g('loop.camera.top_k'),
                                      scale_sigma=g('loop.camera.scale_sigma'), tolerance=g('loop.camera.tolerance'),
-                                     mount=[*g('loop.camera.camera_xyz'), *g('loop.camera.camera_rpy')])
+                                     mount=[*g('loop.camera.camera_xyz'), *g('loop.camera.camera_rpy')],
+                                     backend=backend)
         prior_path = g('loop.camera.null_prior')
-        if prior_path == 'none':
+        if method == 'stereo':
+            # the calibration runs' pool is the bird's-eye method's null; the stereo method has none yet (a pool drawn
+            # by one method is refused by the other, null_conditions) — it waits for the run's own
+            if prior_path not in ('', 'none'):
+                log.warn(f"loop camera: loop.camera.null_prior {prior_path} ignored — the stereo method has no prior pool")
+            log.info("loop camera: stereo — no null prior; candidates wait for the run's own null pool")
+        elif prior_path == 'none':
             log.info("loop camera: no null prior (loop.camera.null_prior 'none'); candidates wait for the run's own "
                      "null pool")
         else:
@@ -137,6 +199,23 @@ class CameraLoopInput:
         # ponytail note in _keyframe for how it differs from the graph's model in the default setting)
         return cls(node, qos, pose3_at, rec, path, nav_density=g('odom_noise_density'))
 
+    @staticmethod
+    def _stereo_backend(g, log):
+        """The stereo registration backend, or None (logged as an error): torch, LightGlue, a CUDA device and the two
+        weight files are all optional dependencies of the package, and without any of them the camera source is off —
+        the bird's-eye method does not stand in for it (that would blur which method an evaluation measured)."""
+        try:
+            from stonefish_slam.core.learned_features import LearnedFrontEnd
+            from stonefish_slam.core.stereo_camera_backend import StereoRegistration
+            front = LearnedFrontEnd(device=g('loop.camera.device'), max_keypoints=g('loop.camera.max_keypoints'),
+                                    resize=g('loop.camera.detector_resize'), weights_dir=g('loop.camera.weights_dir'),
+                                    torch_threads=g('loop.camera.torch_threads'), cv_threads=g('loop.camera.cv_threads'))
+        except Exception as e:  # noqa: BLE001 — a missing optional dependency of any kind: log it, run on the sonar
+            log.error(f"loop camera: off — the stereo method cannot start ({type(e).__name__}: {e}); sonar loops "
+                      f"only (not replaced by loop.camera.method 'ground')")
+            return None
+        return StereoRegistration(front, g('loop.camera.stereo_cov_scale'))
+
     def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = '',
                  nav_density=None):
         g = lambda k: node.get_parameter(k).value  # noqa: E731
@@ -144,6 +223,7 @@ class CameraLoopInput:
         self.xyz = np.asarray(g('loop.camera.camera_xyz'), np.float64)
         self.rpy = np.asarray(g('loop.camera.camera_rpy'), np.float64)
         self.recognition = recognition
+        self.stereo = getattr(getattr(recognition, 'backend', None), 'method', 'ground') == 'stereo'
         self.images = deque()
         self._lock = threading.Lock()   # the image buffer: image thread appends, keyframe thread reads
         self._t_done = None             # stamp of the last keyframe processed
@@ -158,20 +238,82 @@ class CameraLoopInput:
         node.create_subscription(Image, g('loop.camera.image_topic'), self._on_image, qos, callback_group=group,
                                  event_callbacks=SubscriptionEventCallbacks(message_lost=self._on_lost))
         r = recognition
+        if self.stereo:
+            self._init_stereo(node, qos, group)
+            self.log.info(f"loop camera: stereo, left {g('loop.camera.image_topic')} right {self.right_topic} imu "
+                          f"{self.imu_topic or '(navigation attitude)'}, vocabulary {vocabulary_path}, stereo_cov_scale "
+                          f"{r.backend.cov_scale}, time_offset {self.tau} s, tolerance {r.tolerance} m, alpha "
+                          f"{r.alpha:.4f} (null minimum {r.null_min}), top_k {r.top_k}, front end "
+                          f"{r.backend.front.conditions()}")
+            return
         self.log.info(f"loop camera: {g('loop.camera.image_topic')}, vocabulary {vocabulary_path}, ground_sigma "
                       f"{r.ground_sigma} m (gate {r.gate:.3f} m), covariance_scale {r.cov_scale}, scale_sigma "
                       f"{r.scale_sigma}, tolerance {r.tolerance} m, alpha {r.alpha:.4f} (null minimum {r.null_min}, "
                       f"prior {len(r.null_prior)}), top_k {r.top_k}")
 
+    def _init_stereo(self, node, qos, group) -> None:
+        """What the stereo method adds: the right image and the IMU (camera_vo's topics, mounts and latency), their
+        buffers, the stereo rig's mounts."""
+        g = lambda k: node.get_parameter(k).value  # noqa: E731
+        topics = list(g('camera_vo.image_topics'))
+        self.right_topic, self.imu_topic = topics[1], g('camera_vo.imu_topic')
+        self.tau = float(g('camera_vo.time_offset'))
+        self.vo_xyz = np.asarray(g('camera_vo.camera_xyz'), np.float64).reshape(-1, 3)[:2]
+        self.vo_rpy = np.asarray(g('camera_vo.camera_rpy'), np.float64).reshape(-1, 3)[:2]
+        if topics[0] != g('loop.camera.image_topic') or not (np.allclose(self.vo_xyz[0], self.xyz) and
+                                                             np.allclose(self.vo_rpy[0], self.rpy)):
+            self.log.warn(f"loop camera: stereo — loop.camera.image_topic / camera_xyz / camera_rpy differ from "
+                          f"camera_vo.image_topics[0] / camera_xyz[:3] / camera_rpy[:3]: the left image and footprint "
+                          f"mount are loop.camera's, the stereo pair's are camera_vo's")
+        self.right = deque()            # (stamp, message) of the right images, behind the same lock as the left ones
+        self.gyro = GyroBuffer(self.HISTORY_S)
+        self.count.update(no_stereo_image=0, no_right=0, no_motion=0, no_gyro=0)
+        node.create_subscription(Image, self.right_topic, self._on_right, qos, callback_group=group)
+        if self.imu_topic:
+            node.create_subscription(Imu, self.imu_topic, self._on_imu, qos, callback_group=group)
+
     def _on_info(self, msg: CameraInfo) -> None:
         if self.recognition.ground is None:
             rig = CameraRig(msg.k, msg.width, msg.height, [self.xyz], [self.rpy])
+            if self.stereo:
+                try:
+                    self.recognition.backend.set_rig(CameraRig(msg.k, msg.width, msg.height, self.vo_xyz, self.vo_rpy))
+                except ValueError as e:     # a non-rectified pair: no stereo method, the callback must not raise
+                    self.log.error(f"loop camera: stereo rig unusable ({e}); no camera entries")
+                    return
             self.recognition.set_camera(rig.K, rig.T_bc[0])
 
     def _prune(self, t: float) -> None:
         """Drop the images stamped before t."""
         while self.images and self.images[0][0] < t:
             self.images.popleft()
+
+    def _prune_right(self) -> None:
+        """Drop the right images older than the right partner of the oldest left image kept (nearest to its stamp —
+        a partner can precede its left image by up to half a frame): no stamp threshold."""
+        if self.images and self.right:
+            t0 = self.images[0][0]
+            for _ in range(int(np.argmin([abs(t - t0) for t, _ in self.right]))):
+                self.right.popleft()
+
+    def _on_right(self, msg) -> None:
+        t = _stamp_s(msg.header.stamp)
+        with self._lock:
+            if self.right and t < self.right[0][0]:
+                self.right.clear()          # time went back past everything buffered (see _on_image)
+            if self.right and t < self.right[-1][0]:
+                bisect.insort(self.right, (t, msg), key=lambda e: e[0])
+            else:
+                self.right.append((t, msg))
+            while self.right and self.right[0][0] < t - self.HISTORY_S:
+                self.right.popleft()
+
+    def _on_imu(self, msg) -> None:
+        t, w = _stamp_s(msg.header.stamp), msg.angular_velocity
+        with self._lock:
+            if self.gyro.rows and t < self.gyro.rows[-1][0]:
+                self.gyro.rows.clear()      # time went back (a bag played again)
+            self.gyro.add(t, (w.x, w.y, w.z))
 
     def _on_image(self, msg) -> None:
         t = _stamp_s(msg.header.stamp)
@@ -186,6 +328,8 @@ class CameraLoopInput:
                 # lose their images. Upgrade: the node's clock jump callback (rclpy Clock.create_jump_callback with
                 # a JumpThreshold on backward jumps, as /clock goes back on a replay) resets the buffer instead.
                 self.images.clear()
+                if self.stereo:
+                    self.right.clear()
                 self._t_done = self._t_first = None
             if self.images and t < self.images[-1][0]:
                 # a late image (stamps out of order: two neighbours swapped, a second writer): in its place — it may
@@ -221,12 +365,57 @@ class CameraLoopInput:
             return False
         finally:
             self.recognition.last_add_s = time.perf_counter() - t0
+            if self.stereo:     # why registrations failed so far, next to the input's own counts (the [INSTR] line)
+                self.count.update({f'reg_{k}': v for k, v in self.recognition.backend.count.items()})
+
+    def _motion(self, t0: float, t1: float):
+        """Body at t1 in the body at t0 (4x4): the navigation's translation and, with IMU samples, the gyro's
+        rotation (the navigation's attitude difference is white AHRS noise over tens of ms, camera_vo_input.motion);
+        None where the navigation pairing has no pose."""
+        T0, T1 = self._pose(t0), self._pose(t1)
+        if T0 is None or T1 is None:
+            return None
+        M = np.linalg.inv(T0) @ T1
+        with self._lock:
+            R = self.gyro.rotation(t0, t1)
+        if R is None:
+            self.count['no_gyro'] += 1
+        else:
+            M[:3, :3] = R
+        return M
+
+    def _stereo_input(self, t_kf: float, dr_pose: gtsam.Pose2, images, right, msg_item, gray_item):
+        """The stereo method's own image pair of this keyframe (the module doc), or None. The left image is the one
+        nearest ``t_kf - time_offset`` that the navigation covers at its content instant (stamp + time_offset); its
+        right partner is the right image nearest the left's stamp."""
+        pick = nearest_covered(images, t_kf - self.tau, lambda s: self._pose(s + self.tau))
+        if pick is None:
+            self.count['no_stereo_image'] += 1
+            return None
+        t_l, msg_l, T_s = pick
+        gray_l = gray_item if msg_l is msg_item else _gray(msg_l)
+        gray_r = T_rl = None
+        if right:
+            t_r, msg_r = min(right, key=lambda e: abs(e[0] - t_l))
+            gray_r = _gray(msg_r)
+            move = self._motion(t_l, t_r)
+            if move is None:
+                self.count['no_motion'] += 1
+            else:
+                T_rl = right_from_left(self.recognition.backend.rig.T_bc[0], self.recognition.backend.rig.T_bc[1], move)
+        else:
+            self.count['no_right'] += 1
+        D = dr_pose.between(gtsam.Pose2(float(T_s[0, 3]), float(T_s[1, 3]), float(np.arctan2(T_s[1, 0], T_s[0, 0]))))
+        return dict(left=gray_l, right=gray_r, T_rl=T_rl, R_lb=level_from_body(T_s[:3, :3]), D=D)
 
     def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
         with self._lock:
             if self._t_done is not None and t_kf >= self._t_done:   # (earlier: time went back, a bag played again)
                 self._prune(self._t_done)
+                if self.stereo:
+                    self._prune_right()
             images = list(self.images)
+            right = list(self.right) if self.stereo else None
             t_first = self._t_first
             self._t_done = t_kf     # under the lock: the image thread resets it when time goes back
         # how far this keyframe is processed behind the image stream, and the stream so far (images missing =
@@ -243,8 +432,7 @@ class CameraLoopInput:
             return False
         t_img, msg, T_img = pick
         self.recognition.last_dt_img = t_img - t_kf
-        img = _decode(msg)
-        gray = img[..., 0] if img.shape[2] == 1 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gray = _gray(msg)
         D = dr_pose.between(gtsam.Pose2(float(T_img[0, 3]), float(T_img[1, 3]),
                                         float(np.arctan2(T_img[1, 0], T_img[0, 0]))))
         # ponytail: D's covariance is the random-walk density model alone, not the graph's model in the default
@@ -257,7 +445,8 @@ class CameraLoopInput:
         # pairing returns the navigation covariance with the pose (increment_position_covariance, as
         # slam._navigation_increment_cov) and yaw takes 2 sigma_h^2 when the heading factor is on; a model change
         # re-runs the pre-live gate and the live judgement (krit tracks/camera-loop.md §13).
+        kw = dict(stereo=self._stereo_input(t_kf, dr_pose, images, right, msg, gray)) if self.stereo else {}
         ok = self.recognition.add(key, gray, altitude, level_from_body(T_img[:3, :3]), D,
-                                  random_walk_covariance(self.nav_density, abs(t_img - t_kf)))
+                                  random_walk_covariance(self.nav_density, abs(t_img - t_kf)), **kw)
         self.count['added' if ok else 'no_floor'] += 1
         return ok
