@@ -9,7 +9,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / 'config' / 'slam.yaml'
-STEREO_KEYS = ('method', 'stereo_cov_scale', 'device', 'max_keypoints', 'detector_resize', 'torch_threads',
+STEREO_KEYS = ('method', 'stereo_cov_scale', 'stereo_time_offset', 'device', 'max_keypoints', 'detector_resize', 'torch_threads',
                'weights_dir')
 
 

@@ -107,7 +107,7 @@ def _stereo_params(tau=-0.028):
             'loop.camera.camera_xyz': XYZ[0], 'loop.camera.camera_rpy': RPY[0],
             'camera_vo.image_topics': [LEFT_T, RIGHT_T], 'camera_vo.imu_topic': IMU_T,
             'camera_vo.camera_xyz': [*XYZ[0], *XYZ[1]], 'camera_vo.camera_rpy': [*RPY[0], *RPY[1]],
-            'camera_vo.time_offset': tau}
+            'loop.camera.stereo_time_offset': tau}
 
 
 def _stereo_input(mods, tau=-0.028, right_lag=-0.032, n=10, rig_params=None):
@@ -350,10 +350,10 @@ def test_the_stereo_method_without_torch_or_cuda_or_weights_is_off_not_replaced(
     assert m.CameraLoopInput.create(node, None, lambda ns: None) is None and "'orb'" in node.lines[-1][1]
 
 
-def test_the_stereo_method_with_a_front_end_builds_the_backend_and_no_null_prior(mods, tmp_path, monkeypatch):
-    vo, m = mods
+def _fake_front_end(monkeypatch, tmp_path):
+    """Fake torch and lightglue modules and the two weight files on disk: a front end that builds on a CPU."""
     weights = tmp_path / 'w'
-    (weights / 'checkpoints').mkdir(parents=True)
+    (weights / 'checkpoints').mkdir(parents=True, exist_ok=True)
     lf = sys.modules['stonefish_slam.core.learned_features']
     (weights / 'checkpoints' / lf.SUPERPOINT_FILE).write_bytes(b'sp')
     (weights / 'checkpoints' / lf.LIGHTGLUE_FILE).write_bytes(b'lg')
@@ -367,11 +367,42 @@ def test_the_stereo_method_with_a_front_end_builds_the_backend_and_no_null_prior
     lg.SuperPoint = lg.LightGlue = net
     monkeypatch.setitem(sys.modules, 'torch', torch)
     monkeypatch.setitem(sys.modules, 'lightglue', lg)
-    # camera_vo has declared its own keys (time offset): the loop reads them, declares only the rest
+
+
+def _create_stereo(mods, tmp_path, monkeypatch, **overrides):
+    vo, m = mods
+    _fake_front_end(monkeypatch, tmp_path)
     node = _Node(overrides={'loop.camera.vocabulary': _voc(tmp_path), 'loop.camera.method': 'stereo',
-                            'loop.camera.device': 'cpu', 'loop.camera.null_prior': '/some/ground_prior.npz'},
-                 declared={'camera_vo.time_offset': -0.028})
-    inp = m.CameraLoopInput.create(node, None, lambda ns: None)
+                            'loop.camera.device': 'cpu', **overrides})
+    pose = lambda ns: gtsam.Pose3(gtsam.Rot3(), gtsam.Point3(ns * 1e-9, 0.0, 0.0))     # noqa: E731
+    return m.CameraLoopInput.create(node, None, pose), node
+
+
+def test_the_configured_tau_reaches_the_stereo_image_selection(mods, tmp_path, monkeypatch):
+    """Spec review S2: tau is config (loop.camera.stereo_time_offset, default -0.028 s, source in config/slam.yaml) and
+    method stereo applies it — the stereo image is the one nearest (keyframe stamp - tau) and its D is read at stamp +
+    tau — through create(), not through a hand-set attribute."""
+    for overrides, tau, image in (({}, -0.028, 10.6), ({'loop.camera.stereo_time_offset': 0.0}, 0.0, 10.5),
+                                  ({'loop.camera.stereo_time_offset': -0.1}, -0.1, 10.6)):
+        inp, node = _create_stereo(mods, tmp_path, monkeypatch, **overrides)
+        assert inp is not None and inp.tau == tau
+        inp._on_info(SimpleNamespace(k=K.ravel(), width=640, height=480))
+        calls = []
+        inp.recognition.add = lambda *a, **kw: calls.append((a, kw)) or True
+        for k in range(10):
+            inp._on_image(_image(round(10.0 + 0.1 * k, 3)))
+            inp._on_right(_image(round(10.0 + 0.1 * k - 0.032, 3)))
+        assert inp.keyframe(1, 10.53, 4.0, gtsam.Pose2()) is True
+        (args, kw), = calls
+        assert args[4].x() == pytest.approx(10.5, abs=1e-6)                     # the item image: nearest the keyframe
+        assert kw['stereo']['D'].x() == pytest.approx(image + tau, abs=1e-6), (overrides, kw['stereo']['D'].x())
+        assert f'stereo_time_offset {tau} s' in [l for k, l in node.lines if k == 'info' and 'stereo,' in l][0]
+
+
+def test_the_stereo_method_with_a_front_end_builds_the_backend_and_no_null_prior(mods, tmp_path, monkeypatch):
+    vo, m = mods
+    # camera_vo may have declared its own keys: the loop reads them, declares only the rest
+    inp, node = _create_stereo(mods, tmp_path, monkeypatch, **{'loop.camera.null_prior': '/some/ground_prior.npz'})
     assert inp is not None and inp.stereo and inp.tau == -0.028
     assert node.subs == ['/bluerov2/stereo/left/camera_info', '/bluerov2/stereo/left/image_color',
                          '/bluerov2/stereo/right/image_color', '/bluerov2/imu']

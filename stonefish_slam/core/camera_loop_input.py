@@ -38,15 +38,19 @@ only — no ground truth.
 ``loop.camera.method`` 'stereo' registers learned stereo features instead of the bird's-eye floor
 (core/stereo_camera_backend.py). The entry then takes two images, as the offline experiment did: the item
 image — the one above, nearest the keyframe stamp, for the word vector, the footprint and D's covariance — and
-the stereo image, the left image nearest ``stamp - camera_vo.time_offset`` with its right partner (nearest to the
-left's stamp), for the registration; their D (the navigation at the image's content instant, stamp + time_offset),
-level <- body (the navigation attitude's roll and pitch at the image's stamp) and T_rl (the right camera at its own
-stamp, the gyro's rotation and the navigation's translation between the two stamps; the navigation attitude's
-difference without gyro samples) are its own, the same two images when the two rules pick one — each at the time
-the offline experiment read it (feat2.py). Without a navigation pose at either stamp of the pair there is no stereo
-frame (the pair is not attempted, ``count['no_motion']``): a synchronous rectified pair is never assumed. The right image, the IMU and the camera mounts are ``camera_vo.*``'s, read here, not declared
-twice. The stereo method needs torch, LightGlue, a CUDA device and the weights on disk: without them the camera
-source is off (an error in the log), never silently the bird's-eye method.
+the stereo image, the left image nearest ``stamp - loop.camera.stereo_time_offset`` (tau, -0.028 s: the camera
+latency the offline experiment used, feat2.py --tau) with its right partner (the right image nearest the left's
+stamp and within half the left image period), for the registration; their D (the navigation at the image's content
+instant, stamp + tau), level <- body (the navigation attitude's roll and pitch at the image's stamp) and T_rl (the
+right camera at its own stamp, the gyro's rotation and the navigation's translation between the two stamps; the
+navigation attitude's difference without gyro samples) are its own, the same two images when the two rules pick
+one — each at the time the offline experiment read it (feat2.py). Without a right partner, or a navigation pose at
+either stamp of the pair, there is no stereo frame (the pair is not attempted; ``count['no_right']``,
+``['right_too_far']``, ``['no_motion']``): a synchronous rectified pair is never assumed. The right image, the IMU
+and the camera mounts are ``camera_vo.*``'s, read here, not declared twice; tau is this input's own key — with tau 0
+the two rules pick the same image and the experiment's two-image rule is gone, and ``camera_vo.time_offset`` (0.0,
+never run at -0.028) is not moved for it. The stereo method needs torch, LightGlue, a CUDA device and the weights
+on disk: without them the camera source is off (an error in the log), never silently the bird's-eye method.
 """
 
 import bisect
@@ -133,6 +137,7 @@ class CameraLoopInput:
         d('loop.camera.top_k', 5)
         d('loop.camera.method', 'ground')         # 'ground' = the bird's-eye floor, 'stereo' = learned stereo features
         d('loop.camera.stereo_cov_scale', 21.36)  # stereo: the BA covariance's multiplier (see config/slam.yaml)
+        d('loop.camera.stereo_time_offset', -0.028)   # stereo: tau, s — image content = stamp + tau (config/slam.yaml)
         d('loop.camera.device', 'auto')           # stereo: 'auto' (CUDA, else off), 'cuda', 'cpu'
         d('loop.camera.max_keypoints', 2048)
         d('loop.camera.detector_resize', 1024)
@@ -152,14 +157,13 @@ class CameraLoopInput:
         method = g('loop.camera.method')
         backend = None
         if method == 'stereo':
-            # the right image, the IMU, the two mounts and the camera latency are camera_vo's (declared there when it
-            # is on, here otherwise — same defaults)
+            # the right image, the IMU and the two mounts are camera_vo's (declared there when it is on, here
+            # otherwise — same defaults); the camera latency tau is loop.camera.stereo_time_offset
             _declare_once(node, 'camera_vo.image_topics', ['/bluerov2/stereo/left/image_color',
                                                            '/bluerov2/stereo/right/image_color'])
             _declare_once(node, 'camera_vo.imu_topic', '/bluerov2/imu')
             _declare_once(node, 'camera_vo.camera_xyz', [0.30, -0.06, 0.0, 0.30, 0.06, 0.0])
             _declare_once(node, 'camera_vo.camera_rpy', [1.0472, 0.0, 1.571, 1.0472, 0.0, 1.571])
-            _declare_once(node, 'camera_vo.time_offset', 0.0)
             if len(g('camera_vo.image_topics')) < 2:
                 log.error('loop camera: off — loop.camera.method stereo needs camera_vo.image_topics = [left, right]; '
                           'sonar loops only')
@@ -246,7 +250,7 @@ class CameraLoopInput:
             self._init_stereo(node, qos, group)
             self.log.info(f"loop camera: stereo, left {g('loop.camera.image_topic')} right {self.right_topic} imu "
                           f"{self.imu_topic or '(navigation attitude)'}, vocabulary {vocabulary_path}, stereo_cov_scale "
-                          f"{r.backend.cov_scale}, time_offset {self.tau} s, tolerance {r.tolerance} m, alpha "
+                          f"{r.backend.cov_scale}, stereo_time_offset {self.tau} s, tolerance {r.tolerance} m, alpha "
                           f"{r.alpha:.4f} (null minimum {r.null_min}), top_k {r.top_k}, front end "
                           f"{r.backend.front.conditions()}")
             return
@@ -256,12 +260,12 @@ class CameraLoopInput:
                       f"prior {len(r.null_prior)}), top_k {r.top_k}")
 
     def _init_stereo(self, node, qos, group) -> None:
-        """What the stereo method adds: the right image and the IMU (camera_vo's topics, mounts and latency), their
+        """What the stereo method adds: the right image and the IMU (camera_vo's topics and mounts), tau, their
         buffers, the stereo rig's mounts."""
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         topics = list(g('camera_vo.image_topics'))
         self.right_topic, self.imu_topic = topics[1], g('camera_vo.imu_topic')
-        self.tau = float(g('camera_vo.time_offset'))
+        self.tau = float(g('loop.camera.stereo_time_offset'))
         self.vo_xyz = np.asarray(g('camera_vo.camera_xyz'), np.float64).reshape(-1, 3)[:2]
         self.vo_rpy = np.asarray(g('camera_vo.camera_rpy'), np.float64).reshape(-1, 3)[:2]
         if topics[0] != g('loop.camera.image_topic') or not (np.allclose(self.vo_xyz[0], self.xyz) and

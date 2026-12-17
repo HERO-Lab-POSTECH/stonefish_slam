@@ -233,7 +233,8 @@
         # features registered by the visual odometry's stereo geometry instead of the bird's-eye floor. Needs torch,
         # LightGlue, a CUDA device and the two weight files on disk; without them the camera source is off (an error in
         # the log) — it is not replaced by the ground method. Uses camera_vo's right image topic, imu_topic, camera_xyz /
-        # camera_rpy (two cameras) and time_offset (the camera latency): set them even with camera_vo.enable false.
+        # camera_rpy (two cameras): set them even with camera_vo.enable false. The camera latency is this block's own
+        # stereo_time_offset below (not camera_vo.time_offset, which has never been run at -0.028).
         # ground_sigma, covariance_scale, scale_sigma and null_prior above are the ground method's and unused by it.
         method: ground       # 'ground' (the bird's-eye floor) or 'stereo'. Which one is the default is decision D3
                              # (undecided: it waits for the sonar + bird's-eye arm of the same recordings, T9)
@@ -243,6 +244,12 @@
                              # tracks/camera-stereo-loop.md §11.11), because the BA covariance is optimistic by a factor
                              # that changes from recording to recording, cause unknown. A value from a tank or sea
                              # recording must be fitted again (decision D1)
+        stereo_time_offset: -0.028   # stereo: tau, s — image content = stamp + tau. The stereo registration reads the left
+                             # image nearest (keyframe stamp - tau), not the one nearest the keyframe: with 0.0 both
+                             # rules pick the same image and the two-image rule of the offline experiment is lost. The
+                             # offline experiment's latency (cam-core feat2.py --tau default), fitted without ground
+                             # truth by the camera-core regression (tracks/camera-core.md §method; self-check r1
+                             # +2.9 ms, r2 -0.5 ms). Simulator value: fit it again for another camera or recording
         device: auto         # stereo: 'auto' (CUDA, else the camera source is off), 'cuda' or 'cpu' (its cost is not measured)
         max_keypoints: 2048  # stereo: SuperPoint's keypoint budget — computation (LightGlue README's example)
         detector_resize: 1024   # stereo: SuperPoint's online resize of the long side, px — upstream's default
