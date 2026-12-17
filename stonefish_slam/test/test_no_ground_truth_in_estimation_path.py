@@ -127,7 +127,8 @@ def test_no_topic_parameter_is_ground_truth_or_gps(stack):
 
 
 
-@pytest.mark.parametrize('rel', ['camera_loop_input.py', 'camera_place_recognition.py'])
+@pytest.mark.parametrize('rel', ['camera_loop_input.py', 'camera_place_recognition.py', 'stereo_registration.py',
+                                 'stereo_camera_backend.py', 'learned_features.py'])
 def test_camera_loop_source_reads_no_ground_truth(rel):
     """The camera loop source (review 12-08 #4): no ground-truth or GPS topic, no /tf, anywhere in its
     code or its declared defaults."""

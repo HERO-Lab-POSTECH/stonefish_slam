@@ -229,7 +229,32 @@
                              # draws alike — compute bound. The inlier-count test's alpha is derived:
                              # (1 - confidence) / top_k = 0.002 (Bonferroni over one keyframe's tests); the
                              # inlier gate is sqrt(chi2_2(confidence)) x ground_sigma
-    pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
+        # ---- the stereo method (core/stereo_camera_backend.py, tracks/stereo-loop-module-design.md): learned stereo
+        # features registered by the visual odometry's stereo geometry instead of the bird's-eye floor. Needs torch,
+        # LightGlue, a CUDA device and the two weight files on disk; without them the camera source is off (an error in
+        # the log) — it is not replaced by the ground method. Uses camera_vo's right image topic, imu_topic, camera_xyz /
+        # camera_rpy (two cameras) and time_offset (the camera latency): set them even with camera_vo.enable false.
+        # ground_sigma, covariance_scale, scale_sigma and null_prior above are the ground method's and unused by it.
+        method: ground       # 'ground' (the bird's-eye floor) or 'stereo'. Which one is the default is decision D3
+                             # (undecided: it waits for the sonar + bird's-eye arm of the same recordings, T9)
+        stereo_cov_scale: 21.36   # stereo: the loop covariance = this x the bundle adjustment's + the D term. NOT a measured
+                             # noise level and not a datasheet value: the geometric mean of the two simulated design
+                             # recordings' own fits without ground truth (58.32 and 7.82; sqrt(58.32 x 7.82) = 21.356,
+                             # tracks/camera-stereo-loop.md §11.11), because the BA covariance is optimistic by a factor
+                             # that changes from recording to recording, cause unknown. A value from a tank or sea
+                             # recording must be fitted again (decision D1)
+        device: auto         # stereo: 'auto' (CUDA, else the camera source is off), 'cuda' or 'cpu' (its cost is not measured)
+        max_keypoints: 2048  # stereo: SuperPoint's keypoint budget — computation (LightGlue README's example)
+        detector_resize: 1024   # stereo: SuperPoint's online resize of the long side, px — upstream's default
+                             # (lightglue/superpoint.py preprocess_conf). The 640 px frames are enlarged 1.6x, which puts
+                             # the keypoints on a 0.625 px grid; changing it changes the statistics, measure again
+        torch_threads: 2     # stereo: torch / OpenCV thread counts the cost was measured with — computation settings
+        cv_threads: 1        # (tracks/stereo-loop-module-design.md §5); more threads need a new measurement
+        weights_dir: ''      # stereo: '' = TORCH_HOME (~/.cache/torch/hub); <dir>/checkpoints/ holds superpoint_v1.pth and
+                             # superpoint_lightglue_v0-1_arxiv.pth. Never downloaded (the vehicle and the container have no
+                             # network) and not part of this package or its image: SuperPoint's licence is restrictive
+                             # (decision D5, open)
+    pose_refresh_window: 10 # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
 
     # ==================== FFT localization (rotation/translation seed for ICP) ====================
     fft_localization:

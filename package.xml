@@ -54,6 +54,15 @@
   <exec_depend>python3-shapely</exec_depend>
   <exec_depend>python3-matplotlib</exec_depend>
 
+  <!-- Optional: the stereo loop method (loop.camera.method: stereo, core/learned_features.py), imported only when
+       it is selected, so a run without it needs none of these and the package builds and tests without them.
+       Not rosdep keys — install them into the image: a CUDA build of torch and torchvision, kornia (>= 0.6.11), and
+       cvg/LightGlue at commit 5a650c444718caffc2669dc0094cde908f42dd73 (`pip install --no-deps`: its requirements
+       list opencv-python, which the ROS python3-opencv above already provides). The SuperPoint and LightGlue weights
+       (superpoint_v1.pth, superpoint_lightglue_v0-1_arxiv.pth) are not part of this package: SuperPoint's licence is
+       restrictive (decision D5 of tracks/stereo-loop-module-design.md, open) — put them under
+       <loop.camera.weights_dir>/checkpoints. The image's Dockerfile is not in this repository. -->
+
   <!-- Test dependencies -->
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
