@@ -228,6 +228,41 @@ def test_no_navigation_pose_at_the_right_stamp_is_no_stereo_frame_never_a_synchr
     assert inp.count['no_motion'] == 1 and inp.count['no_right'] == 0
 
 
+def test_the_right_partner_is_the_nearest_within_half_the_left_streams_own_period_else_none(mods):
+    """Quality review S3: no hand constant — half the left period, the period from the left images' own stamps. The
+    same 80 ms offset is a partner in a 5 Hz stream and none in a 10 Hz one; a hole in the right stream is no partner
+    (V00 paired the nearest without a bound: equal wherever the right stream is whole)."""
+    # 5 Hz left images, right images 80 ms after them: |dt| 0.08 <= 0.1 — paired
+    inp, rec, calls, _ = _stereo_input(mods, n=0)
+    for k in range(6):
+        inp._on_image(_image(round(10.0 + 0.2 * k, 3)))
+        inp._on_right(_image(round(10.0 + 0.2 * k + 0.08, 3)))
+    assert inp.keyframe(1, 10.63, 4.0, gtsam.Pose2()) is True
+    st = calls[0][1]['stereo']
+    assert st['right'] is not None and st['T_rl'] is not None and inp.count['right_too_far'] == 0
+    # 10 Hz left images, the only right image 80 ms after the 10.6 one: 0.08 > 0.05 — not paired
+    inp, rec, calls, _ = _stereo_input(mods, right_lag=None)
+    inp._on_right(_image(10.68))
+    assert inp.keyframe(1, 10.53, 4.0, gtsam.Pose2()) is True
+    st = calls[0][1]['stereo']
+    assert st['left'] is not None and st['right'] is None and st['T_rl'] is None
+    assert inp.count['right_too_far'] == 1 and inp.count['no_right'] == 0 and inp.count['no_motion'] == 0
+    # a hole in the right stream (the only right image is 0.6 s from the left one): not paired either
+    inp, rec, calls, _ = _stereo_input(mods, right_lag=None)
+    inp._on_right(_image(10.0))
+    inp.keyframe(1, 10.53, 4.0, gtsam.Pose2())
+    assert calls[0][1]['stereo']['right'] is None and inp.count['right_too_far'] == 1
+    # the edge: 45 ms after is still a partner at 10 Hz (nearest, and within 50 ms)
+    inp, rec, calls, _ = _stereo_input(mods, right_lag=0.045)
+    inp.keyframe(1, 10.53, 4.0, gtsam.Pose2())
+    assert calls[0][1]['stereo']['right'] is not None and inp.count['right_too_far'] == 0
+    # one left image: no period, so no partner can be vouched for
+    inp, rec, calls, _ = _stereo_input(mods, n=1)
+    inp._on_right(_image(10.0))
+    inp.keyframe(1, 10.0, 4.0, gtsam.Pose2())
+    assert calls[0][1]['stereo']['right'] is None and inp.count['right_too_far'] == 1
+
+
 def test_right_images_are_pruned_to_the_partner_of_the_oldest_left_image_kept(mods):
     inp, rec, calls, _ = _stereo_input(mods)
     inp.keyframe(1, 10.5, 4.0, gtsam.Pose2())

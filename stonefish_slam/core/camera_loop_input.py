@@ -271,7 +271,7 @@ class CameraLoopInput:
                           f"mount are loop.camera's, the stereo pair's are camera_vo's")
         self.right = deque()            # (stamp, message) of the right images, behind the same lock as the left ones
         self.gyro = GyroBuffer(self.HISTORY_S)
-        self.count.update(no_stereo_image=0, no_right=0, no_motion=0, no_gyro=0)
+        self.count.update(no_stereo_image=0, no_right=0, right_too_far=0, no_motion=0, no_gyro=0)
         node.create_subscription(Image, self.right_topic, self._on_right, qos, callback_group=group)
         if self.imu_topic:
             node.create_subscription(Imu, self.imu_topic, self._on_imu, qos, callback_group=group)
@@ -388,6 +388,26 @@ class CameraLoopInput:
             M[:3, :3] = R
         return M
 
+    def _right_partner(self, t_l: float, images, right):
+        """(stamp, message) of the right image that goes with the left image stamped t_l, or None (counted).
+
+        The offline experiment paired the right image nearest the left stamp (cam-core/cam2/feat2.py:122), with no
+        bound — fine on a recording whose right stream has no holes. Here a partner is accepted only if it is that
+        nearest one AND lies within half the left image period: past that it is another frame's image (a hole in the
+        right stream), and a T_rl built from it would be wrong. The period is the left stream's own — the median of the
+        stamp differences of the buffered left images — so no hand constant; with fewer than two left images there is no
+        period and no partner. Equal to the experiment's pairing wherever the right stream is whole."""
+        if not right:
+            self.count['no_right'] += 1
+            return None
+        t_r, msg_r = min(right, key=lambda e: abs(e[0] - t_l))
+        gaps = np.diff([t for t, _ in images])
+        period = float(np.median(gaps)) if len(gaps) and np.median(gaps) > 0 else None
+        if period is None or abs(t_r - t_l) > 0.5 * period:
+            self.count['right_too_far'] += 1
+            return None
+        return t_r, msg_r
+
     def _stereo_input(self, t_kf: float, dr_pose: gtsam.Pose2, images, right, msg_item, gray_item):
         """The stereo method's own image pair of this keyframe (the module doc), or None. The left image is the one
         nearest ``t_kf - time_offset`` that the navigation covers both at its content instant (stamp + time_offset: D)
@@ -405,8 +425,9 @@ class CameraLoopInput:
         t_l, msg_l, (T_c, T_s) = pick
         gray_l = gray_item if msg_l is msg_item else _gray(msg_l)
         gray_r = T_rl = None
-        if right:
-            t_r, msg_r = min(right, key=lambda e: abs(e[0] - t_l))
+        partner = self._right_partner(t_l, images, right)
+        if partner is not None:
+            t_r, msg_r = partner
             move = self._motion(t_l, t_r)
             if move is None:
                 # no navigation pose at one of the two stamps: no stereo frame. The right camera's place needs the
@@ -416,9 +437,7 @@ class CameraLoopInput:
             else:
                 gray_r = _gray(msg_r)
                 T_rl = right_from_left(self.recognition.backend.rig.T_bc[0], self.recognition.backend.rig.T_bc[1], move)
-        else:
-            self.count['no_right'] += 1
-        D = dr_pose.between(gtsam.Pose2(float(T_c[0, 3]), float(T_c[1, 3]), float(np.arctan2(T_c[1, 0], T_c[0, 0]))))
+        D =dr_pose.between(gtsam.Pose2(float(T_c[0, 3]), float(T_c[1, 3]), float(np.arctan2(T_c[1, 0], T_c[0, 0]))))
         return dict(left=gray_l, right=gray_r, T_rl=T_rl, R_lb=level_from_body(T_s[:3, :3]), D=D)
 
     def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:
