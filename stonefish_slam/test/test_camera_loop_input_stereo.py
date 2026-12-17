@@ -241,7 +241,6 @@ def test_the_stereo_method_without_torch_or_cuda_or_weights_is_off_not_replaced(
     does not hand back a bird's-eye camera. An unknown method is the same."""
     vo, m = mods
     voc = _voc(tmp_path)
-    monkeypatch.setenv('OMP_NUM_THREADS', '1')
     base = {'loop.camera.vocabulary': voc, 'loop.camera.method': 'stereo'}
     monkeypatch.setitem(sys.modules, 'torch', None)                     # import torch fails
     node = _Node(overrides=base)
@@ -267,7 +266,6 @@ def test_the_stereo_method_without_torch_or_cuda_or_weights_is_off_not_replaced(
 
 def test_the_stereo_method_with_a_front_end_builds_the_backend_and_no_null_prior(mods, tmp_path, monkeypatch):
     vo, m = mods
-    monkeypatch.setenv('OMP_NUM_THREADS', '1')
     weights = tmp_path / 'w'
     (weights / 'checkpoints').mkdir(parents=True)
     lf = sys.modules['stonefish_slam.core.learned_features']
@@ -295,3 +293,6 @@ def test_the_stereo_method_with_a_front_end_builds_the_backend_and_no_null_prior
     assert rec.backend.method == 'stereo' and rec.backend.cov_scale == 21.36 and len(rec.null_prior) == 0
     assert rec.null_conditions()['method'] == 'stereo' and rec.null_conditions()['max_keypoints'] == 2048
     assert [l for k, l in node.lines if k == 'warn' and 'ignored' in l] and not [1 for k, _ in node.lines if k == 'error']
+    # torch's thread count is process-wide: said once, at INFO (quality review S1)
+    said = [l for k, l in node.lines if k == 'info' and 'whole process' in l]
+    assert len(said) == 1 and 'torch_threads 2' in said[0]

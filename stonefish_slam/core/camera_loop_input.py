@@ -136,7 +136,6 @@ class CameraLoopInput:
         d('loop.camera.max_keypoints', 2048)
         d('loop.camera.detector_resize', 1024)
         d('loop.camera.torch_threads', 2)
-        d('loop.camera.cv_threads', 1)
         d('loop.camera.weights_dir', '')          # stereo: '' = TORCH_HOME; <dir>/checkpoints/<weights>.pth
         g = lambda k: node.get_parameter(k).value  # noqa: E731
         log = node.get_logger()
@@ -209,11 +208,15 @@ class CameraLoopInput:
             from stonefish_slam.core.stereo_camera_backend import StereoRegistration
             front = LearnedFrontEnd(device=g('loop.camera.device'), max_keypoints=g('loop.camera.max_keypoints'),
                                     resize=g('loop.camera.detector_resize'), weights_dir=g('loop.camera.weights_dir'),
-                                    torch_threads=g('loop.camera.torch_threads'), cv_threads=g('loop.camera.cv_threads'))
+                                    torch_threads=g('loop.camera.torch_threads'))
         except Exception as e:  # noqa: BLE001 — a missing optional dependency of any kind: log it, run on the sonar
             log.error(f"loop camera: off — the stereo method cannot start ({type(e).__name__}: {e}); sonar loops "
                       f"only (not replaced by loop.camera.method 'ground')")
             return None
+        log.info(f"loop camera: stereo — torch_threads {g('loop.camera.torch_threads')} is torch.set_num_threads, which "
+                 f"holds for the whole process, not for this input alone"
+                 + (f"; weights_dir {g('loop.camera.weights_dir')!r} is torch.hub's directory for the whole process"
+                    if g('loop.camera.weights_dir') else ''))
         return StereoRegistration(front, g('loop.camera.stereo_cov_scale'))
 
     def __init__(self, node, qos, pose3_at, recognition: CameraPlaceRecognition, vocabulary_path: str = '',

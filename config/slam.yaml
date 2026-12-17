@@ -248,8 +248,9 @@
         detector_resize: 1024   # stereo: SuperPoint's online resize of the long side, px — upstream's default
                              # (lightglue/superpoint.py preprocess_conf). The 640 px frames are enlarged 1.6x, which puts
                              # the keypoints on a 0.625 px grid; changing it changes the statistics, measure again
-        torch_threads: 2     # stereo: torch / OpenCV thread counts the cost was measured with — computation settings
-        cv_threads: 1        # (tracks/stereo-loop-module-design.md §5); more threads need a new measurement
+        torch_threads: 2     # stereo: torch's thread count the cost was measured with — a computation setting
+                             # (tracks/stereo-loop-module-design.md §5). torch.set_num_threads holds for the whole process;
+                             # more threads need a new measurement. OpenCV's and OMP_NUM_THREADS are not touched
         weights_dir: ''      # stereo: '' = TORCH_HOME (~/.cache/torch/hub); <dir>/checkpoints/ holds superpoint_v1.pth and
                              # superpoint_lightglue_v0-1_arxiv.pth. Never downloaded (the vehicle and the container have no
                              # network) and not part of this package or its image: SuperPoint's licence is restrictive

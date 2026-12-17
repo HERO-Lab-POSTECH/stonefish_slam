@@ -19,7 +19,6 @@ tracks/camera-stereo-loop.md §11.6) and returns the keypoints in the original i
 """
 
 import hashlib
-import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -55,8 +54,11 @@ class LearnedFrontEnd:
         max_keypoints: SuperPoint's keypoint budget (computation; LightGlue's README example).
         resize: SuperPoint's online resize of the long side, px (upstream default).
         weights_dir: see the module doc.
-        torch_threads, cv_threads: the thread counts the stereo loop's cost was measured with (computation
-            settings, tracks/stereo-loop-module-design.md §5); OMP_NUM_THREADS is set to 1 unless already set.
+        torch_threads: torch's thread count, the one the stereo loop's cost was measured with (a computation
+            setting, tracks/stereo-loop-module-design.md §5). ``torch.set_num_threads`` is process-wide: it holds
+            for every torch user of the process, not for this front end alone. Nothing else of the process is
+            touched — not OpenCV's thread count, not OMP_NUM_THREADS (an environment variable read when numpy's
+            BLAS is loaded, long before this runs; set it where the process starts).
 
     Raises:
         ImportError (torch or lightglue missing), RuntimeError (no CUDA for 'auto'), FileNotFoundError (a weight
@@ -65,12 +67,9 @@ class LearnedFrontEnd:
     """
 
     def __init__(self, device: str = 'auto', max_keypoints: int = 2048, resize: int = 1024, weights_dir: str = '',
-                 torch_threads: int = 2, cv_threads: int = 1):
-        os.environ.setdefault('OMP_NUM_THREADS', '1')
-        import cv2
+                 torch_threads: int = 2):
         import torch
         from lightglue import LightGlue, SuperPoint
-        cv2.setNumThreads(int(cv_threads))
         torch.set_num_threads(int(torch_threads))
         if device == 'auto':
             if not torch.cuda.is_available():

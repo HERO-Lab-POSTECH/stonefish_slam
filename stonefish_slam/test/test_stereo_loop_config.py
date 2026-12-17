@@ -10,7 +10,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / 'config' / 'slam.yaml'
 STEREO_KEYS = ('method', 'stereo_cov_scale', 'device', 'max_keypoints', 'detector_resize', 'torch_threads',
-               'cv_threads', 'weights_dir')
+               'weights_dir')
 
 
 def _camera_block():
