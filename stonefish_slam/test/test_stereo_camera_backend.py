@@ -154,6 +154,28 @@ def test_through_the_recognition_the_stereo_image_d_carries_and_the_item_d_cover
     assert rec.measure(2, 0) is None and rec.add_null(2, [0]) == 1 and list(rec.null) == [0]
 
 
+def test_the_ground_only_u_f_parts_are_an_explicit_error_for_the_stereo_backend_not_a_key_error(mods):
+    """measure_parts (the calibration's U, F) is the ground method's; a stereo fit (dict(B=...)) has none — a
+    ValueError that says so, where it used to be KeyError('f')."""
+    S = _setup(mods)
+    cpr = S['cpr']
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), 0.5, 1.0,
+                                     backend=S['backend'])
+    pts = np.random.default_rng(1).uniform(2, 10, (30, 2)).astype(np.float32)
+    rec.ground = SimpleNamespace(features=lambda gray, alt, R: (pts, None))
+    gray = np.zeros((48, 64), np.uint8)
+    assert rec.add(0, gray, 4.0, np.eye(3), gtsam.Pose2(), stereo=_inputs(S, gtsam.Pose2()))
+    assert rec.add(1, gray, 4.0, np.eye(3), gtsam.Pose2(),
+                   stereo=dict(left=dict(kp=S['ub'], ids=S['ids']), right=None, T_rl=None, R_lb=np.eye(3),
+                               D=gtsam.Pose2()))
+    assert rec.measure(1, 0) is not None                                   # registers: the stereo covariance works
+    with pytest.raises(ValueError, match='ground method only'):
+        rec.measure_parts(1, 0)
+    assert rec.measure_parts(0, 5) is None                                 # no such keyframe: still None
+    with pytest.raises(ValueError, match='ground method only'):
+        cpr.ground_parts(dict(B=np.eye(3)), np.eye(3))
+
+
 def test_the_stereo_null_conditions_are_not_the_ground_ones(mods, tmp_path):
     """U5: the pool carries the method and the front end's conditions; a ground pool (no method) is refused and
     one drawn with other weights is too."""

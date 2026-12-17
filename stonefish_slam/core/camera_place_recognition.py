@@ -482,6 +482,20 @@ def footprint_sector(P: np.ndarray, D: gtsam.Pose2) -> tuple:
             float(np.percentile(b, 5)), float(np.percentile(b, 95)))
 
 
+def ground_parts(fit: dict, Ad: np.ndarray):
+    """(U, F) of a bird's-eye registration fit carried to the keyframe frame by ``Ad`` = Ad(D_i), each symmetrised:
+    the fit's similarity-covariance part U and the outer product of its even-scale-split direction f. The
+    covariance is cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F (the calibration fits both numbers) — the one
+    arithmetic ``GroundRegistration.covariance`` (live) and ``CameraPlaceRecognition.measure_parts`` (calibration)
+    share. Raises ValueError for a fit without them (another backend's, e.g. the stereo one's dict(B=...))."""
+    if 'U' not in fit or 'f' not in fit:
+        raise ValueError(f"not a bird's-eye floor fit: no U / f in it (keys {sorted(fit)}); the U, F parts and "
+                         f"ground_sigma / scale_sigma exist for the ground method only")
+    f = np.r_[fit['f'], 0.0]
+    U, F = Ad @ fit['U'] @ Ad.T, Ad @ np.outer(f, f) @ Ad.T
+    return 0.5 * (U + U.T), 0.5 * (F + F.T)
+
+
 class GroundRegistration:
     """Registration backend of the bird's-eye floor (module doc 2 and 4): a similarity fit of the floor points
     about the camera's nadir, its covariance from the fit and the even scale split.
@@ -512,9 +526,7 @@ class GroundRegistration:
     def covariance(self, fit: dict, Ad: np.ndarray) -> np.ndarray:
         """cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F of the fit, right perturbation of the keyframe by
         ``Ad`` = Ad(D_i) (the calibration fits both numbers)."""
-        f = np.r_[fit['f'], 0.0]
-        U, F = Ad @ fit['U'] @ Ad.T, Ad @ np.outer(f, f) @ Ad.T
-        U, F = 0.5 * (U + U.T), 0.5 * (F + F.T)
+        U, F = ground_parts(fit, Ad)
         return self.rec.cov_scale * self.rec.ground_sigma ** 2 * U + 0.5 * self.rec.scale_sigma ** 2 * F
 
     def conditions(self) -> dict:
@@ -657,16 +669,16 @@ class CameraPlaceRecognition:
 
     def measure_parts(self, i: int, j: int):
         """Ground method: keyframe i in keyframe j's frame: (gtsam.Pose2 z, U, F, inlier count, relative scale)
-        or None — the covariance is cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F (the calibration fits both)."""
+        or None — the covariance is cov_scale ground_sigma^2 U + scale_sigma^2 / 2 F (the calibration fits both).
+        ValueError with another backend's fit (the stereo method has no U, F parts)."""
         c = self._carried(i, j)
         if c is None:
             return None
         zk, Ad, n, fit = c
-        f = np.r_[fit['f'], 0.0]
-        U, F = Ad @ fit['U'] @ Ad.T, Ad @ np.outer(f, f) @ Ad.T
+        U, F = ground_parts(fit, Ad)
         if self.trace is not None:
             self.trace.append((int(i), int(j), int(n), float(fit['scale'])))
-        return zk, 0.5 * (U + U.T), 0.5 * (F + F.T), n, fit['scale']
+        return zk, U, F, n, fit['scale']
 
     def measure(self, i: int, j: int):
         """Keyframe i in keyframe j's frame: (gtsam.Pose2 z, 3x3 covariance, inlier count) or None. The
