@@ -113,7 +113,7 @@ def test_a_failed_pair_is_no_registration_and_the_reason_is_counted(mods):
     nothing = backend.entry(None, None)
     assert nothing == dict(reg=None) and no_right['reg']['frame'] is None and full['reg']['frame'] is not None
     for a, b in ((full, no_right), (full, nothing), (nothing, full)):
-        assert backend.register(a, b) == (None, 0, None)
+        assert backend.register(a, b) == (None, None, None)       # not attempted: no stereo frame on A or no entry
     assert backend.count['no_right_image'] == 1 and backend.count['no_stereo_image'] == 1
     assert backend.count['no_stereo'] == 3
     # too few common keypoints: the pair fails with the registration's own reason
@@ -151,9 +151,38 @@ def test_through_the_recognition_the_stereo_image_d_carries_and_the_item_d_cover
     Aj, Ai = zk.inverse().compose(D_item_j).AdjointMap(), D_item_i.AdjointMap()
     np.testing.assert_allclose(rec.d_covariance(1, 0, zk), 0.5 * ((Aj @ cov_j @ Aj.T + Ai @ cov_i @ Ai.T)
                                                                   + (Aj @ cov_j @ Aj.T + Ai @ cov_i @ Ai.T).T))
-    assert rec.measure(2, 0) is None and rec.add_null(2, [0]) == 1 and list(rec.null) == [0]
+    assert rec.measure(2, 0) is None
 
 
+def test_the_null_counts_a_registration_that_failed_as_0_and_skips_a_pair_never_attempted(mods):
+    """B1 (quality review): a keyframe without a stereo frame (no stereo image, no right image, no navigation pose,
+    too few left-right pairs) is not attempted — no draw, nothing in the pool or in ``drawn``. An attempt that
+    failed (too few matched points: 0 inliers) is a draw of 0, as in the experiment (failed = 0, missing = skipped)."""
+    S = _setup(mods)
+    cpr, backend = S['cpr'], S['backend']
+    rec = cpr.CameraPlaceRecognition(cpr.Vocabulary(np.zeros((4, 32), np.uint8), np.ones(4)), 0.5, 1.0, backend=backend)
+    pts = np.random.default_rng(1).uniform(2, 10, (30, 2)).astype(np.float32)
+    rec.ground = SimpleNamespace(features=lambda gray, alt, R: (pts, None))
+    gray = np.zeros((48, 64), np.uint8)
+    D = gtsam.Pose2()
+    left_only = lambda kp, ids: dict(left=dict(kp=kp, ids=ids), right=None, T_rl=None, R_lb=np.eye(3), D=D)  # noqa: E731
+    assert rec.add(0, gray, 4.0, np.eye(3), D, stereo=_inputs(S, D))                        # a stereo frame
+    assert rec.add(1, gray, 4.0, np.eye(3), D, stereo=_inputs(S, D, with_right=False))      # no right image
+    assert rec.add(2, gray, 4.0, np.eye(3), D)                                              # no stereo input at all
+    assert rec.add(3, gray, 4.0, np.eye(3), D, stereo=left_only(S['ub'][:4], S['ids'][:4]))  # 4 matched points
+    assert rec.add(4, gray, 4.0, np.eye(3), D, stereo=left_only(S['ub'], S['ids']))         # registers
+    # A = j must carry the stereo frame: keyframes 1 (no right image) and 2 (no input) have none — not attempted
+    assert rec.add_null(0, [1, 2]) == 0 and list(rec.null) == [] and rec.drawn == set()
+    assert rec.add_null(4, [1, 2]) == 0 and list(rec.null) == [] and rec.drawn == set()
+    assert backend.count['no_stereo'] == 4
+    # tried and failed (4 matches, 6 needed): a draw of 0 inliers
+    assert rec.add_null(3, [0]) == 1 and list(rec.null) == [0] and rec.drawn == {(3, 0)}
+    assert backend.count['too_few'] == 1
+    # tried and registered: its inlier count
+    assert rec.add_null(4, [0]) == 1 and len(rec.null) == 2 and rec.null[1] > 0 and rec.drawn == {(3, 0), (4, 0)}
+    # a pair not attempted is not remembered as drawn: it counts if the keyframe later has what it needs
+    rec.entries[1] = dict(rec.entries[1], reg=rec.backend.entry(None, _inputs(S, D))['reg'])
+    assert rec.add_null(4, [1]) == 1 and len(rec.null) == 3 and (4, 1) in rec.drawn
 def test_the_ground_only_u_f_parts_are_an_explicit_error_for_the_stereo_backend_not_a_key_error(mods):
     """measure_parts (the calibration's U, F) is the ground method's; a stereo fit (dict(B=...)) has none — a
     ValueError that says so, where it used to be KeyError('f')."""

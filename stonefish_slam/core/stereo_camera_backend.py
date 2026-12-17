@@ -78,12 +78,15 @@ class StereoRegistration:
         return dict(reg=dict(feats=feats, frame=frame, R_lb=np.asarray(stereo['R_lb'], np.float64), D=stereo['D']))
 
     def register(self, ei: dict, ej: dict):
-        """(z_img, n, fit) of image i in image j (A = j, the stereo frame; B = i, its left keypoints), or
-        (None, 0, None) with the reason counted. fit = dict(B): the BA covariance, level frame."""
+        """(z_img, n, fit) of image i in image j (A = j, the stereo frame; B = i, its left keypoints). Three outcomes:
+        registered (z, n inliers, fit = dict(B): the BA covariance, level frame); attempted and failed (None, 0,
+        None) — the reason counted — which the null counts as 0 inliers; not attempted (None, None, None): a keyframe
+        has no stereo input (no stereo image, no right image, no navigation pose, too few left-right pairs), so no
+        registration was tried and the null must not count one (``CameraPlaceRecognition.add_null``)."""
         ri, rj = ei.get('reg'), ej.get('reg')
         if ri is None or rj is None or rj['frame'] is None:
             self.count['no_stereo'] += 1
-            return None, 0, None
+            return None, None, None
         matches, _ = self.front.match(rj['feats'], ri['feats'])
         z, B, n, why = register_pair(rj['frame'], ri['feats'].kp, matches, self.rig, rj['R_lb'], ri['R_lb'])
         self.count[why] += 1

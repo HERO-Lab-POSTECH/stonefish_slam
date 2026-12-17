@@ -650,7 +650,9 @@ class CameraPlaceRecognition:
         return [keys[k] for k in np.argsort(-s, kind='stable')[:self.top_k]]
 
     def _register(self, i: int, j: int):
-        """(z_img, n, fit) of image i in image j (register)."""
+        """(z_img, n, fit) of image i in image j (register). n is None when the backend did not attempt the pair (a
+        keyframe without the input the registration needs: the stereo method without a stereo frame); n = 0 is an
+        attempt that failed, which the null counts."""
         ei, ej = self.entries.get(i), self.entries.get(j)
         if ei is None or ej is None:
             return None, 0, None
@@ -710,12 +712,18 @@ class CameraPlaceRecognition:
     # ------------------------------------------------------------------ null
     def add_null(self, i: int, keys) -> int:
         """Register i against ``keys`` — keyframes it cannot be seeing, as retrieved — each pair once;
-        their inlier counts join the pool. Returns the number of draws."""
+        their inlier counts join the pool, a registration that failed as 0. A pair the backend did not attempt
+        (``_register``'s n is None: no stereo frame) is no draw: it joins neither the pool nor ``drawn`` — a pair
+        never tried says nothing about how often a wrong pair passes (the experiment's rule: failed = 0, missing =
+        skipped, scripts/camera_table_replay.py). Returns the number of draws."""
         n = 0
         for j in keys:
             if i in self.entries and j in self.entries and (i, j) not in self.drawn:
+                count = self._register(i, j)[1]
+                if count is None:
+                    continue
                 self.drawn.add((i, j))
-                self.null.append(self._register(i, j)[1])
+                self.null.append(count)
                 n += 1
         return n
 

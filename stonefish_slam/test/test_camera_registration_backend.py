@@ -111,6 +111,20 @@ def test_the_body_carries_with_the_backends_d_and_adds_the_entrys_d_covariance(c
     assert rec.measure(5, 0) is None                                      # no such keyframe
 
 
+def test_a_pair_the_backend_did_not_attempt_is_no_null_draw_and_a_failed_one_is_a_draw_of_zero(cpr):
+    """n None = not attempted (no pool entry, not in ``drawn``, retried later); n 0 = attempted and failed (a draw
+    of 0 inliers)."""
+    rec = cpr.CameraPlaceRecognition(_voc(cpr), 0.5, 1.0, backend=_FakeBackend({}))
+    e0, e1, e2 = (dict(D=gtsam.Pose2(), reg=dict(D=gtsam.Pose2())) for _ in range(3))
+    rec.entries = {0: e0, 1: e1, 2: e2}
+    rec.backend.table[(id(e1), id(e0))] = (None, None, None)              # not attempted
+    rec.backend.table[(id(e2), id(e0))] = (None, 0, None)                 # attempted, failed
+    assert rec.add_null(1, [0]) == 0 and list(rec.null) == [] and rec.drawn == set()
+    assert rec.add_null(2, [0]) == 1 and list(rec.null) == [0] and rec.drawn == {(2, 0)}
+    rec.backend.table[(id(e1), id(e0))] = (None, 3, None)                 # later attempted: now a draw
+    assert rec.add_null(1, [0]) == 1 and list(rec.null) == [0, 3]
+
+
 def test_add_hands_the_backend_its_own_input_and_keeps_what_it_returns(cpr):
     """The entry's condition (a floor under the vehicle) is the body's, the backend's data joins the entry."""
     backend = _FakeBackend({})
