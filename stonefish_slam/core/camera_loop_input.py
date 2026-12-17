@@ -39,11 +39,11 @@ only — no ground truth.
 (core/stereo_camera_backend.py). The entry then takes two images, as the offline experiment did: the item
 image — the one above, nearest the keyframe stamp, for the word vector, the footprint and D's covariance — and
 the stereo image, the left image nearest ``stamp - camera_vo.time_offset`` with its right partner (nearest to the
-left's stamp), for the registration; their D, level <- body (the navigation attitude's roll and pitch at the
-stereo image's content instant, stamp + time_offset) and T_rl (the right camera at its own stamp, the gyro's
-rotation and the navigation's translation between the two stamps; the navigation attitude's difference without
-gyro samples; none — a synchronous rectified pair — without poses) are its own, the same two images when the two
-rules pick one. The right image, the IMU and the camera mounts are ``camera_vo.*``'s, read here, not declared
+left's stamp), for the registration; their D (the navigation at the image's content instant, stamp + time_offset),
+level <- body (the navigation attitude's roll and pitch at the image's stamp) and T_rl (the right camera at its own
+stamp, the gyro's rotation and the navigation's translation between the two stamps; the navigation attitude's
+difference without gyro samples) are its own, the same two images when the two rules pick one — each at the time
+the offline experiment read it (feat2.py). The right image, the IMU and the camera mounts are ``camera_vo.*``'s, read here, not declared
 twice. The stereo method needs torch, LightGlue, a CUDA device and the weights on disk: without them the camera
 source is off (an error in the log), never silently the bird's-eye method.
 """
@@ -389,13 +389,19 @@ class CameraLoopInput:
 
     def _stereo_input(self, t_kf: float, dr_pose: gtsam.Pose2, images, right, msg_item, gray_item):
         """The stereo method's own image pair of this keyframe (the module doc), or None. The left image is the one
-        nearest ``t_kf - time_offset`` that the navigation covers at its content instant (stamp + time_offset); its
-        right partner is the right image nearest the left's stamp."""
-        pick = nearest_covered(images, t_kf - self.tau, lambda s: self._pose(s + self.tau))
+        nearest ``t_kf - time_offset`` that the navigation covers both at its content instant (stamp + time_offset: D)
+        and at its stamp (level <- body); its right partner is the right image nearest the left's stamp.
+
+        Times as the offline experiment's (cam-core/cam2/feat2.py): D = motion(t_kf, tl + tau) (line 152, the content
+        instant), R_lb = R_level_body(tl) (line 134) and T_rl from motion(tl, tr) (line 123) at the stamps."""
+        def covered(s):     # (navigation at the content instant, navigation at the stamp) or None
+            T_c, T_s = self._pose(s + self.tau), self._pose(s)
+            return None if T_c is None or T_s is None else (T_c, T_s)
+        pick = nearest_covered(images, t_kf - self.tau, covered)
         if pick is None:
             self.count['no_stereo_image'] += 1
             return None
-        t_l, msg_l, T_s = pick
+        t_l, msg_l, (T_c, T_s) = pick
         gray_l = gray_item if msg_l is msg_item else _gray(msg_l)
         gray_r = T_rl = None
         if right:
@@ -408,7 +414,7 @@ class CameraLoopInput:
                 T_rl = right_from_left(self.recognition.backend.rig.T_bc[0], self.recognition.backend.rig.T_bc[1], move)
         else:
             self.count['no_right'] += 1
-        D = dr_pose.between(gtsam.Pose2(float(T_s[0, 3]), float(T_s[1, 3]), float(np.arctan2(T_s[1, 0], T_s[0, 0]))))
+        D = dr_pose.between(gtsam.Pose2(float(T_c[0, 3]), float(T_c[1, 3]), float(np.arctan2(T_c[1, 0], T_c[0, 0]))))
         return dict(left=gray_l, right=gray_r, T_rl=T_rl, R_lb=level_from_body(T_s[:3, :3]), D=D)
 
     def _keyframe(self, key: int, t_kf: float, altitude, dr_pose: gtsam.Pose2) -> bool:

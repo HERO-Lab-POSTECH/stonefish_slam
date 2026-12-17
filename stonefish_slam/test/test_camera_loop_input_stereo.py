@@ -133,7 +133,8 @@ def test_the_stereo_input_subscribes_to_the_right_image_and_the_imu_of_camera_vo
 
 def test_two_images_per_keyframe_item_at_the_keyframe_stamp_stereo_at_stamp_minus_tau(mods):
     """The item image is the one nearest the keyframe stamp (no tau); the stereo image the one nearest
-    stamp - tau (tau = -0.028 s: 28 ms later), its D and level frame read at its content instant stamp + tau."""
+    stamp - tau (tau = -0.028 s: 28 ms later), its D read at its content instant stamp + tau (its level frame at its
+    stamp: test_the_stereo_images_times_are_the_offline_experiments...)."""
     inp, rec, calls, _ = _stereo_input(mods)
     assert inp.keyframe(1, 10.53, 4.0, gtsam.Pose2()) is True
     (args, kw), = calls
@@ -146,6 +147,41 @@ def test_two_images_per_keyframe_item_at_the_keyframe_stamp_stereo_at_stamp_minu
     inp.keyframe(2, 10.49, 4.0, gtsam.Pose2())
     (args, kw) = calls[1]
     assert kw['stereo']['left'] is args[1] and kw['stereo']['D'].x() == pytest.approx(10.5 - 0.028, abs=1e-6)
+
+
+def test_the_stereo_images_times_are_the_offline_experiments_not_one_time_for_all(mods):
+    """Quality review S4 / spec S1: with a pose that is NOT linear in t (roll and x quadratic) a wrong time fails. As
+    feat2.py reads them: D at the content instant stamp + tau (line 152), level <- body at the stamp (line 134), T_rl
+    from the navigation at the two stamps (line 123) — not everything at stamp + tau."""
+    vo, m = mods
+    cpr = sys.modules['stonefish_slam.core.camera_place_recognition']
+    roll = lambda t: 0.3 * (t - 10.0) ** 2                                       # noqa: E731
+    pos = lambda t: 2.0 * (t - 10.0) ** 2                                        # noqa: E731
+
+    def pose(ns):
+        t = ns * 1e-9
+        return gtsam.Pose3(gtsam.Rot3.Roll(roll(t)), gtsam.Point3(pos(t), 0.0, 0.0))
+
+    def matrix(t):
+        return np.asarray(pose(round(t * 1e9)).matrix())
+
+    inp, rec, calls, _ = _stereo_input(mods)
+    inp.pose3_at = pose
+    rig = rec.backend.rig
+    assert inp.keyframe(1, 10.53, 4.0, gtsam.Pose2()) is True
+    st = calls[0][1]['stereo']
+    t_l, t_r, tau = 10.6, 10.568, -0.028                                          # the stereo image, its right partner
+    # D: the navigation at the content instant (x = 2 (t - 10)^2 at 10.572), the item's would be at 10.5
+    assert st['D'].x() == pytest.approx(pos(t_l + tau), abs=1e-9) and abs(pos(t_l + tau) - pos(t_l)) > 0.05
+    # R_lb: the attitude at the stamp, not at stamp + tau (they differ by 0.0098 rad of roll)
+    want = cpr.level_from_body(matrix(t_l)[:3, :3])
+    np.testing.assert_allclose(st['R_lb'], want, atol=1e-12)
+    assert not np.allclose(st['R_lb'], cpr.level_from_body(matrix(t_l + tau)[:3, :3]), atol=1e-4)
+    # T_rl: the navigation's motion from the left stamp to the right stamp (no IMU samples: its attitude difference)
+    M = np.linalg.inv(matrix(t_l)) @ matrix(t_r)
+    np.testing.assert_allclose(st['T_rl'], vo.right_from_left(rig.T_bc[0], rig.T_bc[1], M), atol=1e-9)
+    M_wrong = np.linalg.inv(matrix(t_l + tau)) @ matrix(t_r + tau)
+    assert not np.allclose(st['T_rl'], vo.right_from_left(rig.T_bc[0], rig.T_bc[1], M_wrong), atol=1e-6)
 
 
 def test_the_right_camera_is_placed_at_its_own_stamp_by_gyro_rotation_and_navigation_translation(mods):
