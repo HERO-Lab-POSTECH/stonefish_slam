@@ -1,0 +1,10 @@
+{
+  "classes":["sinker","pile"], "stride":4,
+  "train":["2026-12-21-struct-s1-a-r1","2026-12-21-struct-s2-b-r1","2026-12-08-lawnmower-r2"],
+  "val":["2026-12-21-struct-s3-a-r1"],
+  "background":"2026-12-08-lawnmower-r2",
+  "negative":["2026-12-08-lawnmower-r1"],
+  "repeat":["2026-12-21-struct-sj-a-r1","2026-12-21-struct-sj-b-r1"],
+  "blind":["2026-12-21-struct-holdout-r1"],
+  "initial":"55ed65c56c91713d23e8402371c6c49a6fd84f257f7dce452e8d70e41dcbe152"
+}

@@ -1,0 +1,20 @@
+# Linux x86_64 replay image, independent of the rendering simulator.
+FROM ros:humble-ros-base
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git ninja-build \
+      libeigen3-dev libopencv-dev libpcl-dev liboctomap-dev pybind11-dev \
+      python3-pip python3-colcon-common-extensions \
+      python3-opencv python3-yaml python3-sklearn python3-shapely python3-matplotlib \
+      ros-humble-pcl-conversions ros-humble-cv-bridge ros-humble-message-filters \
+      ros-humble-tf2-ros ros-humble-tf2-geometry-msgs ros-humble-vision-msgs \
+      ros-humble-octomap ros-humble-octomap-msgs ros-humble-gtsam \
+      ros-humble-libpointmatcher ros-humble-sensor-msgs-py ros-humble-tf-transformations \
+      ros-humble-eigen3-cmake-module ros-humble-ament-cmake-python \
+      ros-humble-rosbag2-storage-default-plugins ros-humble-ros2bag \
+      ros-humble-rosidl-default-generators python3-setuptools util-linux \
+ && python3 -m pip install --no-cache-dir numpy==1.23.5 scipy==1.8.0 gtsam==4.3a1 \
+ && python3 -c 'import cv2, numpy, scipy, gtsam'
+# Add the mounted GPU wheels after the ROS image's numeric libraries.
+RUN python3 -c "import site,pathlib; (pathlib.Path(site.getsitepackages()[0])/'krit_gpu.pth').write_text('/cu126\\n')"
+

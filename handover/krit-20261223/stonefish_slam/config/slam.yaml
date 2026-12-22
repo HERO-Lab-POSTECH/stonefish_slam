@@ -1,0 +1,432 @@
+# stonefish_slam — every slam_node parameter, in one file.
+#
+# Loaded first by every launch file; later sources override it (last wins):
+#   config/mapping/method_<update_method>.yaml  per-method 3D probability-update values (picked by launch)
+#   config/real_bag_overrides.yaml               real sea-trial profile (override_config:=… launch argument)
+#   launch arguments                             mode:=…, enable_2d_mapping:=…, update_method:=…
+# Separate files that are NOT slam_node parameters:
+#   config/icp.yaml, config/icp_real_bag.yaml    libpointmatcher ICP chain (icp_config_file:=… launch argument)
+#   config/dead_reckoning.yaml                   dead_reckoning_node (its own node, not started by slam.launch.py)
+#
+# Angles are radians unless the key says _deg. Frames: world_ned (NED) / base_link (FRD).
+#
+# '/**' = any node in any namespace: slam_node, the standalone mapping/feature/FFT nodes
+# and the namespaced /mapping_2d/slam_node, /mapping_3d/slam_node of the combined launch
+# all read this file (a node only takes the keys it declares).
+/**:
+  ros__parameters:
+    # ==================== Data source ====================
+    vehicle_name: 'bluerov2'
+    sonar_topic: ''            # '' = /{vehicle_name}/fls/image      (real bag: the bag's FLS topic)
+    # Navigation input. Simulator default: dead reckoning from IMU + DVL + pressure
+    # (dead_reckoning_node, started by slam.launch.py whenever this is /dead_reck/odom).
+    # '' = /{vehicle_name}/odometry = the simulator's noise-free ground truth — PRIVILEGED,
+    # comparison runs only. Real bags: their navigation solution (real_bag_overrides.yaml).
+    odom_topic: '/dead_reck/odom'
+    sonar_compressed: false    # true = subscribe sensor_msgs/CompressedImage instead of Image
+    odom_type: 'odometry'      # 'odometry' = nav_msgs/Odometry | 'lignav' = nav_interfaces/LIGnav
+                               # (v2.7 scenario /lig_nav: dead reckoning, world_ned axes + accumulated drift)
+    lignav_gt_anchor_topic: '' # PRIVILEGED, opt-in. '' = off: /lig_nav is used as it is, no ground truth used.
+                               # A ground-truth Odometry topic pins it to world_ned (interpolated at the LIGnav stamp),
+                               # which erases the drift it had accumulated by the first frame (5-7 m on the v2.7 bags)
+                               # — evaluation / multi-institution integration only, never tank or sea runs.
+    # Sonar + navigation pairing interpolates the pose at the sonar stamp (core/lignav.py SonarNavPairer), both odom_types.
+    sync_max_delay: 0.5        # s, the widest spacing of the two navigation samples around a sonar frame;
+                               # wider -> the nearer sample is held if within this, else the frame is dropped.
+                               # A frame waits for navigation while newer frames span less than the
+                               # navigation history (30 s of stamps); no count bound (tracks/spread.md).
+                               # [INSTR] sync logs the real pair offsets.
+    altitude_topic: ''         # '' = /{vehicle_name}/altitude (sensor_msgs/Range) — input of sonar.projection: altitude
+
+    # ==================== Module switches ====================
+    # slam.launch.py mode:=localization / mode:=mapping overrides these presets; see the launch docstring.
+    enable_2d_mapping: true
+    enable_3d_mapping: true
+    publish_point_cloud: true  # aggregated /stonefish_slam/slam/cloud (measured blocking ~30 s at 45 keyframes on real bags)
+
+    # ==================== Sonar hardware ====================
+    # Must match the simulator's FLS (stonefish_description bluerov2.scn <sensor name="fls">).
+    sonar:
+      horizontal_fov: 130.0            # degrees
+      vertical_fov: 20.0               # degrees (beam aperture)
+      num_beams: 512                   # = image width  (bearings)
+      num_bins: 500                    # = image height (range bins)
+      range_min: 0.5                   # m
+      range_max: 40.0                  # m
+      sonar_position: [0.0, 0.0, 0.0]  # m, relative to base_link (FRD)
+      # Depression angle below the horizontal plane (0 = level, 90 = straight down).
+      # The .scn <origin rpy> roll is measured from nadir instead: tilt = 90° − roll.
+      # test_sonar_tilt_matches_sim_scenario.py holds the two repos to the same value.
+      sonar_tilt_deg: 30.0
+      # 경사거리 → 수평거리 투영. ICP 점군과 FFT 직교영상이 같은 규약을 쓴다.
+      #   legacy       기존 동작 — 점군은 r 그대로, FFT 는 r·cos(tilt). 병진이 압축된다.
+      #   inv_cos_tilt r / cos(tilt). 틸트 근처에서만 맞는 상수 근사.
+      #   altitude     sqrt(r² − h²), h = altitude_topic(기본 /{vehicle}/altitude). 평평한 바닥에서 정확.
+      #                + 빔 방위를 기울어진 센서 프레임 기준으로 되돌린다. 김민종 slant_correction: floor
+      #                (바닥 평면 역투영)와 수치로 같다 — test_floor_projection_equivalence.py.
+      # 정본 설명은 core/feature_extraction.py:_project_range.
+      # tilt30 프로그램 확정값 — legacy 대비 bag 재생 2D mean err 19.888 → 2.741 m.
+      # 개선을 만든 두 파라미터 중 하나다(다른 하나는 icp.yaml 의 trim ratio).
+      projection: altitude
+      # altitude 투영의 낙차 h 를 어디서 읽는가(점군 · FFT 시드 · 루프 발자국이 같은 값을 쓴다).
+      #   first_return 소나 자신의 첫 바닥 반사 — 빔마다 세로 빔 아래 끝 광선(장착 기울기 · 항법의
+      #                IMU 롤 · 피치로 돌림)의 아래 성분 × 그 거리, 빔들의 중앙값(BRINA, arXiv 2611.27817
+      #                식 19–20). 검출은 CFAR.Ntc 칸 앞창의 순서통계 시험이라 세기 문턱이 없다
+      #                (core/sonar_floor.py). 빔 절반 넘게 반사가 없으면 고도계 값.
+      #   altimeter    고도계(altitude_topic) 값 그대로. 시뮬 DVL 은 빔 넷 중 가장 짧은 값이라 구조물 위에서
+      #                발자국 낙차보다 짧다(krit tracks/sonar-tilt-geometry.md 10).
+      drop_source: first_return
+
+    # ==================== Feature extraction (CFAR, internal to slam_node) ====================
+    CFAR:
+      Ntc: 20        # training cells (reduced for the simulator)
+      Ngc: 10        # guard cells
+      Pfa: 0.01      # false-alarm rate
+      rank: 10       # matrix rank (Ntc/2 recommended)
+      alg: 'SOCA'    # CFAR variant, see cfar.cpp; SOCA works best here
+    filter:
+      threshold: 80    # min intensity (0-255) to keep a point; higher = fewer points
+      resolution: 0.5  # point-cloud downsampling leaf size (m)
+      radius: 1.0      # outlier-rejection radius (m)
+      min_points: 5    # outlier-rejection min neighbours
+      # (no skip: features are extracted on the frames the keyframe test picks, from the frame
+      #  itself — "every Nth frame received" made keyframes depend on frame losses, tracks/spread.md)
+    visualization:
+      coordinates: 'cartesian'
+      radius: 2.0
+      color: 'green'
+
+    # ==================== Keyframes & noise models ====================
+    keyframe_duration: 1.0        # s between keyframes (1-4 m spacing works best)
+    keyframe_duration_max: 0.0    # s; > 0 forces a keyframe even if the thresholds below never trip (real bags)
+    keyframe_translation: 1.0     # m
+    keyframe_rotation: 0.174533   # rad (10°)
+    keyframe_max_angular_vel: 0.0 # rad/s. 선회 중 흐린 프레임을 키프레임에서 뺀다. 0 = 끔.
+                                  # odom_type lignav 에서는 켜도 아무 일도 하지 않는다 — LIGnav 에 각속도가 없어
+                                  # twist.angular 가 늘 0 이다(slam.py _lignav_to_world_odom).
+                                  # 이 조건은 2026-09-02 까지 죽어 있었다 — slam.py 가
+                                  # is_keyframe() 를 부른 뒤에야 frame.twist 를 채워서
+                                  # 항상 None 이었다. 대입 순서를 고쳐 되살렸고, 옛 하드코딩
+                                  # 값 0.1(~5.7°/s)은 검증된 적이 없으므로 기본값은 끔이다.
+    slam_prior_noise: [0.1, 0.1, 0.01]  # [x_sigma_m, y_sigma_m, theta_sigma_rad] initial pose
+    # The sequential factors' sigmas with ssm.sequential: sonar_main (the default): slam_icp_noise is the
+    # ICP factor of a matched keyframe pair, slam_odom_noise the navigation factor of a pair whose match
+    # failed — the operator's values (09-11 slam.py; no recorded derivation). They also set the window
+    # (5 sigma) and cost scale of the SSM global initialisation, the FFT gate's navigation covariance in
+    # sonar_main, and the stand-in when a covariance is missing. With ssm.sequential: fused the factors
+    # carry the covariances below instead. The loop module computes its own covariances.
+    slam_odom_noise: [0.2, 0.2, 0.02]
+    slam_icp_noise: [0.1, 0.1, 0.01]
+    # ---- ssm.sequential: fused only (sim_eval_fusion.yaml selects it) ----
+    # Covariance of the navigation (dead-reckoning) increment between keyframes:
+    # The covariance the navigation reports with each message (dead_reckoning.py propagates it,
+    # core/nav_covariance.py: it grows over a DVL dropout); diag(odom_noise_density)^2 * dt when the
+    # navigation reports none (e.g. /lig_nav). odom_noise_density = [x m/sqrt(s), y m/sqrt(s),
+    # yaw rad/sqrt(s)] from the navigation sensor's spec (profiles must say where their numbers come
+    # from). core/scan_match_covariance.py
+    # Defaults = the simulator's evaluation scene (bluerov2_eval_a, vehicle datasheet noise):
+    #   x  DVL 0.2 % x 0.387 m/s (median speed) + 1.5 mm/s = 2.3 mm/s (README measured 2.5 mm/s)
+    #      at 5 Hz: q = 0.0025 * sqrt(0.2 s) = 1.12e-3 m/sqrt(s)
+    #   y  DVL 1.5 mm/s -> 6.7e-4, plus the heading noise turning the velocity sideways
+    #      (0.387 m/s * 0.2 s * 0.25 deg -> 7.5e-4): 1.0e-3 m/sqrt(s)
+    #   yaw unused while odom_heading_sigma > 0; sqrt(2) * 0.25 deg at 1 s for reference
+    # Judged on three evaluation recordings (tracks/eval-loc.md §16-§18), against dead reckoning
+    # as the reference (not the operator's criterion — krit AUDIT_2026-12-19 §3): fused >= the
+    # replacing path there, and with the propagated covariance a DVL dropout no longer drags the graph.
+    odom_noise_density: [1.12e-3, 1.0e-3, 6.17e-3]
+    # Absolute heading of the navigation (AHRS / INS heading accuracy, rad 1 sigma). 0 = off (default:
+    # the operator's sequential matching had no such factor). > 0, in either ssm.sequential mode: every
+    # keyframe gets a unary heading factor at the navigation heading and the navigation increment
+    # factor carries position only — an absolute heading has a bounded white error, so its
+    # keyframe-to-keyframe difference does not grow with time. The value to turn it on with: TRAX2
+    # heading accuracy 0.25 deg = 4.36e-3 rad (the 0.5 deg/h drift adds 0.07 deg over a 500 s run and
+    # is left out) — sim_eval_fusion.yaml and heading_bias_spec.yaml set it.
+    odom_heading_sigma: 0.0
+    # Heading-bias state (core/heading_bias.py; krit tracks/cov-consistency-design.md): the navigation
+    # heading's first-harmonic compass deviation B, C and drift d as one graph variable with the datasheet
+    # prior, the per-keyframe heading factor carrying it, and the loop gate's prior from the navigation
+    # model plus that bias (and the DVL scale as a consider term). false = not built, everything as
+    # before. Turned on by config/heading_bias_spec.yaml. Values = sensor specification (grade A: the
+    # maker's document opened; C: through the project's performance-verification document only):
+    heading_bias:
+      enable: false
+      deviation_sigma: 5.24e-3  # rad (0.3 deg rms) per B and C. PNI TRAX2 Product Sheet (4-1-2020) Digital
+                                # Compass 0.3 deg rms (A); the User Manual V2.0 table 3-1 says 0.25 deg rms
+                                # (A) — the larger of the two (lead decision 1, 12-14)
+      drift_sigma: 2.42e-6      # rad/s (0.5 deg/h). FI200P gyro bias < 0.5 deg/h (C, the project document;
+                                # "<" read as 1 sigma — an assumption). 0 = a heading bound to the magnetic
+                                # field (no drift term)
+      scale_sigma: 0.002        # DVL scale factor, consider term only (not a state). Teledyne Pathfinder
+                                # High Accuracy BT long-term accuracy +-0.2 % above 4 m altitude (A; "+-"
+                                # read as 1 sigma — an assumption)
+      gyro: false               # gyro compass swing (core/gyro_swing.py; krit tracks/cov-consistency-v2.md §22):
+                                # a filter on the IMU's angular_velocity (/<vehicle>/imu, the topic dead
+                                # reckoning reads) learns B, C before any loop and adds its information to
+                                # Theta each keyframe. Needs enable: true. false = no IMU subscription, nothing
+                                # built, every result as before. Hardware conditions are open (CHANGELOG).
+    slam_loop_robust_c: 3.0             # Cauchy robust kernel c, loop-closure factors only
+    point_downsample_resolution: 0.5    # voxel leaf size (m) for ICP / publishing
+
+    # ==================== Localization: sequential scan matching (ICP) ====================
+    # FFT (below) seeds ICP when it succeeds; ICP then refines rotation and translation.
+    ssm:
+      enable: true
+      min_points: 50         # min points to attempt SSM
+      max_translation: 3.0   # m, rejection gate
+      max_rotation: 0.5236   # rad (30°), rejection gate
+      max_icp_move: 0.0      # m; ICP 결과가 FFT 시드에서 이보다 멀면 시드로 되돌림. 0 = off
+      target_frames: 3       # previous keyframes the current frame is matched against
+      # How a keyframe pair enters the graph:
+      #   sonar_main  (default) the operator's sequential matching (09-11 slam.py): a match that passes
+      #               the checks (ICP converged, max_icp_move, max_translation / max_rotation from the
+      #               seed, min_points overlap) is the pair's only factor (slam_icp_noise) and the new
+      #               pose starts at it; a pair without one gets the navigation factor alone
+      #               (slam_odom_noise). Sonar is the main sensor, navigation the stand-in.
+      #   fused       both the ICP match and the navigation increment on every matched pair, weighed by
+      #               the covariances below (icp_covariance_scale, icp_robust_c, odom_noise_density).
+      # krit tracks/sonar-main-code.md (operator 12-19: sonar main, IMU / DVL auxiliary).
+      sequential: sonar_main
+      # ---- the rest of this block: ssm.sequential fused only ----
+      # Both the ICP match and the navigation increment enter the graph as two factors on the same
+      # pair, so the solution is their covariance-weighted combination (fused, not switched).
+      # Covariance of the ICP factor: s^2 H^-1 of the point-to-line cost at the converged match —
+      # sliding along the seafloor structure costs nothing there, so that direction stays uncertain
+      # (core/scan_match_covariance.py). Every match logs the point-to-point one too on an
+      # [INSTR] kf line.
+      # Multiplies the point-to-line covariance. The closed forms assume
+      # independent residuals and come out optimistic; a profile sets this from a calibration
+      # (median NEES against a reference on a calibration run / 2.366, the chi2(3) median) and
+      # says where it came from. 1.0 = the closed form as is.
+      # Default 970.7: innovation consistency WITHOUT ground truth but against dead reckoning as the
+      # reference (eval.noise_calibration's rule, first
+      # half, chi2(3) median) on eval-a-r1 with the dead reckoning of 22157e1 (IMU attitude at the DVL
+      # stamp, mid-step heading), the settings recording. Before that fix: 756.4 (simulator run
+      # h2-sim-base-1), 887 on eval-a-r1.
+      icp_covariance_scale: 970.7
+      # Cauchy kernel on the sequential ICP factor, in sigmas of its covariance. 0 = off
+      # (previous behaviour). 2.3849 is the constant at which the Cauchy M-estimator keeps
+      # 95 % asymptotic efficiency under Gaussian noise (computed in test_scan_match_fusion.py):
+      # a wrong ICP match (local minimum, ~2 deg heading jumps on v2.7) is down-weighted
+      # against navigation instead of being trusted as a Gaussian measurement. Default 2.3849.
+      icp_robust_c: 2.3849
+
+    # ==================== Loop closure (core/loop_closure.py) ====================
+    # Candidates by expected sonar-footprint overlap under the pose uncertainty, registration = local
+    # maximum of the point overlap from the graph's prediction, significance against an empirical null
+    # (the same search on places not in view), Laplace covariance, chi-square check against the
+    # prediction, PCM with both measurement and both path covariances. One level, loop.confidence, for
+    # every test. It replaced the old NSSM search on 2026-12-08: in live replays of the evaluation
+    # recordings 125 of 182 and 81 of 89 of the old search's accepted loops were more than 1 m off
+    # ground truth (evaluation only). tracks/loop.md (krit work folder) has the design and the runs.
+    loop:
+      enable: true
+      source_frames: 5       # keyframes aggregated into each side of a registration
+      try_interval: 1        # attempt every N keyframes; every keyframe is observed for eligibility
+      confidence: 0.99       # one level for the null test, verification and PCM (chi2, 3 dof);
+                             # 0.99 = the PCM operating point (Mangelson et al., ICRA 2018).
+                             # The FFT seed gate (fft_localization) uses the same level.
+      pcm_window: 20         # verified candidates kept for PCM. The minimum clique size of SONAR loops sharing no
+                             # sensor data is derived from it: smallest k with C(window, k) (1-confidence)^k
+                             # <= 1-confidence (3 here). The window used is max(this, k x source_frames)
+      null_per_attempt: 5    # null draws added per attempt once the pool holds 1/(1-confidence)-1
+                             # distinct values — compute bound
+      covariance_scale: 0.041  # loop measurement covariance = this x the overlap's inverse Laplace
+                             # information. Fitted without ground truth: scripts/loop_closure_offline.py
+                             # --calibrate (every keyframe registered against the nearest keyframe it
+                             # shares no data with, innovation against the navigation alone, median NIS =
+                             # median chi2_3). eval-a-r1 0.038, eval-a-r2 0.038, eval-b-r1 0.059, pooled 0.041
+      dump_path: ''          # file to append keyframes + factors to, for scripts/loop_closure_offline.py
+      camera:                # second loop source (core/camera_place_recognition.py, core/camera_loop_input.py):
+                             # bag-of-words retrieval, bird's-eye floor registration, inlier-count null.
+                             # Idle when no image arrives (the loop module then runs on the sonar alone).
+                             # Auxiliary: camera loops do not count toward PCM's minimum, so they go in only
+                             # inside a clique the sonar loops carry (krit tracks/sonar-main-code.md 4)
+        image_topic: /bluerov2/stereo/left/image_color   # '' = no camera source (sonar loops only)
+        camera_info_topic: /bluerov2/stereo/left/camera_info
+        camera_xyz: [0.30, -0.06, 0.0]     # left camera, m, body FRD (bluerov2.scn, as camera_vo)
+        camera_rpy: [1.0472, 0.0, 1.571]   # its optical frame, Stonefish rpy
+        vocabulary: ''       # '' = config/camera_vocabulary.npz: 1024 ORB words trained on eval-a-r1 + eval-b-r1
+                             # (scripts/train_camera_vocabulary.py) — not on the recordings it is judged on
+        ground_sigma: 0.503       # floor-point noise, m (inlier gate sqrt(chi2_2(confidence)) x this). Fitted without ground
+                             # truth: scripts/loop_closure_offline.py --camera-calibrate (consecutive keyframes,
+                             # navigation relative pose, Gaussian + uniform EM). eval-a-r1 0.450, eval-a-r2 0.488,
+                             # eval-b-r1 0.680, pooled (residuals x match share) 0.503
+        covariance_scale: 0.0369  # measurement covariance = this x ground_sigma^2 x U + scale_sigma^2 / 2 x F: U the
+                             # similarity fit's (J^T J / n)^-1 at its inliers mapped to the pose with the floor scale
+                             # marginalised, F the even scale split's term (core/camera_place_recognition.py). Both
+                             # numbers fitted without ground truth (scripts/loop_closure_offline.py --camera-calibrate
+                             # on eval-a-r1, eval-a-r2, eval-b-r1, pooled by scripts/camera_calibration_pool.py; only
+                             # registrations at or above the pooled null's critical count 184 count): the split's shape
+                             # from the camera candidates' log s (MAD, 0.078), the fit term from each keyframe against
+                             # the previous one (0.0135), then their common size m on the candidates themselves — the
+                             # loop registrations this covariance serves — innovation against the navigation alone,
+                             # median NIS = median chi2_3: m 2.72 (115 candidates) -> 2.72 x 0.0135. eval-a-r1 alone:
+                             # m 3.84 -> 0.0406 (krit tracks/camera-loop.md §10.7)
+        scale_sigma: 0.129   # std of an image's log floor scale (the floor in view is not at the DVL altitude below
+                             # the vehicle — a structure, a slope): sqrt(m) x 1.4826 MAD / sqrt(2) of log s (s = the
+                             # relative scale of two images) over the calibration runs' camera candidates (0.078),
+                             # m as above (eval-a-r1 alone 0.155)
+                             # (no distance tolerance: the evaluation's 1 m correct-loop bound was a run gate
+                             #  here, loop.camera.tolerance, until 2026-12-19 — krit tracks/sonar-main-code.md)
+        null_prior: ''       # '' = config/camera_null_prior.npz: the calibration runs' null draws (eval-a-r1 626,
+                             # eval-a-r2 408, eval-b-r1 258), the pool candidates are tested against until a run's own
+                             # holds the minimum (499) — the camera tests from its first keyframes. One recording's
+                             # draws against the other two's pool: 2 of 1,292 significant (0.0015 at alpha 0.002)
+        top_k: 5             # keyframes retrieved and registered per keyframe, as candidates and as null
+                             # draws alike — compute bound. The inlier-count test's alpha is derived:
+                             # (1 - confidence) / top_k = 0.002 (Bonferroni over one keyframe's tests); the
+                             # inlier gate is sqrt(chi2_2(confidence)) x ground_sigma
+        # ---- the stereo method (core/stereo_camera_backend.py, tracks/stereo-loop-module-design.md): learned stereo
+        # features registered by the visual odometry's stereo geometry instead of the bird's-eye floor. Needs torch,
+        # LightGlue, a CUDA device and the two weight files on disk; without them the camera source is off (an error in
+        # the log) — it is not replaced by the ground method. Uses camera_vo's right image topic, imu_topic, camera_xyz /
+        # camera_rpy (two cameras): set them even with camera_vo.enable false. The camera latency is this block's own
+        # stereo_time_offset below (not camera_vo.time_offset, which has never been run at -0.028).
+        # ground_sigma, covariance_scale, scale_sigma and null_prior above are the ground method's and unused by it.
+        method: stereo       # D3 (operator 2026-12-20): learned stereo registration. Set ground for comparison.
+                             # Stereo candidate footprints use triangulated points. Only ground needs altitude.
+        stereo_cov_scale: 21.36   # stereo: the loop covariance = this x the bundle adjustment's + the D term. NOT a measured
+                             # noise level and not a datasheet value: the geometric mean of the two simulated design
+                             # recordings' own fits without ground truth (58.32 and 7.82; sqrt(58.32 x 7.82) = 21.356,
+                             # tracks/camera-stereo-loop.md §11.11), because the BA covariance is optimistic by a factor
+                             # that changes from recording to recording, cause unknown. A value from a tank or sea
+                             # recording must be fitted again (decision D1)
+        stereo_time_offset: -0.028   # stereo: tau, s — image content = stamp + tau. The stereo registration reads the left
+                             # image nearest (keyframe stamp - tau), not the one nearest the keyframe: with 0.0 both
+                             # rules pick the same image and the two-image rule of the offline experiment is lost. The
+                             # offline experiment's latency (cam-core feat2.py --tau default), fitted without ground
+                             # truth by the camera-core regression (tracks/camera-core.md §method; self-check r1
+                             # +2.9 ms, r2 -0.5 ms). Simulator value: fit it again for another camera or recording
+        device: auto         # stereo: 'auto' (CUDA, else the camera source is off), 'cuda' or 'cpu' (its cost is not measured)
+        max_keypoints: 2048  # stereo: SuperPoint's keypoint budget — computation (LightGlue README's example)
+        detector_resize: 1024   # stereo: SuperPoint's online resize of the long side, px — upstream's default
+                             # (lightglue/superpoint.py preprocess_conf). The 640 px frames are enlarged 1.6x, which puts
+                             # the keypoints on a 0.625 px grid; changing it changes the statistics, measure again
+        torch_threads: 2     # stereo: torch's thread count the cost was measured with — a computation setting
+                             # (tracks/stereo-loop-module-design.md §5). torch.set_num_threads holds for the whole process;
+                             # more threads need a new measurement. OpenCV's and OMP_NUM_THREADS are not touched
+        weights_dir: ''      # stereo: '' = TORCH_HOME (~/.cache/torch/hub); <dir>/checkpoints/ holds superpoint_v1.pth and
+                             # superpoint_lightglue_v0-1_arxiv.pth. Never downloaded (the vehicle and the container have no
+                             # network) and not part of this package or its image: SuperPoint's licence is restrictive
+                             # (decision D5, open)
+    pose_refresh_window: 10  # trailing keyframes refreshed from ISAM2 per tick; <=0 = full history
+
+    # ==================== FFT localization (rotation/translation seed for ICP) ====================
+    fft_localization:
+      enable: true
+      range_min: 0.5                 # m, minimum reliable range
+      verbose: false                 # true = debug: a print block per keyframe and PNG / npy files written to
+                                     # /tmp/fft_debug on every rotation estimate (core/localization_fft.py)
+      trans_erosion_iterations: 2    # translation-mask erosion (0 = off)
+      trans_gaussian_sigma: 2.0
+      trans_gaussian_truncate: 3.0
+      # Validation against odometry (dead reckoning)
+      validate_with_odom: true
+      # (max_position_error 는 없앴다 — FFT 위치는 추측항법 증분과 두 공분산의 χ² 검정으로 견준다,
+      #  유의수준 loop.confidence. 끊김에서 추측항법 공분산이 커지면 FFT 를 받는다. CHANGELOG)
+      #  추측항법 증분 공분산은 그래프의 항법 인자와 같다: ssm.sequential sonar_main 이면 slam_odom_noise
+      #  (쌍마다 σ 0.2 m — FFT 가 추측항법과 약 0.6 m 안이면 시드로 받는다), fused 면 위의 mm 급 공분산.
+      max_rotation_error: 0.174533   # rad (10.000° — the value, not an old "~20°" comment, is the truth)
+      remove_radial_mean: false      # true: 극좌표 행 평균(몸체 고정 거리 띠)을 빼고 상관한다
+      use_roi: false                 # true: 상관 전에 내용이 있는 사각형으로 두 영상을 함께 자른다.
+                                     # tilt 30° 직교영상 497행 중 바닥 반사는 약 86행뿐이고 나머지는
+                                     # 0-shift 성분만 보탠다. 박스가 두 영상에 같아 상대 변위는 불변.
+      roi_threshold: 10.0            # ROI 판정 강도 하한 (mono8 0-255). mapping_2d 와 같은 기준.
+      warp_retry: true               # 게이트가 기각한 쌍에만 역워프 1패스를 주고 재검증.
+                                     # 오프라인 188쌍에서 기각쌍의 38% 가 구제됐고 통과쌍은
+                                     # 건드리지 않는다(finding/023). 켜면 기각쌍 한정으로
+                                     # 쌍당 비용 약 5% 증가.
+      floor_geometry: true           # 두 영상을 기울어진 FLS 기하로 바닥에 놓고 상관한다 — 회전은
+                                     # 바닥 방위 격자의 열 이동(= 요각), 직교영상은 점군과 같은 바닥
+                                     # 평면. 상수는 sonar.sonar_tilt_deg 와 고도계뿐. sonar.projection
+                                     # 이 altitude 이고 고도가 있을 때만 걸린다(점군과 같은 조건).
+                                     # false = 빔 방위를 수평 방위로 읽는 옛 경로(요각이 cos τ 쯤 작게
+                                     # 잼). 옛 rotation_tilt_compensation(1/cos τ 상수 환산)을 대신한다.
+      trans_lowpass: 0.5             # 병진 위상상관의 교차스펙트럼에 거는 저역통과.
+                                     # 정규화 반경(0..~1.41) 이 이 값 이하만 남긴다. 0=끔.
+                                     # 고주파 스페클을 죽인다 — tilt 30° 오프라인 188쌍에서
+                                     # 0.50 이 게이트 83.0→89.9%, 중앙 0.152→0.132 m.
+                                     # 대역통과의 저주파 쪽(lo)은 효과 0 이라 노출하지 않는다.
+      trans_clahe: false             # 병진 상관 전 CLAHE. false 가 오프라인에서 소폭 유리.
+      trans_window: 'hann'           # 병진 상관 전 창함수. '' 또는 'hann'.
+                                     # ⚠️ 위 셋은 병진 경로 전용 — 회전 경로에는 안 걸린다.
+      dft_refinement_enable: false   # 상관 피크의 upsampled-DFT 서브픽셀 보정. false 면 포물선 적합까지만.
+                                     # 끄는 쪽이 이긴다 — shallow bag 각 팔 4복제에서 reject_pos 중앙
+                                     # 18→12(완전 분리 p=0.014) · featF 10565→10867(+2.9%, 완전 분리)
+                                     # · DR 폴백 1.22→0.50%(Fisher p=0.030). 궤적 오차는 동률.
+                                     # 기전: 업샘플 DFT 가 피크가 애매한 쌍에서 잡음 봉우리를 따라가
+                                     # 꼬리를 키운다 — 중앙값은 그대로인데 p75 만 움직인 게 그 서명이다.
+      rotation_candidates: 9         # 극좌표 상관면에서 시험할 회전 가설 수. 각 가설로 병진을 풀고
+                                     # 병진 상관 피크가 가장 강한 것을 채택한다. 1 이면 전역 최대만
+                                     # 쓰는 옛 동작 — tilt 30° 에서 전역 최대가 정답인 쌍은 43% 뿐이다.
+                                     # 비용은 K 에 선형(병진 상관 K 회). 근거는 finding/019.
+                                     # ⚠️ K=15 는 오프라인에서 더 좋지만(tilt30 게이트 89.4→92.0%)
+                                     # 온라인에서는 동률이고 featF 만 −15% 다 — 비용이 프레임을
+                                     # 버리게 하고 버려진 프레임이 키프레임 간격을 벌려 이득을
+                                     # 상쇄한다. 오프라인 하네스는 고정 쌍 집합이라 이 되먹임을
+                                     # 못 본다. 근거는 finding/027 — 올리기 전에 그걸 읽을 것.
+      use_dr_rotation: false         # false: FFT estimates rotation too; true: rotation from DR, FFT supplies translation only
+
+    # ==================== Semantic labels (object detection → SLAM) ====================
+    # off = semantic 이전과 같은 산출물: 구독도 발행자도 카운터도 생기지 않고,
+    # /slam/cloud 는 4필드(XYZI) 스키마를, [INSTR] 은 기존 형식을 유지하며
+    # vision_msgs 를 import 조차 하지 않는다. A/B 의 기준선이다.
+    # (파라미터 목록에는 아래 키들이 선언되므로 `ros2 param list` 는 달라진다.)
+    semantic:
+      enable: false
+      detection_topic: ''      # '' = /sonar_yolo/detections (vision_msgs/Detection2DArray)
+      max_stamp_delta: 0.05    # s, 검출↔소나 프레임을 같은 프레임으로 볼 stamp 오차 상한
+      pending_timeout: 3.0     # s, 이 시간까지 검출이 안 오면 det_missing 확정 (키프레임 1 s × 3)
+      min_conf: 0.25           # 이 미만 신뢰도의 탐지는 버린다
+      landmark:
+        enable: true           # 검출을 BearingRange factor 로 pose graph 에 넣는다
+        assoc_radius: 3.0      # m, 같은 클래스를 같은 물체로 볼 반경
+        range_sigma: 1.0       # m   — 형식적 사용: 크게 잡아 궤적을 거의 안 끈다
+        bearing_sigma_deg: 10.0
+        robust_c: 3.0          # Cauchy c (loop closure 의 slam_loop_robust_c 와 독립)
+      # 3D 복셀 라벨 + mapping/cloud_3d 발행. enable_3d_mapping 이 false 면
+      # 이 값과 무관하게 꺼진다(라벨 큐를 비우는 곳이 3D map tick 뿐이다).
+      label_3d: true
+
+    # ==================== 2D mapping (occupancy grid) ====================
+    mapping_2d:
+      map_2d_resolution: 0.2    # m/pixel. 0.2 keeps the grid message ~1 MB; 0.1 would be 4x (this key was
+                                # previously advertised as 0.1 but the node hard-coded 0.2 — now it is read)
+      map_size: [4000, 4000]    # [width, height] pixels
+      map_update_interval: 1    # update every N keyframes
+      intensity_threshold: 10   # min intensity (0-255) for a pixel to count
+
+    # ==================== camera relative-motion factor (core/camera_vo_input.py) ====================
+    # Off by default. On: one BetweenFactorPose2 per keyframe pair from stereo (2 topics)
+    # or mono (1 topic, yaw only) visual odometry with its estimated covariance x cov_scale
+    # under Cauchy(robust_c). Inputs: images, CameraInfo, mounts, DR poses — no ground truth.
+    camera_vo:
+      enable: false
+      image_topics: ['/bluerov2/stereo/left/image_color', '/bluerov2/stereo/right/image_color']
+      camera_info_topic: '/bluerov2/stereo/left/camera_info'
+      imu_topic: '/bluerov2/imu'  # angular rate (IMU frame = body) for the short image <-> keyframe motions
+      compressed: false
+      camera_xyz: [0.30, -0.06, 0.0, 0.30, 0.06, 0.0]          # m, body FRD (bluerov2.scn stereo pair)
+      camera_rpy: [1.0472, 0.0, 1.571, 1.0472, 0.0, 1.571]      # Stonefish rpy
+      time_offset: 0.0     # s, image content = stamp + offset; calibrate against DR (tracks/cam-a.md B5)
+      cov_scale: 1.0       # covariance multiplier; calibrate without GT from the innovation against DR
+      robust_c: 2.3849     # Cauchy c at 95 % asymptotic efficiency (the eval-loc fusion constant)
+      n_features: 2000     # ORB budget (computation)
+      buffer_seconds: 3.0  # image / DR history kept for the keyframe lookups (memory)
+      keep_keyframes: 1000 # stereo features kept per keyframe (~50 kB each)
+
+    # ==================== 3D mapping (OctoMap; method_*.yaml adds the per-method values) ====================
+    mapping_3d:
+      map_3d_voxel_size: 0.3          # m
+      min_probability: 0.7            # occupied-voxel threshold
+      use_cpp_backend: true           # C++ backend (DDA + OpenMP)
+      use_cpp_ray_processor: true
+      use_dda_traversal: true
+      bearing_step: 4                 # process every Nth bearing (4 → 128 of 512)
+      use_range_weighting: true       # exponential range weighting
+      lambda_decay: 0.1
+      enable_propagation: true        # interpolate between neighbouring bearings
+      propagation_radius: 2           # ± bearings
+      propagation_sigma: 1.5          # Gaussian weight sigma
+      enable_gaussian_weighting: true
+      update_method: 'iwlo'           # 'log_odds' | 'weighted_avg' | 'iwlo' → config/mapping/method_<name>.yaml

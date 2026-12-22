@@ -1,0 +1,42 @@
+# Parameter profile for real sea-trial bag replay (KMU/LIG dataset).
+# Loaded AFTER config/slam.yaml via the override_config launch
+# argument (slam.launch.py / slam_real_bag.launch.py), so every value here
+# beats the sim-tuned defaults; explicit launch arguments still win.
+# Values validated on the girona500 sea-trial bag (compressed FLS + LIG nav).
+/**:
+  ros__parameters:
+    # ---- Data source: bag topics instead of simulator topics ----
+    sonar_topic: '/vehicle_synced/image/fls2/image/compressed'
+    odom_topic: '/lig_nav'
+    sonar_compressed: true
+
+    # ---- Keyframe cadence ----
+    # Real bag segments move slowly; force a steady keyframe cadence so the
+    # graph keeps growing even when translation/rotation thresholds never trip.
+    keyframe_duration: 0.5
+    keyframe_duration_max: 1.5
+
+    # ---- Localization pipeline (FFT seed + ICP refine) ----
+    ssm.enable: true
+    ssm.target_frames: 5
+    # (fft_localization.max_position_error 는 없앴다 — χ² 검정이 항법 공분산으로 같은 일을 한다)
+
+    # ---- Feature extraction: real sonar is noisier and sparser ----
+    CFAR.Pfa: 0.05
+    filter.threshold: 40
+
+    # ---- Loop closure (core/loop_closure.py, on by default) ----
+    # The old NSSM search and its relaxed gates for real bags (min_points 50, max_translation 10 m,
+    # max_rotation 60 deg, cov_samples 0, try_interval 5) went with it on 2026-12-08. With
+    # cov_samples 0 that search could never accept a loop (no covariance, no PCM edge).
+    loop.source_frames: 3
+    # The covariance scale depends on how many frames the source cloud stacks; this is the GT-free fit
+    # at source_frames 3 (scripts/loop_closure_offline.py --calibrate on the three sim evaluation
+    # recordings pooled: 0.065; per recording 0.057-0.086). Not fitted on real sonar: rerun --calibrate
+    # on a real-bag dump (loop.dump_path) to fit it there.
+    loop.covariance_scale: 0.065
+
+    # ---- Output ----
+    # Cloud topic unused during bag runs; publishing was measured blocking the
+    # callback thread ~30s at 45 keyframes.
+    publish_point_cloud: false

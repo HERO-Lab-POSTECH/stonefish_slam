@@ -1,0 +1,7 @@
+/**:
+  ros__parameters:
+    loop.dump_path: /out/runs/B55/loop_dump.pkl
+    fft_localization.floor_geometry: true
+    loop.camera.method: stereo
+    sonar.drop_source: first_return
+    odom_heading_sigma: 4.36e-3

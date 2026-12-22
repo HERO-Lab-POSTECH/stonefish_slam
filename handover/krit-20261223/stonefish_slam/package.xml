@@ -1,0 +1,73 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>stonefish_slam</name>
+  <version>0.4.0</version>
+  <description>Sonar-based SLAM for underwater robots using Stonefish simulator</description>
+
+  <maintainer email="luckkim123@gmail.com">Seungmin Kim</maintainer>
+  <license>GPL-3.0</license>
+
+  <!-- Build tool dependencies -->
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+
+  <!-- Build dependencies -->
+  <build_depend>rclcpp</build_depend>
+  <build_depend>rclpy</build_depend>
+  <build_depend>eigen3_cmake_module</build_depend>
+
+  <!-- Execution dependencies -->
+  <exec_depend>rclcpp</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>octomap_msgs</exec_depend>
+  <exec_depend>stonefish_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>tf2_geometry_msgs</exec_depend>
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>message_filters</exec_depend>
+  <exec_depend>sensor_msgs_py</exec_depend>
+  <exec_depend>tf_transformations</exec_depend>
+  <!-- Object-detection input (semantic.enable). Imported lazily inside
+       _init_semantic(), so a run with the feature off does not need it. -->
+  <exec_depend>vision_msgs</exec_depend>
+  <!-- /lig_nav (nav_interfaces/LIGnav) dead-reckoning input of the v2.7
+       scenario (odom_type: lignav). Imported lazily in
+       _init_subscribers_and_publishers(), so the default odom_type does not
+       need it. The package lives in the stonefish_sim repo. -->
+  <exec_depend>nav_interfaces</exec_depend>
+
+  <!-- Factor-graph backend: ROS-packaged GTSAM (apt: ros-${ROS_DISTRO}-gtsam) -->
+  <exec_depend>gtsam</exec_depend>
+
+  <!-- Python dependencies -->
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-sklearn</exec_depend>
+  <exec_depend>python3-shapely</exec_depend>
+  <exec_depend>python3-matplotlib</exec_depend>
+
+  <!-- Optional: the stereo loop method (loop.camera.method: stereo, core/learned_features.py), imported only when
+       it is selected, so a run without it needs none of these and the package builds and tests without them.
+       Not rosdep keys — install them into the image: a CUDA build of torch and torchvision, kornia (>= 0.6.11), and
+       cvg/LightGlue at commit 5a650c444718caffc2669dc0094cde908f42dd73 (`pip install` with the no-deps flag: its requirements
+       list opencv-python, which the ROS python3-opencv above already provides). The SuperPoint and LightGlue weights
+       (superpoint_v1.pth, superpoint_lightglue_v0-1_arxiv.pth) are not part of this package: SuperPoint's licence is
+       restrictive (decision D5 of tracks/stereo-loop-module-design.md, open) — put them under
+       <loop.camera.weights_dir>/checkpoints. The image's Dockerfile is not in this repository. -->
+
+  <!-- Test dependencies -->
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
