@@ -18,3 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Add the mounted GPU wheels after the ROS image's numeric libraries.
 RUN python3 -c "import site,pathlib; (pathlib.Path(site.getsitepackages()[0])/'krit_gpu.pth').write_text('/cu126\\n')"
 
+# Put the three Python libraries at the versions the original server image imports.
+# --no-deps because that image holds a combination pip refuses to resolve (opencv-python 5.0.0.93 wants numpy>=2, numpy stays 1.23.5).
+RUN python3 -m pip install --no-cache-dir --no-deps gtsam==4.2 opencv-python==5.0.0.93 scikit-learn==1.7.2

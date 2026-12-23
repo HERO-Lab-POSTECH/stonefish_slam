@@ -28,6 +28,7 @@ from stonefish_slam.utils.conversions import g2n, g2r, n2g, n2r, r2g
 from stonefish_slam.utils.visualization import ros_colorline_trajectory, ros_constraints
 from stonefish_slam.core.factor_graph import FactorGraph
 from stonefish_slam.core.lignav import LIGnavAnchor, NavInbox, SonarNavPairer, StreamClock, lignav_local_pose3
+from stonefish_slam.core.keyframe_source import ExternalStamps, OwnRule
 from stonefish_slam.core.localization import Localization, is_keyframe
 from stonefish_slam.core.loop_closure import LoopClosure
 from stonefish_slam.core.heading_bias import HeadingBiasModel
@@ -44,7 +45,7 @@ from stonefish_slam.core.feature_extraction import FeatureExtraction
 from stonefish_slam.core.localization_fft import FFTLocalizer
 from stonefish_slam.core.sonar_floor import FirstReturnDrop, roll_pitch_ned
 from stonefish_slam.core.semantic import (
-    PendingSemantic, aligned_labels, detection_rows,
+    PendingSemantic, aligned_labels, detection_rows, floor_bearing_range,
     labels_from_detections, landmark_pose_key_is_valid, pixel_to_bearing_range)
 from stonefish_slam.cpp import pcl
 from stonefish_slam.utils.topics import (
@@ -165,6 +166,10 @@ class SLAMNode(Node):
         self.declare_parameter('keyframe_rotation', 0.5236)
         # 선회 중 흐린 프레임을 키프레임에서 뺀다. 0 = 끔(기존 동작).
         self.declare_parameter('keyframe_max_angular_vel', 0.0)  # rad/s
+        # '' = this node's own rule (the five keyframe_* values above). A topic name = another node
+        # chooses the keyframes: one sensor_msgs/Image per keyframe, only its header stamp is read
+        # (core/keyframe_source.py; e.g. /knu/slam/keyframe). The keyframe_* values are then unused.
+        self.declare_parameter('keyframe_source_topic', '')
         self.declare_parameter('slam_prior_noise', [0.1, 0.1, 0.01])
         self.declare_parameter('slam_odom_noise', [0.2, 0.2, 0.02])
         self.declare_parameter('slam_icp_noise', [0.1, 0.1, 0.01])
@@ -244,6 +249,8 @@ class SLAMNode(Node):
         self.declare_parameter('mapping_3d.decay_rate', 0.05)
         self.declare_parameter('mapping_3d.min_alpha', 0.3)
         self.declare_parameter('mapping_3d.use_cpp_ray_processor', True)
+        # Its own prefix: the mapping_3d parameter set stays what it was with this off or on.
+        self.declare_parameter('depth_map.enable', False)
 
         # SLAM integration parameters (slam.yaml)
         self.declare_parameter('enable_2d_mapping', False)
@@ -972,6 +979,20 @@ class SLAMNode(Node):
             if self.camera_loop is not None:
                 self.loop_closure.attach_camera(self.camera_loop.recognition)
 
+        # Stereo depth into the published 3D map (core/depth_map_input.py), off by default. It reads the loop
+        # camera source's stereo images, so it needs that source with the stereo method and the C++ octree.
+        self.depth_map = None
+        if self.get_parameter('depth_map.enable').value:
+            usable = (self.enable_3d_mapping and self.mapper_3d is not None and self.mapper_3d.use_cpp_backend
+                      and self.camera_loop is not None and self.camera_loop.stereo)
+            if usable:
+                from stonefish_slam.core.depth_map_input import DepthMapInput
+                self.depth_map = DepthMapInput(self.mapper_3d, self.camera_loop, self.get_logger())
+                self.get_logger().info("depth map: stereo depth evidence into the 3D map, worker thread on")
+            else:
+                self.get_logger().error("depth_map.enable needs the 3D map with the C++ octree and the loop camera "
+                                        "source with loop.camera.method stereo; stereo depth stays off")
+
         # Add debug prints for topic names
         self.get_logger().info(f"Subscribing to sonar image: {sonar_image_topic} (internal feature extraction)")
         self.get_logger().info(f"Subscribing to odom topic: {odom_topic}")
@@ -997,6 +1018,19 @@ class SLAMNode(Node):
         # p2 case 2, once the altimeter wait no longer settled frames ahead of its stamps).
         self._input_gc = self.create_guard_condition(self._input_arrived)
         self.nav_output = NavRateOutput()
+        # Who chooses the keyframes (core/keyframe_source.py). The outside stamps come in the
+        # default group, like the sonar frames they decide — one thread, so no lock.
+        keyframe_source_topic = self.get_parameter('keyframe_source_topic').value
+        if keyframe_source_topic:
+            self.keyframe_source = ExternalStamps(self.nav_pairer.horizon_ns)
+            self.keyframe_stamp_sub = self.create_subscription(
+                Image, keyframe_source_topic, self._keyframe_stamp_given,
+                QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                           history=HistoryPolicy.KEEP_LAST, depth=100))
+            self.get_logger().info(f"Keyframes: the stamps of {keyframe_source_topic} (own rule off)")
+        else:
+            self.keyframe_source = OwnRule(
+                lambda frame, last: is_keyframe(self.keyframe_criteria, frame, last))
         self.sonar_sub.registerCallback(self._sonar_callback)
         self.odom_sub.registerCallback(self._nav_callback)
         self.get_logger().info(
@@ -1108,6 +1142,7 @@ class SLAMNode(Node):
             'det_no_labeled_peaks': 0,  # 짝은 맞았으나 bbox 안 CFAR 피크가 0
             'landmark_factors_added': 0,  # ★ "검출이 위치 추정에 쓰였다"의 유일한 증거
             'landmarks_created': 0,     # 새로 만들어진 랜드마크 변수 수
+            'landmark_no_floor_range': 0,  # 경사거리 <= 낙차라 수평 성분이 없어 factor 를 안 만든 검출
             'voxels_labeled': 0,        # 역투영으로 라벨이 붙은 복셀 수(누적)
             'pose_key_mismatch': 0,     # 큐에 잡아둔 X 인덱스가 그 키프레임이 아니었다
         }
@@ -1255,6 +1290,14 @@ class SLAMNode(Node):
                 range_min=self.feature_extractor.range_min,
                 range_max=self.feature_extractor.range_max,
                 horizontal_fov_deg=self.feature_extractor.horizontal_fov)
+            if self.feature_extractor.projection == 'altitude':
+                # The plane Keyframe.points live in (core/semantic.floor_bearing_range).
+                floor = floor_bearing_range(bearing, rng, frame.altitude,
+                                            self.feature_extractor.sonar_tilt_rad)
+                if floor is None:
+                    self.semantic_instr['landmark_no_floor_range'] += 1
+                    continue
+                bearing, rng = floor
             world_guess = frame.pose.transformFrom(
                 np.array([rng * np.cos(bearing), rng * np.sin(bearing)]))
             try:
@@ -1268,6 +1311,11 @@ class SLAMNode(Node):
             self.semantic_instr['landmark_factors_added'] += 1
             if is_new:
                 self.semantic_instr['landmarks_created'] += 1
+            # One line per factor: which keyframe observed which landmark (the counters
+            # above cannot say whether a landmark was seen again on a later pass).
+            self.get_logger().info(
+                f"[INSTR] landmark key={pose_key} t={_stamp_to_ns(frame.time)} cls={int(cls)} "
+                f"id={_j} new={int(is_new)} bearing={float(bearing):.5f} range={float(rng):.3f}")
 
     def _expire_semantic(self, now_ns: int) -> None:
         """워터마크를 넘긴 미결 항목을 정리하고 센다.
@@ -1791,9 +1839,24 @@ class SLAMNode(Node):
         # reported (e.g. /lig_nav), and the q random walk stands in.
         nav_cov = np.asarray(odom_msg.pose.covariance, dtype=float).reshape(6, 6)[:2, :2]
         frame.dr_cov = nav_cov if np.any(nav_cov != 0.0) else None
-        if not is_keyframe(self.keyframe_criteria, frame, self._last_chosen):
-            return
+        # The source says which frames are keyframe candidates (core/keyframe_source.py): the own
+        # rule answers for this frame at once; stamps from outside may decide earlier frames now.
+        for chosen, (chosen_sonar, chosen_odom) in self.keyframe_source.offer(
+                frame, (sonar_msg, odom_msg), self._last_chosen):
+            self._take_keyframe(chosen, chosen_sonar, chosen_odom)
 
+    def _keyframe_stamp_given(self, msg) -> None:
+        """A keyframe chosen outside this node (keyframe_source_topic; default group, the sonar's).
+
+        Only the header stamp is read: our frame of the sonar message it names is the keyframe.
+        """
+        for chosen, (chosen_sonar, chosen_odom) in self.keyframe_source.on_stamp(
+                _stamp_to_ns(msg.header.stamp)):
+            self._take_keyframe(chosen, chosen_sonar, chosen_odom)
+
+    def _take_keyframe(self, frame, sonar_msg, odom_msg) -> None:
+        """A keyframe candidate -> features -> the keyframe queue (or dropped: no features)."""
+        stamp = sonar_msg.header.stamp
         self.altitude_m = self._altitude_at(_stamp_to_ns(stamp))
         # The points (feature extraction reads altitude_m) and the keyframe (frame.altitude: FFT seed,
         # loop footprint) take the sonar's own floor drop; the altimeter value where it finds none.
@@ -2064,10 +2127,16 @@ class SLAMNode(Node):
 
                     # Update 3D map if enabled
                     if self.enable_3d_mapping and self.mapper_3d:
+                        # With the stereo depth worker on (depth_map.enable), the octree is shared with it:
+                        # this block holds the map while it updates and reads it (core/depth_map_input.py).
+                        if self.depth_map is not None:
+                            self.depth_map.map_lock.acquire()
                         try:
                             self.mapper_3d.update_map_from_slam(
                                 new_keyframes
                             )
+                            if self.depth_map is not None:      # depth evidence worked since the last keyframe:
+                                self.depth_map.join_ready()     # the map is written here only, before it is published
 
                             octomap_msg = self.mapper_3d.get_octomap_msg(
                                 frame_id='world_ned',
@@ -2085,6 +2154,12 @@ class SLAMNode(Node):
                         except Exception as e:
                             import traceback
                             self.get_logger().error(f"3D mapping update failed: {e}\n{traceback.format_exc()}")
+                        finally:
+                            if self.depth_map is not None:
+                                self.depth_map.map_lock.release()
+                        if self.depth_map is not None:      # after the sonar image of each keyframe is in
+                            for kf in new_keyframes:
+                                self.depth_map.keyframe(kf)
 
                     # Update counter AFTER both 2D and 3D mapping
                     self.last_map_update_kf = len(self.fg.keyframes)
@@ -2730,6 +2805,9 @@ class SLAMNode(Node):
             f"alt_missing={getattr(self.feature_extractor, 'proj_alt_missing', -1)} "
             f"icp_inert={i['icp_inert']} icp_move_rej={i['icp_move_rejected']}"
         )
+        if isinstance(self.keyframe_source, ExternalStamps):     # own rule: no line, as before
+            self.get_logger().info(
+                "[INSTR] keyframe_source " + " ".join(f"{k}={v}" for k, v in self.keyframe_source.stats.items()))
         if self.loop_closure is not None:
             self.get_logger().info(
                 "[INSTR] loop " + " ".join(f"{k}={v}" for k, v in self.loop_closure.counters.items())
@@ -2771,6 +2849,8 @@ def main(args=None, *, node_type=SLAMNode):
         pass
     finally:
         executor.shutdown()          # waits for callbacks still running (a keyframe; queued ones are dropped)
+        if getattr(node, 'depth_map', None) is not None:
+            node.depth_map.close()   # before anything reads the final map: the worker ends on the pair it is on
         node.destroy_node()
         rclpy.try_shutdown()
 

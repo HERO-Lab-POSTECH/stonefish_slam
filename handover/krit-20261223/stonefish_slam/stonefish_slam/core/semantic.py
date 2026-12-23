@@ -186,6 +186,97 @@ def pixel_to_bearing_range(
     return bearing_rad, range_m
 
 
+def floor_bearing_range(bearing_rad: float, slant_m: float, drop_m, tilt_rad: float):
+    """빔 (방위, 경사거리) 를 바닥 평면의 (수평면 방위, 수평거리) 로 — `Keyframe.points` 와 같은 평면.
+
+    `feature_extraction` 의 `sonar.projection: altitude` 가 점에 하는 일을 측정 하나에
+    한다(`_project_ranges` + `_beam_azimuths`, 유도는 그쪽 docstring). 표지 인자가 경사거리
+    를 그대로 쓰면 같은 그래프의 스캔 정합(수평거리)과 축척이 달라진다: 낙차 h 에서
+    r − sqrt(r² − h²) 만큼, 틸트 30° · 10 m 에서 약 1.3 m.
+
+    바닥 높이의 점이라는 가정이다. 바닥 위로 솟은 물체의 중심은 실제보다 조금 멀게 나온다
+    — 점들이 받는 것과 같은 가정이고, 2차원 소나 영상에는 그 높이가 없다.
+
+    Args:
+        bearing_rad (float): 빔 방위(rad), 기울어진 센서 프레임 기준.
+        slant_m (float): 경사거리(m).
+        drop_m (float | None): 그 키프레임이 점을 투영한 낙차(`Keyframe.altitude`).
+        tilt_rad (float): 소나 하향 틸트(rad).
+
+    Returns:
+        tuple | None: `(azimuth_rad, horizontal_m)`. 수평 성분이 없으면(r <= h) None.
+        낙차를 모르면 `feature_extraction` 과 같이 r / cos(tilt) 와 빔 방위 그대로.
+    """
+    if drop_m is None or drop_m <= 0.0:
+        return float(bearing_rad), float(slant_m) / np.cos(tilt_rad)
+    if slant_m <= drop_m:
+        return None
+    horizontal = np.sqrt(slant_m * slant_m - drop_m * drop_m)
+    t = np.tan(bearing_rad)
+    b = t * np.cos(tilt_rad)
+    c = t * drop_m * np.sin(tilt_rad) / horizontal
+    azimuth = np.arcsin(np.clip(c / np.hypot(1.0, b), -1.0, 1.0)) + np.arctan(b)
+    return float(azimuth), float(horizontal)
+
+
+def bearing_range_to_pixel(
+    bearing_rad, range_m, num_bins: int, num_beams: int,
+    range_min: float, range_max: float, horizontal_fov_deg: float,
+):
+    """(방위, 거리) 를 소나 픽셀로 — `pixel_to_bearing_range` 의 정확한 역.
+
+    극좌표 영상이 아닌 좌표(부채꼴 영상의 미터 좌표 등)에서 나온 검출을 이 노드가
+    받는 극좌표 영상 상자로 옮길 때 쓴다. `sonar_to_pixel` 과 다르다 — 그쪽은
+    C++ 복셀 기하(`/num_bins`)이고 이쪽은 `Keyframe.points` 기하(`/(num_bins−1)`)다.
+
+    Args:
+        bearing_rad: 빔 방위(rad). 음수가 col 0 쪽.
+        range_m: 경사거리(m).
+        num_bins (int): 이미지 높이(range bin 수).
+        num_beams (int): 이미지 폭(beam 수).
+        range_min (float): m.
+        range_max (float): m.
+        horizontal_fov_deg (float): 도.
+
+    Returns:
+        tuple: `(row, col)` 실수 픽셀 좌표. 영상 밖 여부는 호출자가 판정한다.
+    """
+    row = (range_max - np.asarray(range_m, dtype=np.float64)) / (
+        range_max - range_min) * (num_bins - 1)
+    col = (np.degrees(np.asarray(bearing_rad, dtype=np.float64))
+           + horizontal_fov_deg / 2.0) / horizontal_fov_deg * (num_beams - 1)
+    return row, col
+
+
+def beam_plane_box(x_m, y_m, num_bins: int, num_beams: int,
+                   range_min: float, range_max: float, horizontal_fov_deg: float):
+    """빔 평면 미터 좌표의 윤곽을 극좌표 영상의 상자로.
+
+    부채꼴 영상에서 나온 검출(`sonar_detection.FanGeometry.pixel_to_sonar_xy` 의
+    출력: x 전방, y 는 `extract_features` 점과 같은 부호)을 `_detections_from_msg`
+    가 읽는 상자로 옮긴다. 꼭짓점마다 옮긴 뒤 감싸는 상자를 잡는다 — 부채꼴의
+    직사각형은 극좌표에서 직사각형이 아니다.
+
+    Args:
+        x_m: (N,) 윤곽 꼭짓점의 전방 좌표(m).
+        y_m: (N,) 같은 꼭짓점의 측방 좌표(m).
+        num_bins (int): 이미지 높이(range bin 수).
+        num_beams (int): 이미지 폭(beam 수).
+        range_min (float): m.
+        range_max (float): m.
+        horizontal_fov_deg (float): 도.
+
+    Returns:
+        tuple: `(x1, y1, x2, y2)` — x 는 col(빔), y 는 row(거리 칸).
+    """
+    x_m = np.asarray(x_m, dtype=np.float64)
+    y_m = np.asarray(y_m, dtype=np.float64)
+    row, col = bearing_range_to_pixel(
+        np.arctan2(y_m, x_m), np.hypot(x_m, y_m),
+        num_bins, num_beams, range_min, range_max, horizontal_fov_deg)
+    return float(col.min()), float(row.min()), float(col.max()), float(row.max())
+
+
 def slant_range_bearing(points_sonar: np.ndarray):
     """소나 프레임 3D 점을 (경사거리, 방위) 로.
 

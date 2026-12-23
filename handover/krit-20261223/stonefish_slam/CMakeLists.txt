@@ -300,9 +300,9 @@ if(pybind11_FOUND AND EIGEN3_FOUND AND octomap_FOUND AND TARGET octree_mapping_c
   if(OpenMP_CXX_FOUND)
     target_link_libraries(ray_processor PRIVATE OpenMP::OpenMP_CXX)
     target_compile_options(ray_processor PRIVATE ${OpenMP_CXX_FLAGS})
-    message(STATUS "Ray Processor: OpenMP enabled for parallel bearing processing")
+    message(STATUS "Ray Processor: OpenMP enabled (voxel columns in parallel)")
   else()
-    message(WARNING "Ray Processor: OpenMP not found, bearing processing will be single-threaded")
+    message(WARNING "Ray Processor: OpenMP not found, single-threaded")
   endif()
 
   target_include_directories(ray_processor PRIVATE

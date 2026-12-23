@@ -20,6 +20,10 @@ class Parameters:
 
 
 class SonarStereoNode(SLAMNode):
+    # The registered state of `semantic.enable`. The object-detection entry point
+    # (semantic_node.py) registers it on; every other condition below is shared.
+    semantic_registered = False
+
     def _make_loop_closure(self):
         p = Parameters(self)
         return ObservedLoops(
@@ -50,7 +54,7 @@ class SonarStereoNode(SLAMNode):
             and self.camera_vo is None
             and self.fg.heading_bias is None
             and self._gyro is None
-            and not self.semantic_enable
+            and self.semantic_enable == self.semantic_registered
             and self.loop_closure.dump_path
         ):
             raise ValueError(

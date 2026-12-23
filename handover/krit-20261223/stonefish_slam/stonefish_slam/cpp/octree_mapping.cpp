@@ -521,6 +521,21 @@ double OctreeMapping::query_cell(double x, double y, double z) {
     }
 }
 
+py::array_t<double> OctreeMapping::query_cells(
+    py::array_t<double, py::array::c_style | py::array::forcecast> points) {
+    auto buf = points.request();
+    if (buf.ndim != 2 || buf.shape[1] != 3) {
+        throw std::runtime_error("Points must be Nx3 array");
+    }
+    const double* p = static_cast<const double*>(buf.ptr);
+    py::array_t<double> result(buf.shape[0]);
+    double* out = static_cast<double*>(result.request().ptr);
+    for (py::ssize_t i = 0; i < buf.shape[0]; ++i) {
+        out[i] = query_cell(p[3 * i], p[3 * i + 1], p[3 * i + 2]);
+    }
+    return result;
+}
+
 void OctreeMapping::clear() {
     tree_->clear();
     observation_counts_.clear();
@@ -694,6 +709,10 @@ PYBIND11_MODULE(octree_mapping, m) {
              "Query occupancy probability at specific location\n\n"
              "Returns:\n"
              "    Occupancy probability (0.0 to 1.0), or 0.5 if unknown")
+        .def("query_cells",
+             &OctreeMapping::query_cells,
+             py::arg("points"),
+             "Occupancy probability at each row of an Nx3 array (0.5 where unknown)")
         .def("clear",
              &OctreeMapping::clear,
              "Clear all voxels from the tree")

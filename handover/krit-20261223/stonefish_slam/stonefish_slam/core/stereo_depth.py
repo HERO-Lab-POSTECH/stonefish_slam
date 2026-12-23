@@ -51,25 +51,30 @@ def body_motion(angular_velocity, velocity, dt):
     return T
 
 
-def fit_lr_noise(deltas, half_width, iterations=200, tol=1e-10):
+def fit_lr_noise(deltas, half_width, iterations=200, tol=1e-10, counts=None):
     """EM for left-right differences: (1 - eps) N(0, s^2) + eps U(-half_width, half_width).
+
+    Args:
+        counts: optional number of observations each delta stands for (a histogram: `deltas` its bin centres).
 
     Returns:
         (sigma_d, eps): disparity deviation of one view (s / sqrt(2)) and the mismatch share.
     """
     d = np.asarray(deltas, dtype=float)
-    d = d[np.isfinite(d)]
-    if len(d) < 10:
+    n = np.ones(len(d)) if counts is None else np.asarray(counts, dtype=float)
+    keep = np.isfinite(d) & (n > 0)
+    d, n = d[keep], n[keep]
+    if n.sum() < 10:
         raise ValueError("too few left-right differences to fit the noise model")
     s, eps, previous = 1.0, 0.2, -np.inf
     uniform = 1.0 / (2.0 * half_width)
     for _ in range(iterations):
         gauss = np.exp(-0.5 * (d / s) ** 2) / (np.sqrt(2.0 * np.pi) * s)
         total = (1.0 - eps) * gauss + eps * uniform
-        loglik = float(np.log(total).sum())
+        loglik = float((n * np.log(total)).sum())
         r_out = eps * uniform / total
-        eps = float(r_out.mean())
-        w = 1.0 - r_out
+        eps = float((n * r_out).sum() / n.sum())
+        w = n * (1.0 - r_out)
         s = float(np.sqrt(max((w * d * d).sum() / w.sum(), 1e-8)))
         if loglik - previous < tol * abs(loglik):
             break
@@ -119,6 +124,7 @@ class StereoDepth:
         self.sigma_d = None      # disparity noise of the depth (left-right fit, or temporal if refit)
         self.sigma_lr = None     # width of the left-right difference model, for the mismatch posterior
         self.mismatch = None
+        self.shared_mismatch = 0.0   # mismatches both matching directions make alike (`RunningNoise`); 0 = not fitted
 
     def relative_pose(self, motion=None):
         """X_right = T X_left for a pair whose right image was taken `motion` after the left one."""
@@ -197,25 +203,31 @@ class StereoDepth:
             left-right value for the depth noise, the left-right mismatch
             share is kept for the per-pixel mismatch probabilities.
         """
-        f = self.K[0, 0]
-        residuals = []
-        for pair_a, pair_b, T_a_b in sequences:
-            ma, mb = self.measure(*pair_a), self.measure(*pair_b)
-            depth_b = self._depth_image(mb)
-            pts_a = ma['directions'] * ma['ranges'][:, None]
-            T_b_a = np.linalg.inv(T_a_b)
-            pts_b = pts_a @ T_b_a[:3, :3].T + T_b_a[:3, 3]
-            front = pts_b[:, 2] > 0.1
-            uv = pts_b[front] @ self.K.T
-            u, v = np.rint(uv[:, 0] / uv[:, 2]).astype(int), np.rint(uv[:, 1] / uv[:, 2]).astype(int)
-            ok = (u >= 0) & (u < self.size[0]) & (v >= 0) & (v < self.size[1])
-            z_pred = pts_b[front][ok, 2]
-            z_meas = depth_b[v[ok], u[ok]]
-            good = np.isfinite(z_meas)
-            residuals.append(f * self.baseline * (1.0 / z_meas[good] - 1.0 / z_pred[good]))
+        residuals = [self.temporal_residuals(self.measure(*pair_a), self.measure(*pair_b), T_a_b)
+                     for pair_a, pair_b, T_a_b in sequences]
         sigma_d, mismatch = fit_lr_noise(np.concatenate(residuals), self.num_disparities)
         self.sigma_d = sigma_d        # fit_lr_noise returns s / sqrt(2): both frames carry sigma_d
         return self.sigma_d, mismatch
+
+    def temporal_residuals(self, rays_a, rays_b, T_a_b):
+        """Disparity differences (px) between frame A's points moved into frame B and what B measures there.
+
+        Args:
+            rays_a, rays_b: the 'directions' and 'ranges' of two frames (`measure` or `geometry` output).
+            T_a_b: pose of left camera B in left camera A.
+        """
+        depth_b = self._depth_image(rays_b)
+        pts_a = rays_a['directions'] * rays_a['ranges'][:, None]
+        T_b_a = np.linalg.inv(T_a_b)
+        pts_b = pts_a @ T_b_a[:3, :3].T + T_b_a[:3, 3]
+        front = pts_b[:, 2] > 0.1
+        uv = pts_b[front] @ self.K.T
+        u, v = np.rint(uv[:, 0] / uv[:, 2]).astype(int), np.rint(uv[:, 1] / uv[:, 2]).astype(int)
+        ok = (u >= 0) & (u < self.size[0]) & (v >= 0) & (v < self.size[1])
+        z_pred = pts_b[front][ok, 2]
+        z_meas = depth_b[v[ok], u[ok]]
+        good = np.isfinite(z_meas)
+        return self.K[0, 0] * self.baseline * (1.0 / z_meas[good] - 1.0 / z_pred[good])
 
     def _depth_image(self, m):
         """Depth (camera z, m) of the measured rays in the original left image; NaN elsewhere."""
@@ -242,20 +254,92 @@ class StereoDepth:
             'rect_rotation' R1 (rectified = R1 x), 'rect_projection' (f, cx, cy)
             and 'image_size' (width, height).
         """
-        if self.sigma_d is None:
-            raise RuntimeError("calibrate() first: the noise model comes from the data")
+        return self.rays(self.match(left, right, motion))
+
+    def match(self, left, right, motion=None):
+        """The matching of one pair, before any noise model: the costly step, done once per pair.
+
+        Returns:
+            dict with the left disparity image 'disparity' (px, NaN where none), the left-right difference
+            'lr_delta' and the pair's rectification ('rect_rotation', 'rect_projection' (f, cx, cy), 'baseline').
+        """
         L, R, R1, P1, baseline = self.rectify(left, right, motion)
         dl, dr = self.disparities(L, R)
-        eps_map = mismatch_probability(self.lr_difference(dl, dr), self.sigma_lr, self.mismatch,
-                                       self.num_disparities)
+        return {'disparity': dl, 'lr_delta': self.lr_difference(dl, dr), 'rect_rotation': R1,
+                'rect_projection': (P1[0, 0], P1[0, 2], P1[1, 2]), 'baseline': baseline}
+
+    def geometry(self, match):
+        """The rays of a matching without their noise: 'directions', 'ranges', depth 'z', 'pixels' (see `measure`)."""
+        dl, R1 = match['disparity'], match['rect_rotation']
         v, u = np.nonzero(np.isfinite(dl))
         d = dl[v, u].astype(float)
-        f, cx, cy = P1[0, 0], P1[0, 2], P1[1, 2]
-        z = f * baseline / d
+        f, cx, cy = match['rect_projection']
+        z = f * match['baseline'] / d
         rect = np.stack([(u - cx) * z / f, (v - cy) * z / f, z], axis=1)
         pts = rect @ R1            # R1 maps the original left frame to the rectified one; R1^T back
         rng = np.linalg.norm(pts, axis=1)
-        sigma_z = z * z * self.sigma_d / (f * baseline)
-        return {'directions': pts / rng[:, None], 'ranges': rng, 'sigmas': sigma_z * rng / z,
-                'eps': eps_map[v, u].astype(float), 'pixels': np.stack([u, v], axis=1),
+        return {'directions': pts / rng[:, None], 'ranges': rng, 'z': z, 'pixels': np.stack([u, v], axis=1),
                 'rect_rotation': R1, 'rect_projection': (f, cx, cy), 'image_size': self.size}
+
+    def rays(self, match):
+        """Depth rays of a matching under the present noise model (`measure`'s output)."""
+        if self.sigma_d is None:
+            raise RuntimeError("calibrate() first: the noise model comes from the data")
+        m = self.geometry(match)
+        eps_map = mismatch_probability(match['lr_delta'], self.sigma_lr, self.mismatch, self.num_disparities)
+        u, v = m['pixels'][:, 0], m['pixels'][:, 1]
+        z = m.pop('z')
+        f = match['rect_projection'][0]
+        sigma_z = z * z * self.sigma_d / (f * match['baseline'])
+        eps = eps_map[v, u].astype(float)
+        eps += (1.0 - eps) * self.shared_mismatch         # the share the left-right difference cannot see
+        m.update(sigmas=sigma_z * m['ranges'] / z, eps=eps)
+        return m
+
+
+class RunningNoise:
+    """The stereo noise model from the frames seen so far: what `calibrate` and `calibrate_temporal` fit on a
+    sample of a whole recording, fitted causally for a map that is built while driving.
+
+    Every frame adds its left-right differences, and its depth consistency with the frame before it (moved there by
+    the navigation), to two histograms; the same Gaussian-plus-uniform EM is refit on them. The bins are the
+    matcher's disparity quantum (1 / 16 px: left-right differences are exact multiples of it).
+    """
+    BINS_PER_PX = 16
+
+    def __init__(self, stereo: StereoDepth):
+        self.stereo = stereo
+        n = 2 * stereo.num_disparities * self.BINS_PER_PX + 1
+        self.centres = (np.arange(n) - (n - 1) // 2) / self.BINS_PER_PX
+        self.lr, self.temporal = np.zeros(n), np.zeros(n)
+        self.previous = None
+        self.temporal_mismatch = None
+
+    def _add(self, histogram, values):
+        v = np.asarray(values, dtype=float)
+        idx = np.rint(v[np.isfinite(v)] * self.BINS_PER_PX).astype(np.int64) + (len(histogram) - 1) // 2
+        histogram += np.bincount(idx[(idx >= 0) & (idx < len(histogram))], minlength=len(histogram))
+
+    def update(self, match, T_previous_current=None):
+        """Take one frame's matching in; its depth rays, or None while the model is not there yet.
+
+        Args:
+            match: `StereoDepth.match` output of the frame.
+            T_previous_current: pose of this frame's left camera in the previous frame's (navigation), or None
+                when there is none (first frame, no pose): the frame then adds no depth consistency.
+        """
+        s = self.stereo
+        self._add(self.lr, match['lr_delta'])
+        s.sigma_lr, s.mismatch = fit_lr_noise(self.centres, s.num_disparities, counts=self.lr)
+        geometry = s.geometry(match)
+        if self.previous is not None and T_previous_current is not None:
+            self._add(self.temporal, s.temporal_residuals(self.previous, geometry, T_previous_current))
+        self.previous = geometry
+        if self.temporal.sum() < 10:        # fit_lr_noise's own minimum: no depth noise model yet
+            return None
+        s.sigma_d, self.temporal_mismatch = fit_lr_noise(self.centres, s.num_disparities, counts=self.temporal)
+        # Two views disagree when either depth is a mismatch: temporal_mismatch = 1 - (1 - m)^2. What of m the
+        # left-right fit has not already counted is the share both matching directions get wrong alike.
+        per_view = 1.0 - np.sqrt(1.0 - self.temporal_mismatch)
+        s.shared_mismatch = max(0.0, (per_view - s.mismatch) / (1.0 - s.mismatch))
+        return s.rays(match)

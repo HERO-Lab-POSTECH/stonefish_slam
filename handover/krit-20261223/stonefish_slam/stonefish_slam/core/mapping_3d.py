@@ -18,10 +18,13 @@ References:
 - Log-odds Bayesian update for occupancy grid mapping
 """
 
+import contextlib
+
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 import time  # For performance profiling
 
+from stonefish_slam.core import camera_ism
 from stonefish_slam.core.octree import HierarchicalOctree
 
 # C++ Ray Processor import (with fallback)
@@ -31,6 +34,18 @@ try:
 except ImportError as e:
     print(f"[WARNING] C++ RayProcessor not available: {e}")
     CPP_RAY_PROCESSOR_AVAILABLE = False
+
+# The two ray paths are NOT the same model (docs: methodology/mapping.md).
+# C++ (`cpp/ray_processor.cpp` + `cpp/cell_model.h`, the path slam_node runs):
+# one evidence per voxel per image, free only when the whole voxel was seen
+# empty, a return shared over its vertical arc. Python (`process_sonar_ray`
+# and its helpers, used when the extension is missing or switched off): the
+# earlier per-ray splatting with DDA free space, vertical Gaussian weighting
+# and bearing propagation. The Python path has not been ported; maps built by
+# the two paths differ and only the C++ path has been scored.
+PYTHON_RAY_PATH_NOTE = (
+    "[WARNING] 3D map on the Python ray path: this is the earlier per-ray model, "
+    "not the cell-centred model of the C++ ray processor - the maps differ")
 
 
 from stonefish_slam.core.semantic import slant_range_bearing, sonar_to_pixel
@@ -245,19 +260,14 @@ class SonarMapping3D:
                 ray_config.vertical_fov = self.vertical_fov
                 # horizontal_fov: degrees for C++ angle calculation
                 ray_config.horizontal_fov = np.degrees(self.horizontal_fov)
-                # bearing_resolution: radians (proper interval calculation for np.linspace)
-                ray_config.bearing_resolution = self.horizontal_fov / (self.num_beams - 1)
                 ray_config.log_odds_occupied = self.log_odds_occupied
                 ray_config.log_odds_free = self.log_odds_free
                 ray_config.use_range_weighting = config['use_range_weighting']
                 ray_config.lambda_decay = config['lambda_decay']
-                ray_config.enable_gaussian_weighting = config['enable_gaussian_weighting']
-                # Forwarding this is not optional: the C++ struct carries its own
-                # default, so without the line the operator's knob had no effect
-                # on the production path (dda_config below did forward it).
-                # Read from config rather than self.* — self.gaussian_sigma_factor
-                # is not assigned until later in __init__.
-                ray_config.gaussian_sigma_factor = config.get('gaussian_sigma_factor', 2.5)
+                # `enable_gaussian_weighting` / `gaussian_sigma_factor` are not
+                # forwarded: the C++ model gives a voxel one evidence per image
+                # and has no vertical-angle weight. They act on the Python ray
+                # path below only (see PYTHON_RAY_PATH_NOTE).
                 ray_config.voxel_resolution = self.voxel_resolution
                 ray_config.bearing_step = config['bearing_step']
                 ray_config.intensity_threshold = self.intensity_threshold
@@ -265,15 +275,15 @@ class SonarMapping3D:
                 # Update method configuration (LOG_ODDS=0, WEIGHTED_AVG=1, IWLO=2)
                 method_map = {'log_odds': 0, 'weighted_avg': 1, 'iwlo': 2}
                 ray_config.update_method = method_map.get(self.update_method, 0)
+                if self.update_method == 'weighted_avg':
+                    # The cell-centred model shares a return by reading the
+                    # stored value of the other voxels as evidence against the
+                    # prior. weighted_avg stores an intensity average instead.
+                    print("[WARNING] update_method 'weighted_avg' is not supported by the "
+                          "C++ ray model: it reads stored values as log-odds evidence")
 
-                # IWLO parameters (used when update_method == 2)
-                if self.update_method == 'iwlo':
-                    ray_config.sharpness = config.get('sharpness', 1.0)
-                    ray_config.decay_rate = config.get('decay_rate', 0.05)
-                    ray_config.min_alpha = config.get('min_alpha', 0.3)
-                    ray_config.L_min = config.get('log_odds_min', -6.0)
-                    ray_config.L_max = config.get('log_odds_max', 2.0)
-                    ray_config.intensity_max = 255.0
+                # The IWLO values (sharpness, decay, clamps) are the octree's; the
+                # ray processor only needs to know which insert call to make.
 
                 # Store bearing_step for profiling
                 self.cpp_bearing_step = ray_config.bearing_step
@@ -299,13 +309,14 @@ class SonarMapping3D:
         # `NoneType.update_voxel` 로 죽는다 — 파이썬 갱신분을 C++ 옥트리에
         # 넣는 경로는 없으므로, 폴백은 백엔드까지 통째로 내려야 성립한다.
         if self.use_cpp_backend and not self.use_cpp_ray_processor:
-            print("[WARNING] C++ RayProcessor unavailable -> falling back to the "
-                  "Python octree backend (use_cpp_backend forced off)")
+            print("[WARNING] C++ RayProcessor not in use (switched off, missing, or failed "
+                  "to initialise) -> Python octree backend (use_cpp_backend forced off)")
             self.use_cpp_backend = False
             self.cpp_octree = None
 
         # Initialize Python octree if C++ backend not used
         if not self.use_cpp_backend:
+            print(PYTHON_RAY_PATH_NOTE)
             self.octree = HierarchicalOctree(
                 resolution=self.voxel_resolution,
                 max_depth=9,  # Optimal for 30m space (2^9 * 0.1m = 51.2m)
@@ -405,11 +416,27 @@ class SonarMapping3D:
             print(f"  intensity_threshold: {config['intensity_threshold']}, sharpness: {config.get('sharpness', 1.0)}", flush=True)
             print(f"  decay_rate: {config.get('decay_rate', 0.05)}, min_alpha: {config.get('min_alpha', 0.3)}", flush=True)
 
-        # Backend section
+        # Backend section: what was asked for, then what actually runs (the
+        # constructor may have fallen back, and the two ray paths are
+        # different models).
         print("[Backend]", flush=True)
-        print(f"  use_cpp_backend: {config['use_cpp_backend']}, use_cpp_ray_processor: {config.get('use_cpp_ray_processor', True)}", flush=True)
+        print(f"  requested: use_cpp_backend: {config['use_cpp_backend']}, use_cpp_ray_processor: {config.get('use_cpp_ray_processor', True)}", flush=True)
+        print(f"  running: octree: {'C++' if self.use_cpp_backend else 'Python'}, ray model: {self.ray_model_name()}", flush=True)
 
         print("=" * 40, flush=True)
+
+    def ray_model_name(self) -> str:
+        """Which observation model turns a sonar image into map evidence here.
+
+        The compiled processor is recognised by `clear_free_cover`, which only
+        the cell-centred model has: an extension built from older sources
+        still loads and runs, with the per-ray model.
+        """
+        if self.cpp_ray_processor is None:
+            return "Python per-ray model (earlier model)"
+        if hasattr(self.cpp_ray_processor, 'clear_free_cover'):
+            return "C++ cell-centred model"
+        return "C++ per-ray model (extension built from older sources)"
 
     def get_voxel_count(self):
         """
@@ -1042,8 +1069,15 @@ class SonarMapping3D:
         # Compute inverse transform for shadow validation (cache for efficiency)
         T_world_to_sonar = np.linalg.inv(T_sonar_to_world)
 
-        # Compute first-hit map for shadow validation
-        first_hit_map = self._compute_first_hit_map(polar_image)
+        # First-hit map for the Python ray path's shadow validation. It is a
+        # Python loop over every pixel up to the first return (about half of a
+        # key's map time on the 512 x 500 image) and the C++ ray processor
+        # finds its own first returns, so it is only built when the Python
+        # path is the one that will run (`_process_all_rays` builds it if a
+        # frame ever falls through to that path without one).
+        first_hit_map = None
+        if not (self.use_cpp_ray_processor and self.cpp_ray_processor is not None):
+            first_hit_map = self._compute_first_hit_map(polar_image)
 
         return polar_image, range_bins, bearing_bins, T_sonar_to_world, T_world_to_sonar, first_hit_map
 
@@ -1124,7 +1158,9 @@ class SonarMapping3D:
                     use_cpp_path = False
 
         if not use_cpp_path:
-            # Python Ray Processing Path (existing code)
+            # Python ray path: the earlier per-ray model (PYTHON_RAY_PATH_NOTE)
+            if first_hit_map is None:
+                first_hit_map = self._compute_first_hit_map(polar_image)
             for b_idx in range(0, bearing_bins, bearing_step):
                 bearing_angle = self.bearing_angles[b_idx]
                 intensity_profile = polar_image[:, b_idx]
@@ -1270,6 +1306,14 @@ class SonarMapping3D:
         # More sophisticated: implement sliding window or decay
         if self.use_cpp_backend:
             self.cpp_octree.clear()
+            # The ray processor remembers which parts of which voxels it has seen
+            # empty; that memory describes the map just cleared. No processor
+            # (it failed to build, or a caller swapped the octree in by hand)
+            # means there is no such memory to forget.
+            if self.cpp_ray_processor is not None:
+                self.cpp_ray_processor.clear_free_cover()
+            # Depth evidence held for voxels the sonar had not reached belongs to the map just cleared too.
+            self._depth_held = (np.empty(0, np.int64), np.empty(0))
         else:
             self.octree.clear()
         # Labels key off voxel positions, so they have to go when the map
@@ -1278,6 +1322,106 @@ class SonarMapping3D:
         self.voxel_labels.clear()
         self.frame_count = 0
         return True
+
+    def process_depth_rays(self, measurement, T_world_sensor, max_range, lock=None):
+        """One frame of depth rays (a stereo pair's) into the map, through the door the sonar uses.
+
+        Each ray says where the first surface along it lies. Its voxels are scored with the rest of the ray as
+        the map holds it now (`camera_ism.ray_evidence_given_map`), so a surface the sonar has already put there
+        explains the ray and is not thickened by it, and a voxel the ray passed through loses by as much as the
+        ray could be a mismatch. The evidence is one log-odds increment per voxel and frame, added by the same
+        octree call as the sonar's: the size of each sensor's say comes from its own model, there is no weight
+        between them. The map's prior and reach are the sonar model's (voxel / range_max, range_max): this is
+        one map.
+
+        Args:
+            measurement: `StereoDepth` rays of the frame — 'directions' (N, 3) in the sensor frame, 'ranges',
+                'sigmas' (m), 'eps' (mismatch probability).
+            T_world_sensor: 4x4 pose of the sensor the rays leave from.
+            max_range: R of the rays' mismatch model (m), `StereoDepth.max_range()`.
+            lock: context manager held around each touch of the octree (reads and the insert) when another
+                thread updates the map; the ray arithmetic between them runs outside it. None: no other thread.
+
+        Returns:
+            dict: 'centres' (V, 3) and 'evidence' (V,) as handed to the octree, 'rays' used, 'seconds' per step.
+        """
+        if not self.use_cpp_backend:
+            raise RuntimeError("depth rays need the C++ octree (use_cpp_backend)")
+        if self.update_method == 'weighted_avg':
+            raise ValueError("update_method weighted_avg averages sonar intensities: it has no place for evidence")
+        t0 = time.perf_counter()
+        locked = [0.0]                                     # seconds the octree was held
+        centres, evidence, rays, origin = camera_ism.frame_evidence(
+            measurement, T_world_sensor, max_range, self.voxel_resolution, self.range_max,
+            lambda cells: self.stored_evidence(cells, lock, locked))
+        t2 = time.perf_counter()
+        out = self.join_depth_evidence(centres, evidence, origin, lock)
+        out.update(centres=centres, evidence=evidence, rays=rays, octree_held_s=locked[0] + out['octree_held_s'],
+                   seconds={'select': 0.0, 'evidence': t2 - t0, 'insert': time.perf_counter() - t2})
+        return out
+
+    def stored_evidence(self, centres, lock=None, locked=None):
+        """Stored probabilities of voxel centres (0.5 = never observed), read under `lock`; the seconds the octree
+        was held are added to locked[0]."""
+        with (contextlib.nullcontext() if lock is None else lock):
+            t = time.perf_counter()
+            stored = self.cpp_octree.query_cells(np.ascontiguousarray(centres, dtype=float))
+            if locked is not None:
+                locked[0] += time.perf_counter() - t
+        return stored
+
+    def join_depth_evidence(self, centres, evidence, origin, lock=None):
+        """Depth evidence of one frame (`camera_ism.frame_evidence`) into the map: the octree half of
+        `process_depth_rays`.
+
+        Returns:
+            dict: 'joined_centres', 'joined_evidence' as handed to the octree, 'held' voxels kept back,
+            'octree_held_s'.
+        """
+        res = self.voxel_resolution
+        lock = contextlib.nullcontext() if lock is None else lock
+        # The published map is the sonar's: depth evidence joins it in the voxels that hold sonar evidence. Elsewhere
+        # it is kept, summed per voxel, and joins when the sonar gets there (checked when the next pair is worked).
+        # A voxel the sonar never reaches stays unpublished (`depth_only_evidence`). The order of the two looks
+        # still matters somewhat: the octree's saturation limits and its free-to-occupied protection depend on
+        # what a voxel holds when an increment arrives (B64 replay, depth one keyframe late: about 3,200 of
+        # 889,000 occupied voxels differ, P 2,078 -> 2,065 of 2,500).
+        keys = np.floor(centres / res).astype(np.int64) + (1 << 20)
+        keys = (keys[:, 0] << 42) | (keys[:, 1] << 21) | keys[:, 2]
+        held_keys, held_sum = getattr(self, '_depth_held', (np.empty(0, np.int64), np.empty(0)))
+        keys, slot = np.unique(np.concatenate([held_keys, keys]), return_inverse=True)
+        total = np.bincount(slot.ravel(), weights=np.concatenate([held_sum, evidence]), minlength=len(keys))
+        cells = self._cells_of(keys)
+        with lock:
+            t = time.perf_counter()
+            known = self.cpp_octree.query_cells(cells) != 0.5       # a node exists: the sonar has spoken there
+            self._depth_held = (keys[~known], total[~known])
+            self.insert_evidence(cells[known], total[known], origin)
+            held_s = time.perf_counter() - t
+        return {'joined_centres': cells[known], 'joined_evidence': total[known], 'held': int((~known).sum()),
+                'octree_held_s': held_s}
+
+    def _cells_of(self, keys):
+        """Voxel centres (M, 3) of packed voxel indices (21 bits an axis, as `cell_model::pack_key`)."""
+        index = np.stack([keys >> 42, (keys >> 21) & 0x1FFFFF, keys & 0x1FFFFF], axis=1) - (1 << 20)
+        return (index + 0.5) * self.voxel_resolution
+
+    def depth_only_evidence(self):
+        """Depth evidence of the voxels the sonar has not reached: (centres (M, 3), summed evidence (M,))."""
+        keys, total = getattr(self, '_depth_held', (np.empty(0, np.int64), np.empty(0)))
+        return self._cells_of(keys), total
+
+    def insert_evidence(self, centres, evidence, origin):
+        """Add log-odds increments at voxel centres: the octree call the C++ ray processor makes for the sonar."""
+        if len(centres) == 0:
+            return
+        centres, evidence = np.ascontiguousarray(centres, dtype=float), np.ascontiguousarray(evidence, dtype=float)
+        origin = np.ascontiguousarray(origin, dtype=float)
+        if self.update_method == 'iwlo':
+            self.cpp_octree.insert_point_cloud_with_intensity_and_logodds(centres, np.ones(len(centres)), evidence,
+                                                                          origin)
+        else:
+            self.cpp_octree.insert_point_cloud(centres, evidence, origin)
 
     def update_map_from_slam(self, new_keyframes):
         """
@@ -1308,15 +1452,19 @@ class SonarMapping3D:
 
         Returns:
             dict: `{'position': {...}, 'orientation': {...}}` — x, y, yaw from
-            the 2D pose, z from the 3D pose, roll and pitch assumed zero.
+            the 2D pose; z, roll and pitch from the 3D pose (the navigation
+            attitude at the sonar stamp). A degree of tilt left out moves a
+            point the sonar saw by 1.7 % of its range: 0.1-0.2 m at 6-12 m.
         """
+        attitude = kf.pose3.rotation()
+        qx, qy, qz, qw = R.from_euler(
+            'ZYX', [kf.pose.theta(), attitude.pitch(), attitude.roll()]).as_quat()
         return {
             'position': {'x': kf.pose.x(),
                          'y': kf.pose.y(),
                          'z': kf.pose3.z()},
-            'orientation': {'x': 0.0, 'y': 0.0,
-                            'z': np.sin(kf.pose.theta() / 2),
-                            'w': np.cos(kf.pose.theta() / 2)}
+            'orientation': {'x': float(qx), 'y': float(qy),
+                            'z': float(qz), 'w': float(qw)}
         }
 
     def label_voxels_from_keyframe(self, robot_pose, detections, points=None) -> int:
@@ -1362,9 +1510,11 @@ class SonarMapping3D:
         in_view = ((slant >= self.range_min) & (slant <= self.range_max)
                    & (np.abs(bearing) <= self.horizontal_fov / 2.0))
 
-        # A voxel centre is not the point the C++ side placed — it is that point
-        # snapped to the grid — so an exact pixel inverse does not exist. Allow
-        # the half-diagonal of a voxel, which bounds the quantization error.
+        # A voxel is a cube, not its centre: it reaches up to half a diagonal
+        # from the centre, so it touches the box when the centre is within
+        # that distance of it. (The C++ model marks a voxel from the pixel its
+        # centre falls on; where pixels are coarser than voxels a centre can
+        # sit half a pixel from that pixel, which this pad does not cover.)
         pad_m = self.voxel_resolution * np.sqrt(3.0) / 2.0
         pad_row = pad_m / self.range_resolution
         pad_col = (np.degrees(pad_m / np.maximum(slant, self.range_min))

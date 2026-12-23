@@ -197,3 +197,75 @@ def test_a_runtime_ray_processor_failure_does_not_kill_the_node(load_mapping_3d)
 
     m.process_sonar_image(_frame(), IDENTITY_POSE)   # 예전 크래시 지점
     assert m.frame_count == 1
+
+
+class _StubProcessor:
+    """Records that the map's free-space cover was told to go with the map."""
+
+    def __init__(self):
+        self.cover_cleared = 0
+
+    def clear_free_cover(self):
+        self.cover_cleared += 1
+
+
+def test_the_frame_limit_reset_clears_the_free_cover_with_the_octree(load_mapping_3d):
+    """The C++ ray processor remembers which parts of which voxels it has seen empty.
+
+    That memory describes the octree; clearing one without the other leaves voxels
+    of the new map marked as already seen empty, and they are then freed by a glance.
+    """
+    m = load_mapping_3d.SonarMapping3D(_config(max_frames=2))
+    octree, processor = _StubOctree(), _StubProcessor()
+    m.use_cpp_backend, m.cpp_octree, m.octree = True, octree, None
+    m.cpp_ray_processor = processor
+    m.frame_count = 3
+
+    assert m._reset_map_if_frame_limit() is True
+    assert (octree.cleared, processor.cover_cleared) == (1, 1)
+
+
+def test_the_startup_report_names_the_ray_model_that_runs(load_mapping_3d, capsys):
+    """Asked for C++ and running Python must not print as C++ (it did: the report echoed the request)."""
+    m = load_mapping_3d.SonarMapping3D(
+        _config(use_cpp_backend=True, use_cpp_ray_processor=False))
+    report = capsys.readouterr().out
+
+    assert m.ray_model_name() == "Python per-ray model (earlier model)"
+    assert "requested: use_cpp_backend: True, use_cpp_ray_processor: False" in report
+    assert "running: octree: Python, ray model: Python per-ray model (earlier model)" in report
+
+    m.cpp_ray_processor = _StubProcessor()
+    assert m.ray_model_name() == "C++ cell-centred model"
+    m.cpp_ray_processor = _StubOctree()       # a processor without clear_free_cover: older extension
+    assert m.ray_model_name() == "C++ per-ray model (extension built from older sources)"
+
+
+class _RecordingProcessor(_StubProcessor):
+    def __init__(self):
+        super().__init__()
+        self.images = 0
+
+    def process_sonar_image(self, polar_image, transform):
+        self.images += 1
+
+
+def test_the_cpp_path_does_not_pay_for_the_python_first_hit_map(load_mapping_3d):
+    """The per-pixel Python scan served only the Python ray path, and cost half a key's map time.
+
+    The C++ processor finds its own first returns; the Python path still gets its map.
+    """
+    m = load_mapping_3d.SonarMapping3D(_config())
+    scans = []
+    scan = m._compute_first_hit_map
+    m._compute_first_hit_map = lambda image: scans.append(1) or scan(image)
+
+    m.process_sonar_image(_frame(), IDENTITY_POSE)            # Python ray path
+    assert len(scans) == 1
+
+    processor = _RecordingProcessor()
+    m.use_cpp_backend, m.cpp_octree, m.octree = True, _StubOctree(), None
+    m.use_cpp_ray_processor, m.cpp_ray_processor = True, processor
+    m.process_sonar_image(_frame(), IDENTITY_POSE)            # C++ ray path
+    assert processor.images == 1
+    assert len(scans) == 1, "the C++ path still ran the Python first-hit scan"

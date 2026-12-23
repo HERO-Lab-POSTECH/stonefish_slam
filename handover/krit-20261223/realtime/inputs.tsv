@@ -1,0 +1,16 @@
+#tag	recording folder	sha256 of <folder>_0.db3	map rectangle	note
+B64	2026-12-22-eval-blind-b64-bias-deviation-s2026122201	1e54ecd6c92645647e4d46bfa348eaafbafd5a8091f85ffea7bb910afb159f8d	br6	revisit test recording, bias x1 (the 12-23 values)
+lr1K0m	2026-12-08-lawnmower-r1	a3335cd90e3c5ce9a3eef84d959f198b7b7187dd467ab5bf1c87c3e015b92645	-	development route; not run with this tool
+br6K2n	2026-12-17-eval-b-r6-bias-deviation-s0-x2-noise-s0-x2	7fdfeb4ee669c66f90af872480d8ac897e9651da1586b69e838357f3e2feb1c6	br6	development route; not run with this tool
+br6K0m	2026-12-17-eval-b-r6	bbded7ee2ab27e40a7d06b4696c4c7c0f0ca33a8ab547006247245a5b0287071	br6	development route; not run with this tool
+br6K1m	2026-12-17-eval-b-r6-bias-deviation-s0	13e5c0262986b8279112504992049a0dc711d3fffaf50af515eb07dc6d55213a	br6	development route; not run with this tool
+ar6K0m	2026-12-17-eval-a-r6	24aaf37d8232f9f7b22cbd173a2ed83f8eacfae0d403ab146a68ce59f12c2140	ar6	development route; not run with this tool
+br6K4n	2026-12-17-eval-b-r6-bias-deviation-s0-x4-noise-s0-x4	3312ca5ac587f9a9c8b32d67afb9ff491db1a4db969f175e33758e36560b955f	br6	development route; not run with this tool
+ar6K2m	2026-12-17-eval-a-r6-bias-deviation-s0-x2	5930a011e8402f25c681cf2bff6d6dd9636fc1f0bbd3396d16f3fa8db74d4ab5	ar6	development route; not run with this tool
+ar6K2n	2026-12-17-eval-a-r6-bias-deviation-s0-x2-noise-s0-x2	0781dd27dd22c692570849b631b588a57849921fef2cf0e076fa1fdef55609c2	ar6	development route; not run with this tool
+ar6K1m	2026-12-17-eval-a-r6-bias-deviation-s0	db94e4eed2b55dfc7d0cb073392aad7157e0ed71af902c1bb0324eb86989fea5	ar6	development route; not run with this tool
+ar6K4m	2026-12-17-eval-a-r6-bias-deviation-s0-x4	6eab66ba748353d9db4f4db8230891f3be4f643e7d2b91925ad8a65c4a5976f4	ar6	development route; not run with this tool
+br6K2m	2026-12-17-eval-b-r6-bias-deviation-s0-x2	7593416869e9346bbe067e7cf67b9e77c65850722254435f3ee54505f404ba16	br6	development route; not run with this tool
+br6K4m	2026-12-17-eval-b-r6-bias-deviation-s0-x4	baf8eec0ed11f3fac703dcfd41a4709bade1301c8b3ab12631c16d5f923886ff	br6	development route; not run with this tool
+ar6K4n	2026-12-17-eval-a-r6-bias-deviation-s0-x4-noise-s0-x4	dc228c2fbf491f3b14063045ddbdd1b0c90c51c122584cc4b1724fdbce0887ab	ar6	development route; not run with this tool
+wr2K1m	2026-12-20-eval-wide-r2-bias-deviation-s0	aca201f54e7c049936e7983a3b0d363095788782267c25bcc05c0d8e55603198	-	development route; not run with this tool

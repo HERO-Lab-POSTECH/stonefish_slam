@@ -102,6 +102,7 @@
     keyframe_translation: 1.0     # m
     keyframe_rotation: 0.174533   # rad (10°)
     keyframe_max_angular_vel: 0.0 # rad/s. 선회 중 흐린 프레임을 키프레임에서 뺀다. 0 = 끔.
+    keyframe_source_topic: ''     # '' = 위 자기 규칙. 토픽 이름 = 다른 노드가 고른 키프레임의 헤더 시각을 받음(core/keyframe_source.py)
                                   # odom_type lignav 에서는 켜도 아무 일도 하지 않는다 — LIGnav 에 각속도가 없어
                                   # twist.angular 가 늘 0 이다(slam.py _lignav_to_world_odom).
                                   # 이 조건은 2026-09-02 까지 죽어 있었다 — slam.py 가
@@ -421,12 +422,12 @@
       min_probability: 0.7            # occupied-voxel threshold
       use_cpp_backend: true           # C++ backend (DDA + OpenMP)
       use_cpp_ray_processor: true
-      use_dda_traversal: true
+      use_dda_traversal: true         # Python ray path only
       bearing_step: 4                 # process every Nth bearing (4 → 128 of 512)
       use_range_weighting: true       # exponential range weighting
       lambda_decay: 0.1
-      enable_propagation: true        # interpolate between neighbouring bearings
-      propagation_radius: 2           # ± bearings
-      propagation_sigma: 1.5          # Gaussian weight sigma
-      enable_gaussian_weighting: true
+      enable_propagation: true        # interpolate between neighbouring bearings (Python ray path only)
+      propagation_radius: 2           # ± bearings (Python ray path only)
+      propagation_sigma: 1.5          # Gaussian weight sigma (Python ray path only)
+      enable_gaussian_weighting: true # Python ray path only (extension missing / switched off); the C++ ray processor has no such weight
       update_method: 'iwlo'           # 'log_odds' | 'weighted_avg' | 'iwlo' → config/mapping/method_<name>.yaml

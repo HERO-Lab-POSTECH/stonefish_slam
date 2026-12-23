@@ -1,49 +1,30 @@
 #include "ray_processor.h"
 #include "octree_mapping.h"
-#include <iostream>
+#include "cell_model.h"
 #include <algorithm>
-#include <limits>
-#include <unordered_map>
+#include <stdexcept>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-// Hash function for Eigen::Vector3i (used for voxel keys in unordered_map)
-namespace std {
-    template<>
-    struct hash<Eigen::Vector3i> {
-        std::size_t operator()(const Eigen::Vector3i& key) const {
-            std::size_t h1 = std::hash<int>{}(key.x());
-            std::size_t h2 = std::hash<int>{}(key.y());
-            std::size_t h3 = std::hash<int>{}(key.z());
-            return h1 ^ (h2 << 1) ^ (h3 << 2);
-        }
-    };
+// The observation model divides by these and takes logarithms of what they imply, and a NaN
+// written into the octree stays there. Refuse a configuration it cannot use.
+static void require_usable(const RayProcessorConfig& config) {
+    if (!(config.log_odds_free < 0.0 && config.log_odds_occupied > 0.0)) {
+        throw std::invalid_argument("RayProcessor needs log_odds_free < 0 < log_odds_occupied");
+    }
+    if (!(config.vertical_fov > 0.0 && config.horizontal_fov > 0.0)) {
+        throw std::invalid_argument("RayProcessor needs a positive vertical and horizontal field of view");
+    }
+    if (!(config.voxel_resolution > 0.0 && config.range_resolution > 0.0 &&
+          config.range_min >= 0.0 && config.range_max > config.range_min)) {
+        throw std::invalid_argument("RayProcessor needs positive resolutions and range_max > range_min >= 0");
+    }
+    if (config.bearing_step < 1) {
+        throw std::invalid_argument("RayProcessor needs bearing_step >= 1");
+    }
 }
-
-// VoxelKey for deduplication (sorted vector approach)
-struct VoxelKey {
-    int x, y, z;  // Voxel grid coordinates (integer)
-
-    VoxelKey(double fx, double fy, double fz, double resolution) {
-        // Convert floating-point coordinates to integer grid (voxel center index)
-        x = static_cast<int>(std::floor(fx / resolution));
-        y = static_cast<int>(std::floor(fy / resolution));
-        z = static_cast<int>(std::floor(fz / resolution));
-    }
-
-    // Comparison for sorting (x → y → z order)
-    bool operator<(const VoxelKey& other) const {
-        if (x != other.x) return x < other.x;
-        if (y != other.y) return y < other.y;
-        return z < other.z;
-    }
-
-    bool operator==(const VoxelKey& other) const {
-        return x == other.x && y == other.y && z == other.z;
-    }
-};
 
 // Constructor
 RayProcessor::RayProcessor(
@@ -57,424 +38,298 @@ RayProcessor::RayProcessor(
     if (!octree_) {
         throw std::invalid_argument("OctreeMapping pointer cannot be null");
     }
+    require_usable(config_);
 }
 
 // Set configuration
 void RayProcessor::set_config(const RayProcessorConfig& config) {
+    require_usable(config);
     config_ = config;
     half_aperture_ = config_.vertical_fov / 2.0;
 }
 
-// Process entire sonar image
+// Process entire sonar image.
+// Every voxel gets at most one evidence per image (model: cell_model.h, docs/site/docs/methodology/mapping.md):
+//   - free:   only when the WHOLE voxel has been seen empty. Its 3x3x3 sub-cells are tested one by one against
+//             the free part of the image (nearer than the first return of their beam); what was seen empty is
+//             kept across images in free_cover_, and the miss is given once all 27 are covered.
+//   - return: when the voxel centre falls on a return pixel, shared with the other voxels of its arc.
 void RayProcessor::process_sonar_image(
     py::array_t<uint8_t> polar_image,
     const Eigen::Matrix4d& T_sonar_to_world
 ) {
-    // Step 1: Extract data while holding GIL
     auto img_buf = polar_image.request();
     if (img_buf.ndim != 2) {
         throw std::runtime_error("Polar image must be 2D array (num_range_bins × num_beams)");
     }
-
-    int num_range_bins = img_buf.shape[0];
-    int num_beams = img_buf.shape[1];
-    const uint8_t* img_ptr = static_cast<const uint8_t*>(img_buf.ptr);
-
-    // Compute first-hit map for shadow validation (while holding GIL)
-    std::vector<double> first_hit_map = compute_first_hit_map(polar_image);
-
-    // Process bearings with step (e.g., every 2nd bearing for performance)
-    std::vector<int> bearing_indices;
-    for (int b = 0; b < num_beams; b += config_.bearing_step) {
-        bearing_indices.push_back(b);
+    const int num_range_bins = img_buf.shape[0];
+    const int num_beams = img_buf.shape[1];
+    const uint8_t* img = static_cast<const uint8_t*>(img_buf.ptr);
+    if (num_beams < 2) {
+        throw std::runtime_error("Polar image needs at least two beams");
+    }
+    if (!T_sonar_to_world.allFinite()) {
+        throw std::runtime_error("Sonar pose is not finite");
     }
 
-    // Step 2: Prepare C++ buffers for each thread
+    const double res = config_.voxel_resolution;
+    const cell_model::Sensor sensor =
+        cell_model::Sensor::from_log_odds(config_.log_odds_free, config_.log_odds_occupied);
+    const cell_model::BeamGrid beams{num_beams, config_.bearing_step, config_.horizontal_fov * M_PI / 180.0};
+    const cell_model::RangeGrid ranges{config_.range_max, config_.range_resolution, num_range_bins};
+    const double prior = cell_model::prior_occupancy(res, config_.range_max);
+
+    // Per used beam: row of the nearest return. A beam without any return keeps row 0, which makes
+    // every nearer row free space: a beam with no return is read as empty out to range_max.
+    std::vector<int> first_return_row(num_beams, 0);
+    double reach = 0.0;       // farthest range at which any used beam carries evidence
+    double free_reach = 0.0;  // farthest range at which any used beam still sees water (its first return)
+    for (int b = 0; b < num_beams; b += config_.bearing_step) {
+        int nearest = -1, farthest = -1;
+        for (int row = num_range_bins - 1; row >= 0; --row) {
+            if (img[row * num_beams + b] > config_.intensity_threshold) {
+                if (nearest < 0) nearest = row;
+                farthest = row;
+            }
+        }
+        if (nearest < 0) {
+            reach = config_.range_max;
+            free_reach = config_.range_max;
+        } else {
+            first_return_row[b] = nearest;
+            free_reach = std::max(free_reach, ranges.range(nearest));
+            reach = std::max(reach, ranges.range(farthest));
+        }
+    }
+
+    // Per beam: the range of its first return, beyond which it sees no water (range_max without a return)
+    std::vector<double> free_limit(num_beams, 0.0);
+    for (int b = 0; b < num_beams; b += config_.bearing_step) free_limit[b] = ranges.range(first_return_row[b]);
+    const double beam_unit = beams.spacing() * beams.step;
+    const long last_used_beam = (num_beams - 1) / beams.step;
+
+    const Eigen::Matrix3d rotation = T_sonar_to_world.block<3, 3>(0, 0);
+    const Eigen::Vector3d sonar_origin_world = T_sonar_to_world.block<3, 1>(0, 3);
+    const double sin_aperture = std::sin(half_aperture_);
+
+    // Sub-cell centres relative to the voxel centre, in the sonar frame
+    constexpr int n_sub = cell_model::kSubdivision;
+    std::array<Eigen::Vector3d, cell_model::kSubCells> sub_offset;
+    for (int i = 0; i < n_sub; ++i) {
+        for (int j = 0; j < n_sub; ++j) {
+            for (int k = 0; k < n_sub; ++k) {
+                const Eigen::Vector3d offset_world =
+                    (Eigen::Vector3d(i, j, k).array() + 0.5) / n_sub * res - 0.5 * res;
+                sub_offset[(i * n_sub + j) * n_sub + k] = rotation.transpose() * offset_world;
+            }
+        }
+    }
+    const double half_diagonal = 0.5 * std::sqrt(3.0) * res;
+    // Voxel centre to its farthest sub-cell centre
+    const double sub_cell_reach = (0.5 - 0.5 / n_sub) * std::sqrt(3.0) * res;
+
+    // True when the point (sonar frame) lies in the free part of the image
+    auto seen_empty = [&](const Eigen::Vector3d& p) {
+        const double range = p.norm();
+        if (range <= config_.range_min || std::abs(p.z()) > range * sin_aperture) return false;
+        const int beam = beams.nearest(std::atan2(p.y(), p.x()));
+        if (beam < 0) return false;
+        const int row = ranges.row(range);
+        return row >= 0 && row > first_return_row[beam];
+    };
+
+    // Voxel index box around the field of view out to `reach`
+    Eigen::Vector3d box_min = sonar_origin_world, box_max = sonar_origin_world;
+    const double half_sector = beams.fov / 2.0 + beams.spacing() * config_.bearing_step / 2.0;
+    for (int i = 0; i <= 64; ++i) {
+        for (int j = 0; j <= 8; ++j) {
+            Eigen::Vector3d corner;
+            cell_model::from_polar({reach, -half_sector + 2.0 * half_sector * i / 64,
+                                    -half_aperture_ + 2.0 * half_aperture_ * j / 8},
+                                   corner.x(), corner.y(), corner.z());
+            corner = rotation * corner + sonar_origin_world;
+            box_min = box_min.cwiseMin(corner);
+            box_max = box_max.cwiseMax(corner);
+        }
+    }
+    const Eigen::Vector3i key_min = (box_min / res).array().floor().cast<int>() - 1;
+    const Eigen::Vector3i key_max = (box_max / res).array().floor().cast<int>() + 1;
+
+    struct CellEvidence {
+        Eigen::Vector3i key;
+        double log_odds;
+        double intensity;
+    };
+    struct CoverUpdate {
+        uint64_t key;
+        uint32_t bits;
+    };
     int num_threads = 1;
 #ifdef _OPENMP
     num_threads = omp_get_max_threads();
 #endif
-    std::vector<std::vector<VoxelUpdate>> thread_updates(num_threads);
+    std::vector<std::vector<CellEvidence>> thread_evidence(num_threads);
+    std::vector<std::vector<CoverUpdate>> thread_cover(num_threads);
 
-    // Pre-allocate reasonable capacity per thread (estimate: ~1000 voxels per ray)
-    for (auto& updates : thread_updates) {
-        updates.reserve(bearing_indices.size() * 1000 / num_threads);
-    }
-
-    Eigen::Vector3d sonar_origin_world = T_sonar_to_world.block<3, 1>(0, 3);
-
-    // Step 3: Release GIL and process in parallel (pure C++ operations)
     {
+        // The loop reads the octree and free_cover_ and writes to neither.
         py::gil_scoped_release release;
 
-        // Parallel processing across bearings (each bearing is independent)
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic)
 #endif
-        for (size_t i = 0; i < bearing_indices.size(); ++i) {
+        for (int kx = key_min.x(); kx <= key_max.x(); ++kx) {
             int tid = 0;
 #ifdef _OPENMP
             tid = omp_get_thread_num();
 #endif
-            std::vector<VoxelUpdate>& local_updates = thread_updates[tid];
+            std::vector<CellEvidence>& evidence = thread_evidence[tid];
+            std::vector<CoverUpdate>& cover = thread_cover[tid];
+            std::vector<Eigen::Vector3i> arc_keys;
 
-            int b_idx = bearing_indices[i];
+            for (int ky = key_min.y(); ky <= key_max.y(); ++ky) {
+                for (int kz = key_min.z(); kz <= key_max.z(); ++kz) {
+                    const Eigen::Vector3i key(kx, ky, kz);
+                    const Eigen::Vector3d centre_world = (key.cast<double>().array() + 0.5) * res;
+                    const Eigen::Vector3d centre = rotation.transpose() * (centre_world - sonar_origin_world);
+                    const double centre_range = centre.norm();
 
-            // Process this ray (collect voxel updates in local_updates)
-            // Pass polar image pointer directly for per-voxel pixel lookup
-            process_single_ray_internal(b_idx, num_beams, img_ptr, num_range_bins,
-                                       T_sonar_to_world, sonar_origin_world,
-                                       first_hit_map, local_updates);
-        }
-    }  // GIL automatically reacquired here
+                    // No part of the voxel can be in view: skip
+                    if (centre_range > reach + half_diagonal) continue;
+                    if (std::abs(centre.z()) > centre_range * sin_aperture + half_diagonal) continue;
 
-    // Step 4: Merge all thread results and update octree (with GIL)
-    size_t total_updates = 0;
-    for (const auto& updates : thread_updates) {
-        total_updates += updates.size();
-    }
+                    // Free cover: which sub-cells this image sees empty
+                    const uint64_t packed = cell_model::pack_key(kx, ky, kz);
+                    uint32_t before = 0u;
+                    uint32_t now = 0u;
+                    // Can any sub-cell be seen empty? Every sub-cell centre is within sub_cell_reach of the
+                    // voxel centre, which bounds its range, its height and the beams it can fall on. Only a
+                    // voxel that passes these bounds needs its cover read and its 27 sub-cells tested.
+                    bool may_see_empty = centre_range - sub_cell_reach <= free_reach &&
+                        std::abs(centre.z()) - sub_cell_reach <= (centre_range + sub_cell_reach) * sin_aperture;
+                    const double horizontal = std::hypot(centre.x(), centre.y());
+                    if (may_see_empty && horizontal > sub_cell_reach) {
+                        const double bearing = std::atan2(centre.y(), centre.x());
+                        const double spread = std::asin(sub_cell_reach / horizontal) + 1e-9;
+                        const long lowest = std::lround((bearing - spread + beams.fov / 2.0) / beam_unit);
+                        const long highest = std::lround((bearing + spread + beams.fov / 2.0) / beam_unit);
+                        if (highest < 0 || lowest > last_used_beam) {
+                            may_see_empty = false;  // wholly outside the sector
+                        } else {
+                            double limit = 0.0;
+                            for (long n = std::max(lowest, 0L); n <= std::min(highest, last_used_beam); ++n) {
+                                limit = std::max(limit, free_limit[n * beams.step]);
+                            }
+                            may_see_empty = centre_range - sub_cell_reach <= limit;  // else: behind the first returns
+                        }
+                    }
+                    if (may_see_empty) {
+                        const auto known = free_cover_.find(packed);
+                        before = known == free_cover_.end() ? 0u : known->second;
+                        for (int s = 0; s < cell_model::kSubCells; ++s) {
+                            if (seen_empty(centre + sub_offset[s])) {
+                                now |= 1u << s;
+                                if (before == cell_model::kFullCover) break;  // one is enough to know it was looked at
+                            }
+                        }
+                    }
+                    if (now & ~before) cover.push_back({packed, now});
 
-    if (total_updates > 0) {
-        // Deduplicate voxel updates using sorted vector approach
-        // VoxelUpdate structure for sorting
-        struct VoxelUpdateSorted {
-            VoxelKey key;
-            double log_odds;
-            double intensity_avg;  // Average intensity for this voxel
+                    double log_odds;
+                    double intensity;
+                    if (now != 0u && (before | now) == cell_model::kFullCover) {
+                        // The whole voxel has been seen empty, part of it by this image: one miss
+                        log_odds = sensor.miss_log_odds();
+                        intensity = 1.0;
+                    } else {
+                        // A return at the voxel centre, shared with the other voxels on its arc
+                        const cell_model::Polar polar = cell_model::to_polar(centre.x(), centre.y(), centre.z());
+                        if (polar.range <= config_.range_min || polar.range > reach) continue;
+                        if (std::abs(polar.elevation) > half_aperture_) continue;
+                        const int beam = beams.nearest(polar.bearing);
+                        if (beam < 0) continue;
+                        const int row = ranges.row(polar.range);
+                        if (row < 0 || row > first_return_row[beam]) continue;
+                        const uint8_t pixel = img[row * num_beams + beam];
+                        if (pixel <= config_.intensity_threshold) continue;  // shadow: no evidence
 
-            bool operator<(const VoxelUpdateSorted& other) const {
-                return key < other.key;
-            }
-        };
+                        double q_others = 1.0;
+                        arc_keys.clear();
+                        const int steps = static_cast<int>(
+                            std::ceil(2.0 * half_aperture_ * polar.range / (0.5 * res)));
+                        for (int e = 0; e <= steps; ++e) {
+                            Eigen::Vector3d point;
+                            cell_model::from_polar({polar.range, polar.bearing,
+                                                    -half_aperture_ + 2.0 * half_aperture_ * e / steps},
+                                                   point.x(), point.y(), point.z());
+                            point = rotation * point + sonar_origin_world;
+                            const Eigen::Vector3i other = (point / res).array().floor().cast<int>();
+                            if (other == key ||
+                                std::find(arc_keys.begin(), arc_keys.end(), other) != arc_keys.end()) {
+                                continue;
+                            }
+                            arc_keys.push_back(other);
+                            q_others *= 1.0 - sensor.p_detect * cell_model::occupancy(
+                                octree_->query_cell(point.x(), point.y(), point.z()), prior);
+                        }
+                        log_odds = sensor.return_log_odds(q_others);
+                        intensity = static_cast<double>(pixel);
+                    }
 
-        // Collect all updates
-        std::vector<VoxelUpdateSorted> all_updates;
-        all_updates.reserve(total_updates);
-
-        for (const auto& updates : thread_updates) {
-            for (const auto& update : updates) {
-                VoxelKey key(update.x, update.y, update.z, config_.voxel_resolution);
-                all_updates.push_back({key, update.log_odds, update.intensity});
-            }
-        }
-
-        // Sort by key (cache-friendly sequential access)
-        std::sort(all_updates.begin(), all_updates.end());
-
-        // Merge adjacent duplicates
-        std::vector<VoxelUpdateSorted> unique_updates;
-        unique_updates.reserve(all_updates.size() / 2);  // Rough estimate
-
-        for (size_t i = 0; i < all_updates.size(); ) {
-            VoxelKey current_key = all_updates[i].key;
-            double free_sum = 0.0;
-            double occupied_sum = 0.0;
-            double max_occupied_intensity = 0.0;
-            bool has_occupied = false;
-
-            // Separate free and occupied updates for same voxel
-            while (i < all_updates.size() && all_updates[i].key == current_key) {
-                double intensity = all_updates[i].intensity_avg;
-
-                // Strict > matches the hit test at generation time (is_hit
-                // below) and every other intensity gate in the pipeline
-                // (mapping_2d.py:573, mapping_3d.py:467/679,
-                // octree_mapping.cpp:596). At the equality point the merged
-                // log-odds is unchanged either way — final_log_odds is the sum
-                // of both buckets — so this only aligns has_occupied, and with
-                // it final_intensity.
-                if (intensity > config_.intensity_threshold) {
-                    // Occupied update (high intensity)
-                    occupied_sum += all_updates[i].log_odds;
-                    max_occupied_intensity = std::max(max_occupied_intensity, intensity);
-                    has_occupied = true;
-                } else {
-                    // Free update (low intensity)
-                    free_sum += all_updates[i].log_odds;
+                    if (config_.use_range_weighting) {
+                        log_odds *= std::exp(-config_.lambda_decay * centre_range / config_.range_max);
+                    }
+                    evidence.push_back({key, log_odds, intensity});
                 }
-                i++;
-            }
-
-            // Merge log_odds: Bayesian update uses additive log-odds
-            // L_total = L_free + L_occupied (log-space addition = probability multiplication)
-            double final_log_odds = free_sum + occupied_sum;
-            double final_intensity = has_occupied ? max_occupied_intensity : 1.0;
-            unique_updates.push_back({current_key, final_log_odds, final_intensity});
-        }
-
-        size_t unique_count = unique_updates.size();
-
-        // Allocate NumPy arrays for all unique voxels (no Z filtering)
-        std::vector<py::ssize_t> points_shape = {static_cast<py::ssize_t>(unique_count), 3};
-        py::array_t<double> points_np(points_shape);
-        py::array_t<double> origin_np(static_cast<py::ssize_t>(3));
-
-        auto points_buf = points_np.request();
-        auto origin_buf = origin_np.request();
-
-        double* points_ptr = static_cast<double*>(points_buf.ptr);
-        double* origin_ptr = static_cast<double*>(origin_buf.ptr);
-
-        // Prepare data arrays based on update method
-        py::array_t<double> log_odds_np;
-        py::array_t<double> intensities_np;
-        double* log_odds_ptr = nullptr;
-        double* intensities_ptr = nullptr;
-
-        if (config_.update_method == 1 || config_.update_method == 2) {
-            // Weighted Average OR IWLO: need both intensity and log_odds arrays
-            intensities_np = py::array_t<double>(static_cast<py::ssize_t>(unique_count));
-            log_odds_np = py::array_t<double>(static_cast<py::ssize_t>(unique_count));
-            auto intensities_buf = intensities_np.request();
-            auto log_odds_buf = log_odds_np.request();
-            intensities_ptr = static_cast<double*>(intensities_buf.ptr);
-            log_odds_ptr = static_cast<double*>(log_odds_buf.ptr);
-        } else {
-            // Log-odds only: use log_odds_sum directly
-            log_odds_np = py::array_t<double>(static_cast<py::ssize_t>(unique_count));
-            auto log_odds_buf = log_odds_np.request();
-            log_odds_ptr = static_cast<double*>(log_odds_buf.ptr);
-        }
-
-        // Fill all unique voxels
-        for (size_t i = 0; i < unique_count; ++i) {
-            const auto& update = unique_updates[i];
-            // Convert grid coordinates to world coordinates (voxel center)
-            points_ptr[i * 3 + 0] = (update.key.x + 0.5) * config_.voxel_resolution;
-            points_ptr[i * 3 + 1] = (update.key.y + 0.5) * config_.voxel_resolution;
-            points_ptr[i * 3 + 2] = (update.key.z + 0.5) * config_.voxel_resolution;
-
-            if (config_.update_method == 1 || config_.update_method == 2) {
-                // Weighted Average OR IWLO: use both intensity and log_odds
-                intensities_ptr[i] = update.intensity_avg;
-                log_odds_ptr[i] = update.log_odds;
-            } else {
-                // Log-odds only: use log_odds_sum
-                log_odds_ptr[i] = update.log_odds;
             }
         }
+    }  // GIL reacquired here
 
-        origin_ptr[0] = sonar_origin_world[0];
-        origin_ptr[1] = sonar_origin_world[1];
-        origin_ptr[2] = sonar_origin_world[2];
+    for (const auto& cover : thread_cover) {
+        for (const auto& update : cover) free_cover_[update.key] |= update.bits;
+    }
 
-        // Single batch insert to octree (select API based on update method)
-        if (config_.update_method == 1 || config_.update_method == 2) {
-            // Weighted Average OR IWLO: use new API with intensity and log-odds
-            octree_->insert_point_cloud_with_intensity_and_logodds(
-                points_np, intensities_np, log_odds_np, origin_np
-            );
-        } else {
-            // LOG_ODDS ONLY: use log_odds_sum directly
-            octree_->insert_point_cloud(points_np, log_odds_np, origin_np);
+    size_t count = 0;
+    for (const auto& evidence : thread_evidence) count += evidence.size();
+    if (count == 0) return;
+
+    py::array_t<double> points_np(std::vector<py::ssize_t>{static_cast<py::ssize_t>(count), 3});
+    py::array_t<double> log_odds_np(static_cast<py::ssize_t>(count));
+    py::array_t<double> intensities_np(static_cast<py::ssize_t>(count));
+    py::array_t<double> origin_np(static_cast<py::ssize_t>(3));
+    double* points_ptr = static_cast<double*>(points_np.request().ptr);
+    double* log_odds_ptr = static_cast<double*>(log_odds_np.request().ptr);
+    double* intensities_ptr = static_cast<double*>(intensities_np.request().ptr);
+    double* origin_ptr = static_cast<double*>(origin_np.request().ptr);
+
+    size_t i = 0;
+    for (const auto& evidence : thread_evidence) {
+        for (const auto& cell : evidence) {
+            points_ptr[i * 3 + 0] = (cell.key.x() + 0.5) * res;
+            points_ptr[i * 3 + 1] = (cell.key.y() + 0.5) * res;
+            points_ptr[i * 3 + 2] = (cell.key.z() + 0.5) * res;
+            log_odds_ptr[i] = cell.log_odds;
+            intensities_ptr[i] = cell.intensity;
+            ++i;
         }
+    }
+    origin_ptr[0] = sonar_origin_world[0];
+    origin_ptr[1] = sonar_origin_world[1];
+    origin_ptr[2] = sonar_origin_world[2];
+
+    // Single batch insert to octree; the intensity-weighted methods take the intensity as well
+    if (config_.update_method == 1 || config_.update_method == 2) {
+        octree_->insert_point_cloud_with_intensity_and_logodds(
+            points_np, intensities_np, log_odds_np, origin_np
+        );
+    } else {
+        octree_->insert_point_cloud(points_np, log_odds_np, origin_np);
     }
 }
 
-// Internal version: collect voxel updates in C++ buffer (GIL-free, OpenMP-safe)
-void RayProcessor::process_single_ray_internal(
-    int bearing_idx,
-    int num_beams,
-    const uint8_t* polar_image,
-    int num_range_bins,
-    const Eigen::Matrix4d& T_sonar_to_world,
-    const Eigen::Vector3d& sonar_origin_world,
-    const std::vector<double>& first_hit_map,
-    std::vector<VoxelUpdate>& voxel_updates
-) {
-
-    // Extract intensity profile for this bearing
-    std::vector<uint8_t> intensity_profile(num_range_bins);
-    for (int r = 0; r < num_range_bins; ++r) {
-        intensity_profile[r] = polar_image[r * num_beams + bearing_idx];
-    }
-
-    // Compute bearing angle for this ray
-    double bearing_angle = compute_bearing_angle(bearing_idx, num_beams);
-
-    // Pixel-based unified processing: iterate over all range bins
-    // For each (range, bearing) pixel:
-    //   - Check pixel intensity
-    //   - Generate vertical fan
-    //   - Update as occupied/free based on pixel value and shadow region
-
-    // Get first hit range for shadow validation
-    double first_hit_range = first_hit_map[bearing_idx];
-
-    // Calculate consistent vertical steps based on first_hit_range
-    // All pixels in this bearing will use the same vertical fan size
-    int max_vertical_steps = compute_num_vertical_steps(first_hit_range);
-
-    // Process all range bins
-    for (int r_idx = 0; r_idx < num_range_bins; ++r_idx) {
-        uint8_t pixel_intensity = intensity_profile[r_idx];
-
-        // Calculate range (FLS convention: row 0 = far, row max = near)
-        double range_m = config_.range_max - r_idx * config_.range_resolution;
-
-        // Skip invalid range
-        if (range_m <= config_.range_min || range_m > config_.range_max) {
-            continue;
-        }
-
-        // Determine pixel status
-        bool is_hit = (pixel_intensity > config_.intensity_threshold);
-        bool is_shadow = (!is_hit && range_m >= first_hit_range);
-
-        // Skip shadow region (no update)
-        if (is_shadow) {
-            continue;
-        }
-
-        // Use consistent vertical steps based on first_hit_range (not current range)
-        int num_vertical_steps = max_vertical_steps;
-
-        // Generate horizontal spread based on first_hit_range for consistency
-        int num_horizontal_steps = compute_num_horizontal_steps(first_hit_range, config_.bearing_step, num_beams);
-
-        // Compute bearing spread for horizontal offset calculation
-        double bearing_spread_rad = (config_.horizontal_fov * M_PI / 180.0) / num_beams * config_.bearing_step;
-
-        // Compute base log-odds update
-        double base_log_odds;
-        if (is_hit) {
-            // Occupied update (no intensity weighting)
-            base_log_odds = config_.log_odds_occupied;
-        } else {
-            // Free space update
-            base_log_odds = config_.log_odds_free;
-        }
-
-        // Apply range weighting if enabled
-        if (config_.use_range_weighting) {
-            base_log_odds *= compute_range_weight(range_m);
-        }
-
-        // Process horizontal spread: cover full bearing width [-spread/2, +spread/2]
-        // h_step range: [-N, +N] inclusive (2N+1 steps)
-        // When N=0, single center ray; when N=1, steps -1,0,+1 (3 rays covering full width)
-        for (int h_step = -num_horizontal_steps; h_step <= num_horizontal_steps; ++h_step) {
-            // Compute horizontal offset angle
-            double horizontal_offset = 0.0;
-            if (num_horizontal_steps > 0) {
-                // Map h_step [-N, +N] to offset [-spread/2, +spread/2]
-                horizontal_offset = (static_cast<double>(h_step) / num_horizontal_steps) * (bearing_spread_rad / 2.0);
-            }
-            double adjusted_bearing = bearing_angle + horizontal_offset;
-
-            // Process vertical fan
-            for (int v_step = -num_vertical_steps; v_step <= num_vertical_steps; ++v_step) {
-                // Compute vertical angle
-                double vertical_angle = compute_vertical_angle(v_step, num_vertical_steps);
-
-                // Calculate voxel position in sonar frame with adjusted bearing
-                double cos_vert = std::cos(vertical_angle);
-                double x_sonar = range_m * cos_vert * std::cos(adjusted_bearing);
-                double y_sonar = range_m * cos_vert * std::sin(adjusted_bearing);
-                double z_sonar = range_m * std::sin(vertical_angle);
-
-                // Transform to world frame
-                Eigen::Vector3d point_sonar(x_sonar, y_sonar, z_sonar);
-                Eigen::Vector3d point_world = T_sonar_to_world.block<3, 3>(0, 0) * point_sonar + sonar_origin_world;
-
-                // Apply Gaussian weighting for occupied voxels (optional)
-                double log_odds_update = base_log_odds;
-                if (is_hit && config_.enable_gaussian_weighting && num_vertical_steps > 0) {
-                    double normalized_angle = vertical_angle / half_aperture_;
-                    double gaussian_weight = std::exp(-0.5 * std::pow(normalized_angle * config_.gaussian_sigma_factor, 2));
-                    log_odds_update *= gaussian_weight;
-                }
-
-                // Add voxel update
-                voxel_updates.push_back({
-                    point_world.x(),
-                    point_world.y(),
-                    point_world.z(),
-                    log_odds_update,
-                    static_cast<double>(pixel_intensity)
-                });
-            }
-        }
-    }
-}
-
-
-
-// Find first hit in intensity profile (image scan order: far to near)
-// Returns the first index with intensity above threshold
-// Compute range weight
-double RayProcessor::compute_range_weight(double range_m) const {
-    // Exponential decay: w(r) = exp(-λ × r / r_max)
-    // Python: mapping_3d.py lines 756-758
-
-    // P3.1 profiling: measure exp() calls
-    exp_call_count_.fetch_add(1, std::memory_order_relaxed);
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    double weight = std::exp(-config_.lambda_decay * range_m / config_.range_max);
-    auto t2 = std::chrono::high_resolution_clock::now();
-
-    int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-    exp_time_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
-
-    return weight;
-}
-
-// Compute intensity weight using sigmoid function
-// w(I) = sigmoid((I - I_mid) / (sharpness * scale))
-// High intensity (>127) → weight > 0.5 → stronger occupied update
-// Low intensity (<127) → weight < 0.5 → weaker occupied update
-// Compute vertical angle
-double RayProcessor::compute_vertical_angle(int v_step, int num_vertical_steps) const {
-    // Linear interpolation within vertical aperture
-    // Python: mapping_3d.py lines 974-976
-    if (num_vertical_steps == 0) {
-        return 0.0;
-    }
-    return (static_cast<double>(v_step) / num_vertical_steps) * half_aperture_;
-}
-
-// Compute bearing angle
-double RayProcessor::compute_bearing_angle(int bearing_idx, int num_beams) const {
-    // Match Python's np.linspace(-fov/2, +fov/2, num_beams)
-    // np.linspace includes endpoints, so there are (num_beams - 1) intervals
-    // Example: num_beams=512, bearing_idx=0 → -65°, bearing_idx=511 → +65°
-    double fov_rad = config_.horizontal_fov * M_PI / 180.0;
-    double start_angle = -fov_rad / 2.0;
-    double step = fov_rad / (num_beams - 1);
-    return start_angle + bearing_idx * step;
-}
-
-// Compute ray direction
-// Compute number of vertical steps (full voxel coverage)
-int RayProcessor::compute_num_vertical_steps(double range_m) const {
-    // Full voxel coverage: sample every voxel in vertical aperture
-    // vertical_spread = range × tan(half_aperture)
-    // num_steps = ceil(vertical_spread / voxel_resolution)
-
-    double vertical_spread = range_m * std::tan(half_aperture_);
-    int num_steps = static_cast<int>(std::ceil(vertical_spread / config_.voxel_resolution));
-
-    // At least 1 step to ensure coverage
-    return std::max(1, num_steps);
-}
-
-// Compute number of horizontal steps for full voxel coverage
-int RayProcessor::compute_num_horizontal_steps(double range_m, int bearing_step, int num_beams) const {
-    // Each bearing covers angular width: (horizontal_fov / num_beams) * bearing_step
-    double bearing_spread_rad = (config_.horizontal_fov * M_PI / 180.0) / num_beams * bearing_step;
-
-    // Total horizontal distance between adjacent processed bearings
-    // This is the full arc length that needs to be covered
-    double total_horizontal_spread = range_m * bearing_spread_rad;  // arc length ≈ r * θ
-
-    // Number of voxels to cover on each side of center
-    // 2x oversampling to ensure all OctoMap grid cells receive at least one sample
-    // Without this, floor(coord/res) quantization causes checkerboard gaps
-    int num_steps = static_cast<int>(std::ceil(total_horizontal_spread / config_.voxel_resolution));
-
-    // At least 1 to ensure minimum coverage
-    return std::max(1, num_steps);
+// Forget which parts of which voxels were seen empty (call together with clearing the octree)
+void RayProcessor::clear_free_cover() {
+    free_cover_.clear();
 }
 
 // Compute first hit range map
@@ -538,7 +393,7 @@ py::array_t<uint8_t> RayProcessor::generate_hit_map_visualization(
     for (int b_idx = 0; b_idx < num_beams; ++b_idx) {
         double first_hit_range = first_hit_map[b_idx];
 
-        // Process each range bin (same logic as process_single_ray_internal)
+        // Process each range bin (per pixel, every beam: a picture of the image, not of the voxel update)
         for (int r_idx = 0; r_idx < num_range_bins; ++r_idx) {
             uint8_t pixel_intensity = img_ptr[r_idx * num_beams + b_idx];
 
@@ -551,7 +406,7 @@ py::array_t<uint8_t> RayProcessor::generate_hit_map_visualization(
             if (range_m <= config_.range_min || range_m > config_.range_max) {
                 // Keep black
             } else {
-                // SAME LOGIC as process_single_ray_internal
+                // return / shadow / free by pixel, as process_sonar_image reads them before it works per voxel
                 bool is_hit = (pixel_intensity > config_.intensity_threshold);
                 bool is_shadow = (!is_hit && range_m >= first_hit_range);
 
@@ -584,51 +439,9 @@ py::array_t<uint8_t> RayProcessor::generate_hit_map_visualization(
     return vis_image;
 }
 
-// Check if voxel is in shadow region (simplified: global minimum first_hit)
-bool RayProcessor::is_voxel_in_shadow(
-    const Eigen::Vector3d& voxel_world,
-    const Eigen::Matrix4d& T_world_to_sonar,
-    double global_min_first_hit
-) const {
-    // Transform voxel to sonar frame
-    Eigen::Vector4d voxel_world_homo(voxel_world.x(), voxel_world.y(), voxel_world.z(), 1.0);
-    Eigen::Vector4d voxel_sonar = T_world_to_sonar * voxel_world_homo;
-
-    double x_s = voxel_sonar[0];
-    double y_s = voxel_sonar[1];
-
-    // Calculate HORIZONTAL range only (ignore Z for 2D horizontal range)
-    double voxel_range = std::sqrt(x_s * x_s + y_s * y_s);
-
-    // Simple: if voxel is beyond global minimum first_hit, it's in shadow
-    return voxel_range >= global_min_first_hit;
-}
-
-
-// Convert world coordinates to voxel key
-// Get ray processing statistics (P3.1 profiling)
-RayStats RayProcessor::get_ray_stats() const {
-    return {
-        exp_call_count_.load(std::memory_order_relaxed),
-        exp_time_ns_.load(std::memory_order_relaxed) / 1e6  // ns → ms
-    };
-}
-
-// Reset ray processing statistics
-void RayProcessor::reset_ray_stats() {
-    exp_call_count_.store(0, std::memory_order_relaxed);
-    exp_time_ns_.store(0, std::memory_order_relaxed);
-}
-
 // Pybind11 module definition
 PYBIND11_MODULE(ray_processor, m) {
     m.doc() = "High-performance sonar ray processor for 3D mapping";
-
-    // RayStats struct (P3.1 profiling)
-    py::class_<RayStats>(m, "RayStats")
-        .def(py::init<>())
-        .def_readwrite("exp_calls", &RayStats::exp_calls, "Number of exp() calls")
-        .def_readwrite("exp_time_ms", &RayStats::exp_time_ms, "Total exp() time (ms)");
 
     // RayProcessorConfig struct
     py::class_<RayProcessorConfig>(m, "RayProcessorConfig")
@@ -638,23 +451,14 @@ PYBIND11_MODULE(ray_processor, m) {
         .def_readwrite("range_resolution", &RayProcessorConfig::range_resolution)
         .def_readwrite("vertical_fov", &RayProcessorConfig::vertical_fov)
         .def_readwrite("horizontal_fov", &RayProcessorConfig::horizontal_fov)
-        .def_readwrite("bearing_resolution", &RayProcessorConfig::bearing_resolution)
         .def_readwrite("log_odds_occupied", &RayProcessorConfig::log_odds_occupied)
         .def_readwrite("log_odds_free", &RayProcessorConfig::log_odds_free)
         .def_readwrite("use_range_weighting", &RayProcessorConfig::use_range_weighting)
         .def_readwrite("lambda_decay", &RayProcessorConfig::lambda_decay)
-        .def_readwrite("enable_gaussian_weighting", &RayProcessorConfig::enable_gaussian_weighting)
-        .def_readwrite("gaussian_sigma_factor", &RayProcessorConfig::gaussian_sigma_factor)
         .def_readwrite("voxel_resolution", &RayProcessorConfig::voxel_resolution)
         .def_readwrite("bearing_step", &RayProcessorConfig::bearing_step)
         .def_readwrite("intensity_threshold", &RayProcessorConfig::intensity_threshold)
-        .def_readwrite("update_method", &RayProcessorConfig::update_method)
-        .def_readwrite("sharpness", &RayProcessorConfig::sharpness)
-        .def_readwrite("decay_rate", &RayProcessorConfig::decay_rate)
-        .def_readwrite("min_alpha", &RayProcessorConfig::min_alpha)
-        .def_readwrite("L_min", &RayProcessorConfig::L_min)
-        .def_readwrite("L_max", &RayProcessorConfig::L_max)
-        .def_readwrite("intensity_max", &RayProcessorConfig::intensity_max);
+        .def_readwrite("update_method", &RayProcessorConfig::update_method);
 
     // RayProcessor class
     py::class_<RayProcessor>(m, "RayProcessor")
@@ -697,29 +501,14 @@ PYBIND11_MODULE(ray_processor, m) {
              "    Yellow (255,255,0): Occupied (hit but not first)\n"
              "    Green (0,255,0): Free space\n"
              "    Blue (0,0,255): Shadow region")
-        .def("is_voxel_in_shadow",
-             &RayProcessor::is_voxel_in_shadow,
-             py::arg("voxel_world"),
-             py::arg("T_world_to_sonar"),
-             py::arg("global_min_first_hit"),
-             "Check if voxel is in shadow region (simplified: global minimum first_hit)\n\n"
-             "Args:\n"
-             "    voxel_world: Voxel position in world frame (3D)\n"
-             "    T_world_to_sonar: Inverse transformation matrix (world → sonar)\n"
-             "    global_min_first_hit: Global minimum first hit range across all bearings (meters)\n"
-             "Returns:\n"
-             "    True if voxel is in shadow (should skip update)")
+        .def("clear_free_cover",
+             &RayProcessor::clear_free_cover,
+             "Forget which parts of which voxels were seen empty (call when the octree is cleared)")
         .def("set_config",
              &RayProcessor::set_config,
              py::arg("config"),
              "Update configuration parameters")
         .def("get_config",
              &RayProcessor::get_config,
-             "Get current configuration")
-        .def("get_ray_stats",
-             &RayProcessor::get_ray_stats,
-             "Get ray processing statistics (P3.1 profiling)")
-        .def("reset_ray_stats",
-             &RayProcessor::reset_ray_stats,
-             "Reset ray processing statistics");
+             "Get current configuration");
 }

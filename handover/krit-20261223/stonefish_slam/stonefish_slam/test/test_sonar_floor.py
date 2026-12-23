@@ -227,11 +227,13 @@ def test_roll_pitch_from_the_navigation_quaternion(sf, roll, pitch, yaw):
 
 
 def test_the_node_projects_points_and_seed_with_one_drop():
-    """The selection callback sets altitude_m from the first return BEFORE feature extraction reads it,
-    and the keyframe carries that value (frame.altitude: the FFT seed, the loop footprint)."""
+    """The selection path sets altitude_m from the first return BEFORE feature extraction reads it,
+    and the keyframe carries that value (frame.altitude: the FFT seed, the loop footprint).
+    (_take_keyframe: the part of slam_callback_integrated below the keyframe choice, moved there
+    unchanged when the choice became core/keyframe_source.py, 12-23.)"""
     src = (pathlib.Path(__file__).resolve().parents[2] / "stonefish_slam/core/slam.py").read_text()
     fn = next(n for n in ast.walk(ast.parse(src))
-              if isinstance(n, ast.FunctionDef) and n.name == "slam_callback_integrated")
+              if isinstance(n, ast.FunctionDef) and n.name == "_take_keyframe")
     code = ast.unparse(fn)
     i_alt = code.index("self.altitude_m = self._altitude_at(")
     i_drop = code.index("self._first_return_drop(sonar_msg, odom_msg)")

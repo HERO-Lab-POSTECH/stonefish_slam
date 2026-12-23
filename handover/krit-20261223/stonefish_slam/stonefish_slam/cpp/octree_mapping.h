@@ -128,6 +128,14 @@ public:
     double query_cell(double x, double y, double z);
 
     /**
+     * @brief `query_cell` for many points in one call
+     *
+     * @param points Nx3 array of world coordinates
+     * @return N occupancy probabilities (0.5 where unknown)
+     */
+    py::array_t<double> query_cells(py::array_t<double, py::array::c_style | py::array::forcecast> points);
+
+    /**
      * @brief Clear all voxels from the tree
      */
     void clear();

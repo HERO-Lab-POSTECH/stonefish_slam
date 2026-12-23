@@ -101,6 +101,122 @@ def ray_evidence(origins, directions, ranges, sigmas, eps, max_range, prior, res
     return points, logit(p) - logit(prior)
 
 
+def ray_evidence_given_map(origins, directions, ranges, sigmas, eps, max_range, prior, resolution, occupancy_of,
+                           limits=None):
+    """Evidence of a bundle of depth rays, each voxel judged with the others as the map holds them now.
+
+    A ray reports where the first surface along it lies, so its voxels are not independent: the one that holds the
+    surface hides those behind it and needs those in front of it empty. `ray_evidence` drops that and scores every
+    voxel alone, which adds a positive vote to every voxel within the range noise on every frame (a slab that grows
+    thicker with each look). Here, for the voxels 1..K a ray crosses in order of distance, with q_j the map's
+    present occupancy of voxel j and g_k the density of the measured range if the first surface lay in voxel k
+    (`first_surface_cdf` over the stretch the ray spends in k, divided by its length):
+
+        T_i = prod_{j<i} (1 - q_j)                        the ray reaches voxel i
+        A_i = sum_{k<i} T_k q_k g_k                       a voxel in front explains the range
+        B_i = q_{i+1} g_{i+1} + (1 - q_{i+1}) B_{i+1}     with i empty, what lies behind explains it
+        evidence_i = ln (A_i + T_i g_i) / (A_i + T_i B_i)
+
+    the likelihood ratio of the range for voxel i occupied against empty. Numerator and denominator are the ray's
+    messages to an occupancy node in MRFMap (Shankar & Michael, arXiv:2006.03512, eqs. 13-14) evaluated once with
+    the present map as the incoming belief, and the binary-map case of the confidence-rich grid update
+    (Agha-mohammadi et al., arXiv:2006.15754, eqs. 18-22). Beyond the last voxel the ray is followed to, the map is
+    taken at its prior: B_K = prior / resolution * (F(max_range) - F(length)) + eps / max_range.
+
+    Voxels crossed by several rays of the frame get the mean of their evidences, one update per frame
+    (`EvidenceGrid.add_frame`'s rule: the samples of one frame share their errors).
+
+    Args:
+        origins, directions, ranges, sigmas, eps, max_range, limits: as `ray_evidence`.
+        prior: occupancy of a voxel nothing is known about (the map's prior).
+        resolution: voxel edge (m).
+        occupancy_of: callable, (M, 3) voxel centres -> (M,) present occupancy q in [0, 1].
+
+    Returns:
+        (voxel centres (V, 3), evidence (V,), rays through each voxel (V,)).
+    """
+    ranges, sigmas, eps = (np.asarray(v, dtype=float) for v in (ranges, sigmas, eps))
+    lengths = np.minimum(ranges + TAIL_SIGMAS * sigmas, max_range)
+    if limits is not None:
+        lengths = np.minimum(lengths, np.asarray(limits, dtype=float))
+    step = 0.5 * resolution
+    points, ray, s = ray_samples(origins, directions, lengths, step)
+    if len(ray) == 0:
+        return np.empty((0, 3)), np.empty(0), np.empty(0, np.int64)
+    # voxel index packed into one integer (21 bits an axis, as cell_model::pack_key): one sort instead of three
+    keys = np.floor(points / resolution).astype(np.int64) + (1 << 20)
+    keys = (keys[:, 0] << 42) | (keys[:, 1] << 21) | keys[:, 2]
+    # a cell: the run of consecutive samples a ray spends in one voxel
+    first = np.flatnonzero(np.r_[True, (ray[1:] != ray[:-1]) | (keys[1:] != keys[:-1])])
+    last = np.r_[first[1:], len(ray)] - 1
+    cell_ray = ray[first]
+    a, b = s[first] - 0.5 * step, s[last] + 0.5 * step
+    r, sg, e = ranges[cell_ray], sigmas[cell_ray], eps[cell_ray]
+    g = (first_surface_cdf(b, r, sg, e, max_range) - first_surface_cdf(a, r, sg, e, max_range)) / (b - a)
+    packed, slot = np.unique(keys[first], return_inverse=True)
+    voxels = np.stack([packed >> 42, (packed >> 21) & 0x1FFFFF, packed & 0x1FFFFF], axis=1) - (1 << 20)
+    q = np.clip(np.asarray(occupancy_of((voxels + 0.5) * resolution), dtype=float), 0.0, 1.0)[slot]
+
+    # rays x cells, padded with cells that hold nothing (q = 0, g = 0): they change neither product nor sum
+    rays, count = np.unique(cell_ray, return_counts=True)
+    row = np.searchsorted(rays, cell_ray)
+    col = np.arange(len(cell_ray)) - np.repeat(np.cumsum(count) - count, count)
+    G, Q = np.zeros((len(rays), count.max())), np.zeros((len(rays), count.max()))
+    G[row, col], Q[row, col] = g, q
+    reach = np.ones_like(Q)
+    reach[:, 1:] = np.cumprod(1.0 - Q, axis=1)[:, :-1]                       # T
+    share = reach * Q * G
+    front = np.cumsum(share, axis=1) - share                                 # A
+    rr, ss, ee = ranges[rays], sigmas[rays], eps[rays]
+    behind = np.empty_like(Q)                                                # B
+    nxt = (prior / resolution * (first_surface_cdf(max_range, rr, ss, ee, max_range)
+                                 - first_surface_cdf(lengths[rays], rr, ss, ee, max_range)) + ee / max_range)
+    for k in range(Q.shape[1] - 1, -1, -1):
+        behind[:, k] = nxt
+        nxt = Q[:, k] * G[:, k] + (1.0 - Q[:, k]) * nxt
+    tiny = np.finfo(float).tiny
+    ratio = (front + reach * G + tiny) / (front + reach * behind + tiny)
+    evidence = np.log(ratio[row, col])
+    hits = np.bincount(slot, minlength=len(voxels))
+    return (voxels + 0.5) * resolution, np.bincount(slot, weights=evidence, minlength=len(voxels)) / hits, hits
+
+
+def frame_evidence(measurement, T_world_sensor, max_range, resolution, map_range, stored_of):
+    """Evidence of one frame of depth rays for a map that stores evidence on a prior: everything of
+    `SonarMapping3D.process_depth_rays` that needs no map but one read of it.
+
+    It can run in another process than the map's: `stored_of` is the only call that reaches the map.
+
+    Args:
+        measurement: 'directions' (N, 3) in the sensor frame, 'ranges', 'sigmas' (m), 'eps' (mismatch probability).
+        T_world_sensor: 4x4 pose of the sensor the rays leave from.
+        max_range: R of the rays' mismatch model (m).
+        resolution: voxel edge (m).
+        map_range: the map's reach (m): rays are followed no further, and the prior occupancy of a voxel is
+            resolution / map_range (`cell_model::prior_occupancy`).
+        stored_of: callable, (M, 3) voxel centres -> (M,) stored probabilities (0.5 = never observed).
+
+    Returns:
+        (voxel centres (V, 3), evidence (V,), rays used, origin (3,)).
+    """
+    T = np.asarray(T_world_sensor, dtype=float)
+    origin = T[:3, 3]
+    ranges, sigmas, eps = (np.asarray(measurement[k], dtype=float) for k in ('ranges', 'sigmas', 'eps'))
+    directions = np.asarray(measurement['directions'], dtype=float) @ T[:3, :3].T
+    keep = one_ray_per_voxel(origin + directions * ranges[:, None], eps, resolution)
+    prior = resolution / map_range
+
+    def occupancy_of(centres):                         # cell_model::occupancy: the stored evidence on the prior
+        stored = np.asarray(stored_of(centres), dtype=float)
+        odds = stored / (1.0 - stored) * prior / (1.0 - prior)
+        return odds / (1.0 + odds)
+
+    centres, evidence, _ = ray_evidence_given_map(
+        origin, directions[keep], ranges[keep], sigmas[keep], eps[keep], max_range, prior, resolution, occupancy_of,
+        limits=np.full(len(keep), map_range))
+    return centres, evidence, len(keep), origin
+
+
 def signed_distance_votes(grid, measurement, T_world_cam, max_range, keep=None, limits=None):
     """One signed vote per voxel from one stereo frame: the projective TSDF of KinectFusion.
 

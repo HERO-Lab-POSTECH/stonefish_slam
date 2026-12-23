@@ -55,6 +55,7 @@ def _by_path(rel, name):
 
 
 _lignav = _by_path("core/lignav.py", "lignav_for_keyframe_choice")
+_keyframe_source = _by_path("core/keyframe_source.py", "keyframe_source_for_keyframe_choice")
 
 
 def _tree(rel):
@@ -209,10 +210,13 @@ def _chooser(no_features=(), mapping_only=False):
         _altitude_at=lambda ns: 5.0, feature_extractor=types.SimpleNamespace(extract_features=extract),
         _keyframe_gc=types.SimpleNamespace(trigger=lambda: chosen.append(node._keyframes_waiting[-1][1].ns)),
         get_logger=lambda: types.SimpleNamespace(error=lambda *a: None))
-    cb = _lift("core/slam.py", "slam_callback_integrated",
-               {"Keyframe": _Keyframe, "r2g": lambda p: p, "np": np, "_stamp_to_ns": lambda s: s.sec * SEC + s.nanosec,
-                "is_keyframe": is_keyframe,
-                "time": types.SimpleNamespace(monotonic=lambda: 0.0), "Odometry": None})
+    names = {"Keyframe": _Keyframe, "r2g": lambda p: p, "np": np, "_stamp_to_ns": lambda s: s.sec * SEC + s.nanosec,
+             "time": types.SimpleNamespace(monotonic=lambda: 0.0), "Odometry": None}
+    cb = _lift("core/slam.py", "slam_callback_integrated", names)
+    # the choice is the node's own rule (core/keyframe_source.py OwnRule), the default source
+    node.keyframe_source = _keyframe_source.OwnRule(lambda frame, last: is_keyframe(loc, frame, last))
+    take = _lift("core/slam.py", "_take_keyframe", names)
+    node._take_keyframe = lambda *a: take(node, *a)
 
     def choose(ns):
         t = ns / SEC
@@ -371,7 +375,7 @@ def test_keyframe_processing_reads_the_altitude_its_keyframe_carries():
     cam = [n for n in ast.walk(_func(tree, "_process_keyframe")) if isinstance(n, ast.Call)
            and ast.unparse(n.func) == "self.camera_loop.keyframe"]
     assert [ast.unparse(c.args[2]) for c in cam] == ["frame.altitude"]
-    select = ast.unparse(_func(tree, "slam_callback_integrated"))
+    select = ast.unparse(_func(tree, "_take_keyframe"))
     assert "self.altitude_m = self._altitude_at(" in select and "frame.altitude = self.altitude_m" in select
 
 

@@ -222,34 +222,32 @@ def _fields_assigned_on(obj_name):
     return fields
 
 
-def test_gaussian_sigma_factor_reaches_the_ray_processor():
-    """The DDA path forwarded this knob; the RayProcessor path did not.
+def test_the_gaussian_knobs_stop_at_the_python_ray_path():
+    """The vertical Gaussian weight belongs to the Python ray path only.
 
-    RayProcessorConfig carries its own C++ default, so a missing assignment is
-    silent — the operator's YAML value simply never applies on the production
-    path (mapping_3d.py:226-252), which is the one slam_node uses.
+    The C++ ray processor gives a voxel one evidence per image and has no
+    vertical-angle weight, so its config no longer carries the two knobs. What
+    must not happen is the in-between state: a field that is assigned and then
+    never read, which makes the YAML value look live on the path slam_node runs.
     """
     ray_fields = _fields_assigned_on("ray_config")
     dda_fields = _fields_assigned_on("dda_config")
 
-    assert "gaussian_sigma_factor" in dda_fields, "test premise moved"
-    assert "gaussian_sigma_factor" in ray_fields, (
-        "ray_config never receives gaussian_sigma_factor, so the C++ default "
-        "wins and the knob is inert on the production path"
-    )
+    assert {"enable_gaussian_weighting", "gaussian_sigma_factor"} <= dda_fields, (
+        "the Python ray path lost its Gaussian knobs")
+    assert not {"enable_gaussian_weighting", "gaussian_sigma_factor"} & ray_fields, (
+        "ray_config receives a Gaussian knob the C++ model does not read")
 
 
-def test_ray_processor_default_matches_the_python_default():
-    """The two defaults must agree, or the knob's meaning depends on the path.
-
-    Every Python-side default is 2.5 (mapping_3d.py, the standalone node, and
-    test_mapping_3d_characterization.py); ray_processor.h shipped 3.0.
-    """
+def test_ray_processor_config_has_no_gaussian_field():
+    """The compiled struct agrees: nothing to set, so nothing is silently ignored."""
     ray_processor = pytest.importorskip(
         "stonefish_slam.ray_processor",
         reason="ray_processor extension not staged",
     )
-    assert ray_processor.RayProcessorConfig().gaussian_sigma_factor == pytest.approx(2.5)
+    config = ray_processor.RayProcessorConfig()
+    assert not hasattr(config, "enable_gaussian_weighting")
+    assert not hasattr(config, "gaussian_sigma_factor")
 
 
 def test_no_launch_file_reads_the_yaml_by_the_old_root_key():

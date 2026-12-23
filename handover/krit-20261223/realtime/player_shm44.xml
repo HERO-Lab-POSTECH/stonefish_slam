@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Replay player only. Same transports as the Fast DDS 2.6 built-in set (UDPv4 + shared memory);
+     the one difference is the shared-memory segment size: 44 MiB instead of the 512 KiB default.
+     Why 44 MiB: the player writes 22.98 MB/s (two 921,668 B camera streams at 10 Hz, 256,060 B sonar at 17.4 Hz);
+     the node's camera reader keeps 20 images per side = 2 s at 10 Hz; 2 s of player output = 45.95 MB -> 44 MiB.
+     Fast DDS 2.6 documentation, section 6.4.2: a segment_size close to or smaller than the data size
+     poses a high risk of data loss (the write overwrites the buffer during a single send). -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>player_shm</transport_id>
+            <type>SHM</type>
+            <segment_size>46137344</segment_size>
+        </transport_descriptor>
+        <transport_descriptor>
+            <transport_id>player_udp</transport_id>
+            <type>UDPv4</type>
+        </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="player_participant" is_default_profile="true">
+        <rtps>
+            <userTransports>
+                <transport_id>player_udp</transport_id>
+                <transport_id>player_shm</transport_id>
+            </userTransports>
+            <useBuiltinTransports>false</useBuiltinTransports>
+        </rtps>
+    </participant>
+</profiles>

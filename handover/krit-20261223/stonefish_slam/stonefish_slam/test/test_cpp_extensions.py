@@ -17,6 +17,8 @@ import sys
 import numpy as np
 import pytest
 
+from cell_model_reference import Reference
+
 # WEIGHTED_AVG / IWLO intensity weight, mirroring OctreeMapping::initialize_lut.
 # Defaults from the OctreeMapping constructor.
 INTENSITY_THRESHOLD = 35.0
@@ -218,7 +220,20 @@ def test_ray_processor_voxels_project_back_to_the_pixel_that_made_them(load_modu
     `mapping_3d._voxel_to_sonar_coords` 의 수평거리로는 앙각이 0 이 아닌 복셀에서
     range bin 이 어긋난다.
 
-    오차는 복셀 격자화 몫이므로 허용치는 복셀 반대각선(라벨 경로가 쓰는 pad)이다.
+    C++ 은 복셀 **중심**을 가장 가까운 픽셀에서 읽는다(`cell_model.h` 의
+    `RangeGrid::row` · `BeamGrid::nearest`). 그래서 반사 증거를 받은 복셀의 중심은
+    그 픽셀에서 행 · 열 모두 반 픽셀 안에 있다 — 허용치는 0.5 픽셀이다. 라벨 경로의
+    pad(복셀 반대각선)는 픽셀이 복셀보다 거친 이 설정에서는 그보다 작다
+    (`label_voxels_from_keyframe` 의 주석).
+
+    읽는 대상은 「이 영상에서 반사 증거를 받은 복셀」 = 로그 오즈가 양수인 잎이고,
+    그 집합과 값을 모형을 numpy 로 다시 쓴 것(`cell_model_reference.py`)과 맞댄다:
+    호의 다른 복셀(전부 처음 보는 복셀, 점유 확률 = 사전 `voxel / range_max`)과 나눈
+    반사 증거 × 거리 가중 `exp(−lambda_decay · r / range_max)` × 처음 보는 복셀에
+    옥트리가 거는 보호 비율(`adaptive_max_ratio`, 여기서 0.3 으로 명시).
+    이 설정에서 그 값은 0.12 – 0.13(확률 0.53)이라 영상 한 장으로는 0.7 을 넘지
+    않는다. 예전 뿌리기 코드는 같은 픽셀의 증거를 한 복셀에 여러 번 더해 넘겼고,
+    0.7 로 읽던 예전 단정은 그 중복에 기대고 있었다.
     """
     octree_mapping = _load_extension("octree_mapping")
     ray_processor = _load_extension("ray_processor")
@@ -230,6 +245,8 @@ def test_ray_processor_voxels_project_back_to_the_pixel_that_made_them(load_modu
     range_resolution = (range_max - range_min) / num_bins
 
     tree = octree_mapping.OctreeMapping(voxel)
+    first_touch_ratio = 0.3
+    tree.set_adaptive_params(enable=True, threshold=0.5, max_ratio=first_touch_ratio)
     config = ray_processor.RayProcessorConfig()
     config.horizontal_fov = fov_deg            # degrees (C++ converts)
     config.vertical_fov = math.radians(20.0)   # radians (C++ does NOT convert)
@@ -246,21 +263,38 @@ def test_ray_processor_voxels_project_back_to_the_pixel_that_made_them(load_modu
     polar[r_idx, b_idx] = 255
     processor.process_sonar_image(polar, np.eye(4))   # sonar frame == world frame
 
-    cells = tree.get_occupied_cells(threshold=0.7)
-    assert len(cells) > 0, "밝은 픽셀 하나가 점유 복셀을 하나도 안 만들었다"
+    leaves = tree.get_occupied_cells(threshold=0.0)
+    cells = leaves[leaves[:, 3] > 0.0]
+    assert len(cells) > 0, "밝은 픽셀 하나가 반사 증거를 받은 복셀을 하나도 안 만들었다"
 
     slant, bearing = sem.slant_range_bearing(cells[:, :3])
     row, col = sem.sonar_to_pixel(
         slant, bearing, num_bins=num_bins, num_beams=num_beams,
         range_min=range_min, range_max=range_max, horizontal_fov_deg=fov_deg)
 
-    pad_m = voxel * math.sqrt(3.0) / 2.0
-    pad_row = pad_m / range_resolution
-    pad_col = math.degrees(pad_m / slant.min()) / fov_deg * (num_beams - 1)
+    half_pixel = 0.5 + 1e-9
+    assert np.all(np.abs(row - r_idx) <= half_pixel), (
+        f"range bin 이 반 픽셀을 넘어 어긋났다: {row}"
+    )
+    assert np.all(np.abs(col - b_idx) <= half_pixel), (
+        f"bearing bin 이 반 픽셀을 넘어 어긋났다: {col}"
+    )
 
-    assert np.all(np.abs(row - r_idx) <= pad_row), (
-        f"range bin 이 격자 오차를 넘어 어긋났다: {row}"
-    )
-    assert np.all(np.abs(col - b_idx) <= pad_col), (
-        f"bearing bin 이 격자 오차를 넘어 어긋났다: {col}"
-    )
+    # The same image through the model written in numpy: same voxels, same evidence.
+    reference = Reference(
+        voxel=voxel, range_min=range_min, range_max=range_max, range_resolution=range_resolution,
+        fov=math.radians(fov_deg), aperture=config.vertical_fov, bearing_step=1,
+        threshold=config.intensity_threshold, log_odds_free=config.log_odds_free,
+        log_odds_occupied=config.log_odds_occupied, lambda_decay=config.lambda_decay,
+        first_touch_ratio=first_touch_ratio)
+    got = {tuple(k): l for k, l in zip(np.floor(cells[:, :3] / voxel).astype(int), cells[:, 3])}
+    low, high = np.array(list(got)).min(0) - 3, np.array(list(got)).max(0) + 3
+    around = np.stack(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(low, high)],
+                                  indexing='ij'), -1).reshape(-1, 3)
+    expected = {k: inc for k, (kind, inc) in reference.process(polar, np.eye(4), around).items()
+                if kind == 'return'}
+    assert set(got) == set(expected), "반사 증거를 받은 복셀 집합이 모형과 다르다"
+    for key, log_odds in got.items():
+        assert log_odds == pytest.approx(expected[key], rel=1e-5), (
+            f"복셀 {key} 의 반사 증거가 모형과 다르다"
+        )
